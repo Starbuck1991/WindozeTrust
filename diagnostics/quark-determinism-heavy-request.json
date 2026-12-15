@@ -1,0 +1,10 @@
+{
+  "samples": [
+    "com.facebook.katana.apk",
+    "com.instagram.android.apk"
+  ],
+  "hash_seed": 20261215,
+  "baseline_timeout_seconds": 1800,
+  "optimized_timeout_seconds": 900,
+  "reason": "Full reproducible comparison of graph, rule stages and evidence with and without exact speed optimization"
+}
