@@ -8,7 +8,8 @@ import pathlib
 import sys
 import tempfile
 import urllib.request
-import urllib.parse
+import urllib.error
+import gzip
 import time
 import re
 import zipfile
@@ -62,7 +63,7 @@ def records(v, kev):
                            "severity":extra.get("severity","Unknown"),"component":package.get("name",""),
                            "kev":any(c in kev for c in aliases)})
     return result
-NVD="https://services.nvd.nist.gov/rest/json/cves/2.0"
+NVD="https://nvd.nist.gov/feeds/json/cve/2.0/"
 def nvd_metric(cve):
     for key in ("cvssMetricV40","cvssMetricV31","cvssMetricV30","cvssMetricV2"):
         metrics=cve.get("metrics",{}).get(key,[])
@@ -76,42 +77,183 @@ def nvd_metric(cve):
                         "version":data.get("version",""),"source":metric.get("source","")}
     return None
 
-def update_nvd(out):
-    index=0
+def download_retry(url, target, limit):
+    for attempt in range(3):
+        try:
+            return fetch(url,target,limit)
+        except urllib.error.HTTPError as error:
+            if error.code not in (408,429,500,502,503,504) or attempt==2:
+                raise
+            delay=10*(2**attempt)
+            if error.code==429:
+                retry=error.headers.get("Retry-After","60")
+                try:
+                    delay=max(delay,int(retry))
+                except ValueError:
+                    # An HTTP-date may extend the cooldown; do not retry early.
+                    raise
+                if delay>120:
+                    raise
+            time.sleep(delay)
+        except (TimeoutError,ConnectionError,urllib.error.URLError):
+            if attempt==2:
+                raise
+            time.sleep(10*(2**attempt))
+
+def feed_meta(path):
+    meta=dict(line.split(":",1) for line in pathlib.Path(path).read_text(encoding="utf-8-sig").splitlines() if ":" in line)
+    digest=meta["sha256"].strip().lower()
+    size=int(meta["size"])
+    packed=int(meta["gzSize"])
+    if not re.fullmatch(r"[a-f0-9]{64}",digest) or not 0<size<=2*1024**3 or not 0<packed<=512*1024**2:
+        raise ValueError("Invalid NVD META")
+    return {"sha256":digest,"size":size,"gz_size":packed,"modified":meta["lastModifiedDate"].strip()}
+
+def verify_unpack(source,target,meta):
+    digest=hashlib.sha256()
+    size=0
+    with gzip.open(source,"rb") as inp, open(target,"wb") as out:
+        while chunk:=inp.read(1024*1024):
+            size+=len(chunk)
+            if size>meta["size"]:
+                raise ValueError("NVD feed exceeds declared size")
+            digest.update(chunk)
+            out.write(chunk)
+    if size!=meta["size"] or digest.hexdigest()!=meta["sha256"]:
+        raise ValueError("NVD uncompressed SHA-256 or size mismatch")
+
+def iter_feed(path):
+    # NVD yearly files are large. Stream the vulnerabilities array rather than
+    # constructing the entire JSON document in memory.
+    decoder=json.JSONDecoder()
+    with open(path,encoding="utf-8-sig") as src:
+        buf=src.read(65536)
+        while not (match:=re.search(r'"vulnerabilities"\s*:\s*\[',buf)):
+            if len(buf)>=1024*1024:
+                raise ValueError("NVD array missing")
+            chunk=src.read(65536)
+            if not chunk:
+                raise ValueError("NVD array missing")
+            buf+=chunk
+        header=json.loads(buf[:match.start()]+'"vulnerabilities":[]}')
+        if header.get("format")!="NVD_CVE" or header.get("version")!="2.0":
+            raise ValueError("Unsupported NVD format")
+        expected=header["totalResults"]
+        if not isinstance(expected,int) or not 0<expected<=500000:
+            raise ValueError("Invalid NVD record count")
+        buf=buf[match.end():]
+        count=0
+        first=True
+        def read_token():
+            nonlocal buf
+            buf=buf.lstrip()
+            while not buf:
+                chunk=src.read(65536)
+                if not chunk:
+                    raise ValueError("Truncated NVD array")
+                buf=chunk.lstrip()
+        while True:
+            read_token()
+            if buf.startswith("]"):
+                if count!=expected:
+                    raise ValueError("NVD record count mismatch")
+                if (buf[1:]+src.read(65536)).strip()!="}" or src.read(1):
+                    raise ValueError("Unexpected NVD footer")
+                return
+            if not first:
+                if not buf.startswith(","):
+                    raise ValueError("Invalid NVD record delimiter")
+                buf=buf[1:]
+                read_token()
+            first=False
+            while True:
+                try:
+                    item,end=decoder.raw_decode(buf)
+                    break
+                except json.JSONDecodeError:
+                    chunk=src.read(65536)
+                    if not chunk or len(buf)>32*1024*1024:
+                        raise ValueError("Invalid or oversized NVD record")
+                    buf+=chunk
+            if not isinstance(item,dict) or not isinstance(item.get("cve"),dict):
+                raise ValueError("Invalid NVD record")
+            buf=buf[end:]
+            count+=1
+            if count>expected:
+                raise ValueError("NVD record count overflow")
+            yield item["cve"]
+
+def update_nvd(out,osv_file,previous=None):
+    osv=json.loads(pathlib.Path(osv_file).read_text(encoding="utf-8-sig"))
+    if osv.get("schema")!=1:
+        raise ValueError("Unsupported OSV snapshot")
+    targets={}
+    for entry in osv["entries"]:
+        for cve in entry["cves"]:
+            if re.fullmatch(r"CVE-\d{4}-\d{4,}",cve):
+                year=str(max(2002,int(cve.split("-")[1])))
+                targets.setdefault(year,set()).add(cve)
+    if sum(map(len,targets.values()))<100:
+        raise ValueError("Insufficient OSV aliases for NVD enrichment")
+    old={}
+    if previous:
+        try:
+            old=json.loads(pathlib.Path(previous).read_text(encoding="utf-8-sig"))
+        except (OSError,ValueError):
+            old={}
     results={}
-    expected=None
-    fetched=0
-    while True:
-        params=urllib.parse.urlencode({"virtualMatchString":"cpe:2.3:o:google:android","resultsPerPage":2000,"startIndex":index})
-        req=urllib.request.Request(NVD+"?"+params,headers={"User-Agent":"WindozeTrust/0.1"})
-        with urllib.request.urlopen(req,timeout=120) as response:
-            payload=response.read(64*1024*1024+1)
-        if len(payload)>64*1024*1024:
-            raise ValueError("NVD page too large")
-        page=json.loads(payload)
-        total=page["totalResults"]
-        rows=page["vulnerabilities"]
-        if expected is None:
-            expected=total
-        if total!=expected or page["startIndex"]!=index or not rows or not 100<=total<=100000:
-            raise ValueError("NVD pagination changed or incomplete")
-        for item in rows:
-            cve=item["cve"]
-            id=cve["id"]
-            if not re.fullmatch(r"CVE-\d{4}-\d{4,}",id):
-                raise ValueError("Invalid NVD ID")
-            if id in results:
-                raise ValueError("Duplicate NVD ID")
-            results[id]={"metric":nvd_metric(cve),"status":cve.get("vulnStatus","")}
-        fetched+=len(rows)
-        if fetched==expected:
-            break
-        if fetched>expected:
-            raise ValueError("NVD page overflow")
-        index=fetched
-        time.sleep(6.5)
+    feeds={}
+    with tempfile.TemporaryDirectory() as work:
+        tmp=pathlib.Path(work)
+        for year,ids in sorted(targets.items()):
+            prefix=NVD+"nvdcve-2.0-"+year
+            meta_path=tmp/"feed.meta"
+            download_retry(prefix+".meta",meta_path,65536)
+            meta=feed_meta(meta_path)
+            selection=hashlib.sha256("\n".join(sorted(ids)).encode()).hexdigest()
+            cached=old.get("feeds",{}).get(year,{})
+            old_entries=old.get("entries",{})
+            previous_ids={key for key in old_entries if key in ids}
+            if (cached.get("sha256")==meta["sha256"] and cached.get("selection_sha256")==selection
+                    and cached.get("matched")==len(previous_ids)):
+                matches={key:old_entries[key] for key in previous_ids}
+                print("NVD",year,"unchanged",flush=True)
+            else:
+                compressed=tmp/"feed.json.gz"
+                raw=tmp/"feed.json"
+                # A daily publication may occur between downloading META and
+                # GZIP; re-read META once if the declared content changed.
+                for attempt in range(2):
+                    download_retry(prefix+".json.gz",compressed,512*1024**2)
+                    try:
+                        if compressed.stat().st_size!=meta["gz_size"]:
+                            raise ValueError("NVD compressed size mismatch")
+                        verify_unpack(compressed,raw,meta)
+                        break
+                    except (ValueError,OSError):
+                        if attempt==1:
+                            raise
+                        download_retry(prefix+".meta",meta_path,65536)
+                        meta=feed_meta(meta_path)
+                matches={}
+                for cve in iter_feed(raw):
+                    id=cve["id"]
+                    if id not in ids:
+                        continue
+                    if id in matches:
+                        raise ValueError("Duplicate NVD ID")
+                    matches[id]={"metric":nvd_metric(cve),"status":cve.get("vulnStatus","")}
+                compressed.unlink()
+                raw.unlink()
+                print("NVD",year,len(matches),"/",len(ids),"aliases",flush=True)
+            results.update(matches)
+            feeds[year]={**meta,"selection_sha256":selection,"requested":len(ids),"matched":len(matches)}
+    requested=sum(map(len,targets.values()))
+    if len(results)<100:
+        raise ValueError("NVD snapshot contains too few matches")
     result={"schema":1,"retrieved_at":dt.datetime.now(dt.timezone.utc).isoformat(),
-            "source":NVD,"scope":"Google Android CPE query; enrichment only","entries":results}
+            "source":NVD,"scope":"CVE identifiers in local Android OSV catalog; enrichment only",
+            "requested":requested,"matched":len(results),"feeds":feeds,"entries":results}
     pathlib.Path(out).write_text(json.dumps(result,separators=(",",":")),encoding="utf-8")
 
 def main(out):
@@ -151,8 +293,30 @@ if __name__=="__main__":
         assert not records(fixture,set())
         assert nvd_metric({"metrics":{"cvssMetricV31":[{"source":"nvd@nist.gov","cvssData":{"baseScore":8.8,"version":"3.1","baseSeverity":"HIGH"}}]}})["score"]==8.8
         assert nvd_metric({}) is None
+        with tempfile.TemporaryDirectory() as work:
+            tmp=pathlib.Path(work)
+            fixture={"format":"NVD_CVE","version":"2.0","totalResults":2,"vulnerabilities":[{"cve":{"id":"CVE-2025-1234"}},{"cve":{"id":"CVE-2025-1235"}}]}
+            raw=json.dumps(fixture).encode()
+            (tmp/"feed.gz").write_bytes(gzip.compress(raw))
+            meta={"size":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+            verify_unpack(tmp/"feed.gz",tmp/"feed.json",meta)
+            assert [v["id"] for v in iter_feed(tmp/"feed.json")]==["CVE-2025-1234","CVE-2025-1235"]
+            try:
+                verify_unpack(tmp/"feed.gz",tmp/"bad.json",{**meta,"sha256":"0"*64})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Corrupt feed accepted")
+            fixture["totalResults"]=3
+            (tmp/"truncated.json").write_text(json.dumps(fixture),encoding="utf-8")
+            try:
+                list(iter_feed(tmp/"truncated.json"))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Incomplete feed accepted")
         print("CVE importer fixtures passed")
-    elif len(sys.argv)==3 and sys.argv[1]=="--nvd":
-        update_nvd(sys.argv[2])
+    elif len(sys.argv) in (4,5) and sys.argv[1]=="--nvd":
+        update_nvd(sys.argv[2],sys.argv[3],sys.argv[4] if len(sys.argv)==5 else None)
     else:
         main(sys.argv[1])

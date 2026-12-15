@@ -97,6 +97,8 @@ jobs:
           foreach ($rel in @($state.engine_dir,$state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file,$state.nvd_file)) {
             if (-not $rel -or -not (Test-Path -LiteralPath (Join-Path $root $rel))) { throw "Missing active data: $rel" }
           }
+          $nvd=Get-Content -LiteralPath (Join-Path $root $state.nvd_file) -Raw | ConvertFrom-Json
+          if (-not $nvd.feeds -or $nvd.matched -lt 100 -or $nvd.requested -lt $nvd.matched) { throw 'Missing verified NVD feed coverage' }
           # A normal restart must not download again within 24 hours.
           $before=Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw
           ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile production-fixture

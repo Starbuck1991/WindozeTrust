@@ -296,6 +296,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let stale=retrieved.map_or(true,|d|{let age=now.signed_duration_since(d.with_timezone(&Utc)).num_days();age>7||age<0});
     let nvd=crate::updates::nvd_path(std::path::Path::new(root)).and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=64*1024*1024).and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
     let nvd_entries=nvd.as_ref().and_then(|v|v.get("entries")).and_then(|v|v.as_object());
+    let nvd_age=nvd.as_ref().and_then(|v|v.get("retrieved_at")).and_then(|v|v.as_str()).and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d|now.signed_duration_since(d.with_timezone(&Utc)).num_days());
     let major=version.split('.').next().unwrap_or(version);
     let mut exact=0usize;let mut variants=0usize;let mut findings=BTreeSet::new();
     for row in entries{
@@ -319,7 +320,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let status=if !findings.is_empty(){Status::Warning}else if exact>0&&!stale&&patch<=now.date_naive()&&variants==0{Status::Pass}else{Status::Unknown};
     let detail=format!("{} avisos candidatos; {} registros de rama base, {} de variantes. Catálogo {}. Se comparan fechas y ramas Android, no se verifica código, revisiones QPR, hardware ni correcciones adicionales del fabricante. No es una lista exhaustiva.",findings.len(),exact,variants,if stale{"desactualizado o fecha no válida"}else{"consultado recientemente"});
     let mut evidence:Vec<_>=findings.into_iter().collect();evidence.push(format!("Fuente: {}",data.get("sources").unwrap_or(&serde_json::Value::Null)));
-    let detail=format!("{detail} NVD: {} (solo enriquecimiento; no determina aplicabilidad).",if nvd_entries.is_some(){"catálogo local disponible"}else{"no disponible"});
+    let detail=format!("{detail} NVD: {} (solo enriquecimiento; no determina aplicabilidad).",if nvd_entries.is_none(){"no disponible"}else if nvd_age.is_some_and(|age|(0..=7).contains(&age)){"catálogo local disponible"}else{"catálogo local desactualizado o fecha no válida"});
     check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence)
 }
 pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(String))->Result<Report,String>{

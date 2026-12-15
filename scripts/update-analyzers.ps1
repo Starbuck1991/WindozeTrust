@@ -223,7 +223,10 @@ foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
             'nvd' {
                 if (-not $CveScript) { throw 'CVE importer missing' }
                 $file=Join-Path $stage 'nvd.json'
-                Invoke-Checked (Join-Path $active 'exodus/Scripts/python.exe') @('-I',$CveScript,'--nvd',$file)
+                if (-not $state.cve_file) { throw 'Android OSV catalog unavailable for NVD enrichment' }
+                $argsNvd=@('-I',$CveScript,'--nvd',$file,(Full $state.cve_file))
+                if ($old -and (Test-Path -LiteralPath (Full $old))) { $argsNvd+=(Full $old) }
+                Invoke-Checked (Join-Path $active 'exodus/Scripts/python.exe') $argsNvd
                 if ((Get-Item -LiteralPath $file).Length -gt 67108864) { throw 'NVD catalog too large' }
                 $v=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($v.schema -ne 1 -or @($v.entries.PSObject.Properties).Count -lt 100) { throw 'NVD catalog validation failed' }
