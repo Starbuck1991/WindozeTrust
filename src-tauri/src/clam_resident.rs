@@ -70,7 +70,7 @@ impl Daemon{
         fs::create_dir_all(&tmp).map_err(|e|e.to_string())?;
         // Use the higher retry limits from the outset: no second database load
         // or repeated scan for the same time/file limits.
-        fs::write(&config,format!("DatabaseDirectory {}\nTemporaryDirectory {}\nTCPSocket {}\nTCPAddr 127.0.0.1\nForeground yes\n{}MaxThreads {}\nMaxQueue 8\nMaxScanTime 300000\nMaxFiles 200000\nMaxFileSize 512M\nMaxScanSize 1536M\nAlertExceedsMax yes\nAlertEncrypted yes\nEnableShutdownCommand no\nEnableReloadCommand no\nEnableSelfCheckCommand no\nEnableStatsCommand no\nConcurrentDatabaseReload no\nSelfCheck 86400\n",config_path(db)?,config_path(&tmp)?,addr.port(),if official{"OfficialDatabaseOnly yes\nFailIfCvdOlderThan 7\n"}else{""},workers())).map_err(|e|e.to_string())?;
+        fs::write(&config,format!("DatabaseDirectory {}\nTemporaryDirectory {}\nTCPSocket {}\nTCPAddr 127.0.0.1\nForeground yes\n{}MaxThreads {}\nMaxQueue 8\nMaxScanTime 300000\nMaxFiles 200000\nMaxFileSize 512M\nMaxScanSize 1536M\nAlertExceedsMax yes\nAlertEncrypted yes\nEnableShutdownCommand no\nEnableReloadCommand no\nEnableStatsCommand no\nConcurrentDatabaseReload no\nSelfCheck 86400\n",config_path(db)?,config_path(&tmp)?,addr.port(),if official{"OfficialDatabaseOnly yes\nFailIfCvdOlderThan 7\n"}else{""},workers())).map_err(|e|e.to_string())?;
         let log=fs::File::create(work.join("wt-clamd.log")).map_err(|e|e.to_string())?;
         let mut cmd=Command::new(exe);
         cmd.arg(format!("--config-file={}",config.display())).arg("--foreground").current_dir(exe.parent().ok_or("Ruta motor inválida")?).stdin(Stdio::null()).stdout(Stdio::from(log.try_clone().map_err(|e|e.to_string())?)).stderr(Stdio::from(log));
