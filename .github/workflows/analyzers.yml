@@ -13,12 +13,14 @@ on:
       - 'scripts/update-cve.py'
       - 'src-tauri/src/pcap_metadata.py'
       - 'src-tauri/src/scan_policy.rs'
+      - 'src-tauri/src/clam_resident.rs'
+      - 'src-tauri/src/privacy.rs'
 permissions:
   contents: read
 jobs:
   local-analyses:
     runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -70,6 +72,14 @@ jobs:
         shell: pwsh
         run: |
           python scripts/test-workers.py "$env:RUNNER_TEMP\windozetrust-analyzers" "$env:RUNNER_TEMP\Test-debug.apk"
+      - name: Verify exact Quark rule coverage on real fixture
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\windozetrust-analyzers"
+          $report = Get-Content -LiteralPath "$env:RUNNER_TEMP\quark.json" -Raw | ConvertFrom-Json
+          $expected = @(Get-ChildItem -LiteralPath "$root\quark-rules\rules" -Filter *.json | ForEach-Object Name | Sort-Object)
+          $actual = @($report.crimes | ForEach-Object rule | Sort-Object)
+          if ($expected.Count -ne $actual.Count -or (Compare-Object $expected $actual)) { throw 'Quark rule coverage mismatch' }
       - name: Validate ClamAV Windows binary and detection exit codes
         shell: pwsh
         run: |
@@ -101,6 +111,20 @@ jobs:
           exit 0
           # This local test signature only validates the executable and exit-code handling.
           # The production scanner still requires official FreshClam data and freshness checks.
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exercise resident ClamAV through actual Rust integration
+        shell: pwsh
+        run: |
+          npm install --no-audit --no-fund
+          npm run icons
+          $env:WT_CLAMD_TEST_ROOT = "$env:RUNNER_TEMP\windozetrust-analyzers"
+          $env:WT_CLAMD_TEST_APK = "$env:RUNNER_TEMP\Test-debug.apk"
+          $env:WT_CLAMD_TEST_MD5 = (Get-FileHash -Algorithm MD5 -LiteralPath $env:WT_CLAMD_TEST_APK).Hash.ToLowerInvariant()
+          cargo test --manifest-path src-tauri/Cargo.toml live_resident_equivalence -- --nocapture
 
   managed-production-feeds:
     runs-on: windows-latest

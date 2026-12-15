@@ -62,14 +62,15 @@ fn owns_listener(addr:SocketAddr,pid:u32)->bool{
     #[cfg(not(windows))]{let _=(addr,pid);false}
 }
 impl Daemon{
-    pub fn start(exe:&Path,db:&Path,work:&Path,cancel:&AtomicBool)->Result<Self,String>{
+    pub fn start(exe:&Path,db:&Path,work:&Path,cancel:&AtomicBool)->Result<Self,String>{Self::start_inner(exe,db,work,cancel,true)}
+    fn start_inner(exe:&Path,db:&Path,work:&Path,cancel:&AtomicBool,official:bool)->Result<Self,String>{
         if !exe.is_file(){return Err("clamd.exe no disponible en la distribución local".into());}
         let addr=TcpListener::bind("127.0.0.1:0").and_then(|s|s.local_addr()).map_err(|e|e.to_string())?;
         let config=work.join("wt-clamd.conf");let tmp=work.join("clamd-temp");
         fs::create_dir_all(&tmp).map_err(|e|e.to_string())?;
         // Use the higher retry limits from the outset: no second database load
         // or repeated scan for the same time/file limits.
-        fs::write(&config,format!("DatabaseDirectory {}\nTemporaryDirectory {}\nTCPSocket {}\nTCPAddr 127.0.0.1\nForeground yes\nOfficialDatabaseOnly yes\nFailIfCvdOlderThan 7\nMaxThreads {}\nMaxQueue 8\nMaxScanTime 300000\nMaxFiles 200000\nMaxFileSize 512M\nMaxScanSize 1536M\nAlertExceedsMax yes\nAlertEncrypted yes\nEnableShutdownCommand no\nEnableReloadCommand no\nEnableSelfCheckCommand no\nEnableStatsCommand no\nConcurrentDatabaseReload no\nSelfCheck 86400\n",config_path(db)?,config_path(&tmp)?,addr.port(),workers())).map_err(|e|e.to_string())?;
+        fs::write(&config,format!("DatabaseDirectory {}\nTemporaryDirectory {}\nTCPSocket {}\nTCPAddr 127.0.0.1\nForeground yes\n{}MaxThreads {}\nMaxQueue 8\nMaxScanTime 300000\nMaxFiles 200000\nMaxFileSize 512M\nMaxScanSize 1536M\nAlertExceedsMax yes\nAlertEncrypted yes\nEnableShutdownCommand no\nEnableReloadCommand no\nEnableSelfCheckCommand no\nEnableStatsCommand no\nConcurrentDatabaseReload no\nSelfCheck 86400\n",config_path(db)?,config_path(&tmp)?,addr.port(),if official{"OfficialDatabaseOnly yes\nFailIfCvdOlderThan 7\n"}else{""},workers())).map_err(|e|e.to_string())?;
         let log=fs::File::create(work.join("wt-clamd.log")).map_err(|e|e.to_string())?;
         let mut cmd=Command::new(exe);
         cmd.arg(format!("--config-file={}",config.display())).arg("--foreground").current_dir(exe.parent().ok_or("Ruta motor inválida")?).stdin(Stdio::null()).stdout(Stdio::from(log.try_clone().map_err(|e|e.to_string())?)).stderr(Stdio::from(log));
@@ -111,6 +112,37 @@ fn parse_reply(raw:&str,path:&str)->Result<String,String>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn live_resident_equivalence(){
+        // CI supplies the actual portable Windows executable and pinned fixture.
+        // Never allow the test database to be selected by production startup.
+        let Some(root)=std::env::var_os("WT_CLAMD_TEST_ROOT")else{return;};
+        let root=std::path::PathBuf::from(root);
+        let apk=std::path::PathBuf::from(std::env::var_os("WT_CLAMD_TEST_APK").unwrap());
+        let work=tempfile::tempdir().unwrap();
+        let db=work.path().join("db");fs::create_dir(&db).unwrap();
+        let bytes=fs::read(&apk).unwrap();
+        // Fixture hash supplied by the existing clamscan compatibility test.
+        let digest=std::env::var("WT_CLAMD_TEST_MD5").unwrap();
+        fs::write(db.join("fixture.hdb"),format!("{digest}:{}:WindozeTrust.TestFixture\n",bytes.len())).unwrap();
+        let cancel=AtomicBool::new(false);
+        let started=Instant::now();
+        let d=Daemon::start_inner(&root.join("clamav/clamd.exe"),&db,work.path(),&cancel,false).unwrap();
+        let startup=started.elapsed();
+        let clean=work.path().join("clean.txt");fs::write(&clean,b"benign fixture").unwrap();
+        let begin=Instant::now();
+        let addr=d.address();
+        let rows=thread::scope(|s|{
+            let a=s.spawn(||scan_at(addr,&apk,&cancel));
+            let b=s.spawn(||scan_at(addr,&clean,&cancel));
+            [a.join().unwrap().unwrap(),b.join().unwrap().unwrap()]
+        });
+        assert!(rows[0].contains("WindozeTrust.TestFixture")&&rows[0].ends_with(" FOUND"));
+        assert_eq!(rows[1],"OK");
+        assert_eq!(d.scan(&clean,&cancel).unwrap(),"OK");
+        println!("Resident ClamAV startup {:?}; three requests {:?}",startup,begin.elapsed());
+        drop(d);
+        assert!(TcpStream::connect_timeout(&addr,Duration::from_secs(1)).is_err());
+    }
     #[test]fn reply_must_be_for_requested_file(){
         assert_eq!(parse_reply("C:\\tmp\\a.apk: OK","C:\\tmp\\a.apk").unwrap(),"OK");
         assert!(parse_reply("C:\\tmp\\b.apk: OK","C:\\tmp\\a.apk").is_err());
