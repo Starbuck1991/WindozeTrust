@@ -47,6 +47,13 @@ def child(apk, rules, out):
             emit(log, "import_start")
             from quark.core.quark import Quark
             from quark.core.dextraceapkinfo import DexTraceImp
+            # -I does not expose the script directory; load only our sibling file.
+            from importlib.util import spec_from_file_location, module_from_spec
+            spec = spec_from_file_location("wt_graph", Path(__file__).with_name("quark-graph-experiment.py"))
+            optimization = module_from_spec(spec)
+            spec.loader.exec_module(optimization)
+            optimization.install()
+            emit(log, "experimental_graph_search")
             entry = next(iter(importlib.metadata.entry_points(
                 group="console_scripts", name="quark"))).load()
             emit(log, "import_done", quark=importlib.metadata.version("quark-engine"))

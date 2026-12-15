@@ -42,7 +42,9 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install only Quark and diagnostics
-        run: python -m pip install quark-engine==26.10.1 psutil
+        run: python -m pip install quark-engine==26.10.1 dextrace==26.9.1 psutil
+      - name: Verify graph equivalence against original Quark
+        run: python scripts/quark-graph-experiment.py
       - name: Fetch uploaded APK and fixed Quark rules
         shell: pwsh
         env:
@@ -71,6 +73,19 @@ jobs:
           $status=$LASTEXITCODE
           if ($status -eq 124) { Write-Warning 'Timed out; see saved partial rule results and stacks' }
           exit $status
+      - name: Compare with previous run's completed rules
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE_ID: ${{ matrix.id }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          if (-not (Test-Path "$root\result\profile.jsonl")) { throw 'No experimental results' }
+          gh run download 49649723139 --repo $env:GITHUB_REPOSITORY --name "quark-profile-$env:SAMPLE_ID" --dir "$root\baseline"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compare-quark-profiles.py "$root\baseline" "$root\result"
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7
         if: always()
         with:

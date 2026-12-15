@@ -1,6 +1,6 @@
 {
   "tag": "quark-test-apks",
   "samples": 14,
-  "reason": "Control: replace native timed stack dumper with Python frame sampling; preserve true timeout exit and exit code",
-  "attempt": 2
+  "attempt": 3,
+  "reason": "Exact frontier expansion and in-place union; compare all completed baseline rules"
 }
