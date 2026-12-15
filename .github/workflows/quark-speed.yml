@@ -1,0 +1,104 @@
+name: Quark speed optimization - Facebook
+on:
+  push:
+    branches: [diagnostics/quark-backends]
+    paths: ['diagnostics/quark-speed-request.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.samples.outputs.matrix }}
+    steps:
+      - name: Discover original APKs
+        id: samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/quark-test-apks" > release.json
+          python - <<'PY'
+          import json, os
+          expected = {
+              "com.facebook.katana.apk": "sha256:18739b87227485ff304bd488e54cbacd430625995182cd61ae444560c143b208"
+          }
+          assets = json.load(open("release.json"))["assets"]
+          selected = [{"id": a["id"], "name": a["name"], "url": a["browser_download_url"],
+                       "digest": a.get("digest") or "", "size": a["size"]}
+                      for a in assets if a["name"] in expected]
+          if len(selected) != len(expected) or {a["name"]: a["digest"] for a in selected} != expected:
+              raise SystemExit("Original APKs missing or changed")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix="+json.dumps({"include": selected})+"\n")
+          PY
+  profile:
+    needs: discover
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install only Quark and diagnostics
+        shell: pwsh
+        run: |
+          python -m pip install quark-engine==26.10.1 dextrace==26.9.1 psutil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze
+          python scripts/quark-graph-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-memory-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-speed-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch uploaded APK and fixed Quark rules
+        shell: pwsh
+        env:
+          APK_URL: ${{ matrix.url }}
+          APK_SHA: ${{ matrix.digest }}
+          APK_SIZE: ${{ matrix.size }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Invoke-WebRequest -Uri $env:APK_URL -OutFile "$root\sample.apk"
+          if ((Get-Item "$root\sample.apk").Length -ne [long]$env:APK_SIZE) { throw 'APK size mismatch' }
+          $hash=(Get-FileHash "$root\sample.apk" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:APK_SHA -and $env:APK_SHA -ne "sha256:$hash") { throw 'APK SHA-256 mismatch' }
+          $revision='9dbe0d018555769e906f28a9725742f9f861981d'
+          Invoke-WebRequest "https://codeload.github.com/ev-flow/quark-rules/zip/$revision" -OutFile "$root\rules.zip"
+          Expand-Archive "$root\rules.zip" -DestinationPath $root
+          Write-Host "APK SHA-256: $hash"
+      - name: Profile memory and speed optimization (900-second limit)
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          $rules="$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules"
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\compact" --timeout 900 --backend dextrace --optimize --memory-optimize --speed-optimize
+          exit $LASTEXITCODE
+      - name: Compare all 279 previously completed rules with memory-only run
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE_ID: ${{ matrix.id }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          if (-not (Test-Path "$root\compact\profile.jsonl")) { throw 'New profile missing' }
+          gh run download 49663117971 --repo $env:GITHUB_REPOSITORY --name "quark-memory-$env:SAMPLE_ID" --dir "$root\previous"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Previous memory-only profile summary:"
+          Get-Content "$root\previous\compact\summary.json" -Raw
+          python scripts/compare-quark-speed.py "$root\previous\compact" "$root\compact"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: quark-speed-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/quark-profile/compact/
+            ${{ runner.temp }}/quark-profile/previous/compact/
+          if-no-files-found: warn

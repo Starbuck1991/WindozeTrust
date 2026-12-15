@@ -1,0 +1,10 @@
+{
+  "samples": [
+    "com.facebook.katana.apk"
+  ],
+  "quark": "26.10.1",
+  "dextrace": "26.9.1",
+  "optimization": "graph+compact memory+exact speed",
+  "timeout_seconds": 900,
+  "baseline_run": 49663117971
+}
