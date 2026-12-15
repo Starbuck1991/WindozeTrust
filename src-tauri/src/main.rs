@@ -6,6 +6,7 @@ mod audit_session;
 mod privacy;
 mod scan_worker;
 mod scan_policy;
+mod clam_resident;
 mod pcap;
 mod phone_prompt;
 mod updates;

@@ -69,6 +69,7 @@ fn short(s:&str)->String{s.chars().take(400).collect()}
 struct Tools { paths:crate::updates::Paths }
 impl Tools {
     fn new(root:&str)->Self{Self{paths:crate::updates::paths(Path::new(root))}}
+    fn clamd(&self)->PathBuf{self.paths.engines.join("clamav/clamd.exe")}
     fn clam(&self)->PathBuf{self.paths.engines.join("clamav").join("clamscan.exe")}
     fn db(&self)->PathBuf{self.paths.db.clone()}
     fn quark(&self)->PathBuf{self.paths.engines.join("quark").join("Scripts").join("quark.exe")}
@@ -114,8 +115,9 @@ impl Tools {
     }
     fn fingerprint(&self,name:&str)->Option<String>{
         let mut h=Sha256::new();
-        h.update(b"WT-cache-v4-validity");
+        if matches!(name,"APKiD"|"Exodus"){h.update(b"WT-cache-v3");}else{h.update(b"WT-cache-v4-validity");}
         if name=="Quark"{h.update(b"rule-inventory-v1");}
+        if name=="ClamAV"{h.update(b"resident-policy-v1");if self.clamd().is_file(){h.update(hash(&self.clamd()).ok()?.as_bytes());}}
         h.update(name.as_bytes());
         // Managed engine slots are immutable; include slot and the actual
         // signature bytes, so a rules change invalidates only its own engine.
@@ -174,7 +176,7 @@ fn parse_worker(name:&'static str,output:&Path,expected:Option<&BTreeSet<String>
 }
 #[derive(Deserialize)]
 struct Cached{status:String,detail:String,evidence:Vec<String>}
-fn cache_path(root:&Path,engine:&str,rev:&str,sha:&str)->PathBuf{root.join("scan-cache-v4").join(engine).join(rev).join(format!("{sha}.json"))}
+fn cache_path(root:&Path,engine:&str,rev:&str,sha:&str)->PathBuf{root.join(if matches!(engine,"APKiD"|"Exodus"){"scan-cache-v3"}else{"scan-cache-v4"}).join(engine).join(rev).join(format!("{sha}.json"))}
 fn read_cache(root:&Path,engine:&'static str,rev:Option<&str>,sha:&str)->Option<EngineResult>{
     let p=cache_path(root,engine,rev?,sha);
     if fs::metadata(&p).ok()?.len()>1024*1024{return None;}
@@ -275,6 +277,37 @@ fn clam_batch_once(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&st
     outcomes
 }
 
+fn resident_batch(daemon:&mut crate::clam_resident::Daemon,jobs:&[Job],root:&Path,rev:Option<&str>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
+    let mut rows=Vec::new();let mut pending=Vec::new();
+    if !daemon.alive(){return rows;}
+    for (n,j) in jobs.iter().enumerate(){
+        if let Some(r)=job_cache(root,j,"ClamAV",rev){rows.push((n,r,true));}else{pending.push(n);}
+    }
+    let addr=daemon.address();
+    for group in pending.chunks(crate::clam_resident::workers()){
+        if cancel.load(Ordering::Relaxed){break;}
+        let group_rows=std::thread::scope(|s|{
+            let threads:Vec<_>=group.iter().map(|&n|s.spawn(move||{
+                let j=&jobs[n];let started=Instant::now();
+                progress(format!("Paquetes {done}/{total} · ClamAV residente · {}",j.label));
+                let mut r=match crate::clam_resident::scan_at(addr,&j.file,cancel){
+                    Ok(msg) if msg=="OK"=>result("ClamAV","clear","Sin coincidencias en las firmas oficiales disponibles.",vec![]),
+                    Ok(msg) if policy::clam_limit(&msg)=>result("ClamAV","unknown","Análisis incompleto por límite del motor o contenido cifrado.",vec![msg]),
+                    Ok(msg)=>result("ClamAV","finding","Coincidencia con firma del motor; requiere revisión.",vec![msg]),
+                    Err(e)=>missing("ClamAV",e),
+                };
+                r.elapsed_ms=Some(started.elapsed().as_millis() as u64);
+                (n,r,false)
+            })).collect();
+            threads.into_iter().filter_map(|t|t.join().ok()).collect::<Outcomes>()
+        });
+        if !daemon.alive(){break;}
+        for (n,r,cached) in group_rows{
+            write_cache(root,rev,&jobs[n].sha,&r);rows.push((n,r,cached));
+        }
+    }
+    rows
+}
 fn clam_batch(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,validated:&mut bool,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
     let mut rows=clam_batch_once(tools,jobs,root,work,rev,validated,cancel,progress,done,total,policy::CLAM_MS);
     let retry:Vec<usize>=rows.iter().filter(|(_,r,_)|r.status=="unknown"&&r.evidence.iter().any(|e|policy::retryable_clam_limit(e))).map(|(n,_,_)|*n).collect();
@@ -439,6 +472,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let revs:BTreeMap<_,_>=ENGINES.iter().map(|&name|(name,if enabled.contains(name){tools.fingerprint(name)}else{None})).collect();
     let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
     let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;let mut clam_validated=false;
+    let mut resident=if enabled.contains("ClamAV")&&!gate.stopped(){progress("ClamAV: cargando firmas una vez para la auditoría".into());match crate::clam_resident::Daemon::start(&tools.clamd(),&tools.db(),work.path(),cancel){Ok(d)=>Some(d),Err(e)=>{progress(format!("ClamAV: modo por lotes alternativo · {e}"));None}}}else{None};
     let parallel_quark=std::thread::available_parallelism().map(|n|n.get()>=8).unwrap_or(false);
     let mut cursor=0;
     while cursor<total&&!cancel.load(Ordering::Relaxed){
@@ -497,7 +531,18 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         let jobs=unique;
         // Separate heavy signature and DEX analyses to reduce resource contention.
         let t=Instant::now();
-        let clam=if enabled.contains("ClamAV"){clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}else{vec![]};
+        let clam=if enabled.contains("ClamAV"){
+            if let Some(d)=resident.as_mut(){
+                let rows=resident_batch(d,&jobs,root,rev("ClamAV"),cancel,progress,first,total);
+                if !gate.stopped()&&(!d.alive()||rows.len()!=jobs.len()||rows.iter().any(|(_,r,_)|r.status=="unknown"&&r.evidence.is_empty())){
+                    resident=None;progress("ClamAV: recuperación mediante escáner por lotes".into());
+                    // Never downgrade or discard an already verified signature.
+                    let mut fallback=clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total);
+                    for (n,r,cached) in rows{if r.status!="unknown"{if let Some(row)=fallback.iter_mut().find(|(i,_,_)|*i==n){*row=(n,r,cached);}else{fallback.push((n,r,cached));}}}
+                    fallback
+                }else{rows}
+            }else{clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}
+        }else{vec![]};
         *engine_times_ms.entry("ClamAV".into()).or_default()+=t.elapsed().as_millis() as u64;
         for (n,r,_) in &clam{if let Some(job)=jobs.get(*n){check_job(gate,job,r);}}
         let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
