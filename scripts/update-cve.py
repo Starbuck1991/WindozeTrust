@@ -207,6 +207,7 @@ def update_nvd(out,osv_file,previous=None):
         tmp=pathlib.Path(work)
         for year,ids in sorted(targets.items()):
             prefix=NVD+"nvdcve-2.0-"+year
+            print(f"WT_DETAIL|NVD {year}: checking metadata",flush=True)
             meta_path=tmp/"feed.meta"
             download_retry(prefix+".meta",meta_path,65536)
             meta=feed_meta(meta_path)
@@ -224,6 +225,7 @@ def update_nvd(out,osv_file,previous=None):
                 # A daily publication may occur between downloading META and
                 # GZIP; re-read META once if the declared content changed.
                 for attempt in range(2):
+                    print(f"WT_DETAIL|NVD {year}: downloading official feed",flush=True)
                     download_retry(prefix+".json.gz",compressed,512*1024**2)
                     try:
                         if compressed.stat().st_size!=meta["gz_size"]:
@@ -235,6 +237,7 @@ def update_nvd(out,osv_file,previous=None):
                             raise
                         download_retry(prefix+".meta",meta_path,65536)
                         meta=feed_meta(meta_path)
+                print(f"WT_DETAIL|NVD {year}: verifying and indexing",flush=True)
                 matches={}
                 for cve in iter_feed(raw):
                     id=cve["id"]
@@ -259,7 +262,9 @@ def update_nvd(out,osv_file,previous=None):
 def main(out):
     with tempfile.TemporaryDirectory() as tmp:
         tmp=pathlib.Path(tmp)
+        print("WT_DETAIL|Downloading Android OSV catalog",flush=True)
         zh=fetch(OSV,tmp/"osv.zip",256*1024*1024)
+        print("WT_DETAIL|Downloading CISA KEV catalog",flush=True)
         kh=fetch(KEV,tmp/"kev.json",32*1024*1024)
         kevdata=json.loads((tmp/"kev.json").read_text(encoding="utf-8-sig"))
         kev={v["cveID"] for v in kevdata["vulnerabilities"]}

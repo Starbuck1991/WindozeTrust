@@ -1,4 +1,4 @@
-use crate::adb;
+use crate::update_progress;
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs::{self,File,OpenOptions},path::{Path,PathBuf},time::Duration};
 use fs2::FileExt;
@@ -89,7 +89,7 @@ pub fn status(root:&Path)->UpdateStatus{
         Err(e)=>UpdateStatus{prepared:false,expected_profile:PROFILE,due:false,state:State::default(),error:Some(e)},
     }
 }
-pub fn run(root:&Path,force:bool,prepare:bool)->Result<UpdateStatus,String>{
+pub fn run(root:&Path,force:bool,prepare:bool,emit:&dyn Fn(update_progress::Progress))->Result<UpdateStatus,String>{
     let _guard=lock(root)?;
     let old=status(root);
     if old.error.is_some(){return Ok(old);}
@@ -105,7 +105,7 @@ pub fn run(root:&Path,force:bool,prepare:bool)->Result<UpdateStatus,String>{
     let root_arg=root.to_str().ok_or("Ruta local inválida")?;
     let mut args=vec!["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",script,"-Root",root_arg,"-SetupScript",setup,"-Profile",PROFILE,"-CveScript",cve.to_str().ok_or("Ruta CVE inválida")?];
     if force{args.push("-Force");}if prepare{args.push("-Prepare");}
-    let output=adb::capture(exe.to_str().ok_or("Ruta de PowerShell inválida")?,&args,Duration::from_secs(1800));
+    let output=update_progress::capture(exe.to_str().ok_or("Ruta de PowerShell inválida")?,&args,Duration::from_secs(1800),emit);
     let mut result=status(root);
     match output{
         Ok((0,_,_))=>{},

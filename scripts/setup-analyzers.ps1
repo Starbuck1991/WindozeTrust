@@ -13,12 +13,14 @@ $ProgressPreference = 'SilentlyContinue'
 if (-not $IsWindows -and $env:OS -ne 'Windows_NT') { throw 'Windows required.' }
 $Root = [IO.Path]::GetFullPath($Root)
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
+function Detail([string]$Message) { Write-Host "WT_DETAIL|$Message" }
 function Invoke-Checked {
     param([string]$Exe,[string[]]$Arguments)
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with code $LASTEXITCODE" }
 }
 function Install-Rules([string]$Destination) {
+    Detail 'Checking Quark rule revision'
     $headers=@{'User-Agent'='WindozeTrust';'Accept'='application/vnd.github+json'}
     $meta=Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/ev-flow/quark-rules/commits/master' -Headers $headers -TimeoutSec 60
     $sha=[string]$meta.sha
@@ -51,9 +53,11 @@ if (-not $Python -and -not $UpdateOnly) {
         $archive=Join-Path $Root 'python-runtime.tar.gz'
         $tmp=Join-Path $Root ('runtime-stage-'+[Guid]::NewGuid().ToString('N'))
         try {
+            Detail 'Downloading private Python runtime'
             Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.11.18%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz' -OutFile $archive -TimeoutSec 180
             if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '8b5c2975a210b47741382af0ed9d9308e7bb019600132b9eb6486d261f3fdd13') { throw 'Python runtime SHA-256 mismatch.' }
             New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            Detail 'Verifying and extracting Python runtime'
             Invoke-Checked (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf',$archive,'-C',$tmp)
             $candidate=Join-Path $tmp 'python\python.exe'
             if (-not (Test-Path -LiteralPath $candidate)) { throw 'Python executable missing from runtime.' }
@@ -69,6 +73,7 @@ if (-not $Python -and -not $UpdateOnly) {
 }
 function Ensure-Environment {
     param([string]$Name,[string[]]$Packages)
+    Detail "Preparing $Name environment"
     $venv = Join-Path $Root $Name
     $exe = Join-Path $venv 'Scripts\python.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
@@ -77,6 +82,7 @@ function Ensure-Environment {
         else { throw 'Python runtime unavailable.' }
     }
     if (-not $UpdateOnly) {
+        Detail "Installing $Name dependencies"
         Invoke-Checked $exe (@('-m','pip','install','--disable-pip-version-check') + $Packages)
         Invoke-Checked $exe @('-m','pip','check')
     }
@@ -127,6 +133,7 @@ if (-not $ClamAVDirectory -and -not $UpdateOnly -and -not (Test-Path -LiteralPat
     $archive = Join-Path $Root 'clamav-1.5.5.win.x64.zip'
     $stage = Join-Path $Root 'clamav-extract'
     try {
+        Detail 'Downloading ClamAV'
         Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip' -OutFile $archive -TimeoutSec 180
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4') { throw 'ClamAV archive integrity mismatch.' }
         Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force

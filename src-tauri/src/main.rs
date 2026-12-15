@@ -3,6 +3,7 @@ mod adb;
 mod audit;
 mod privacy;
 mod updates;
+mod update_progress;
 mod export;
 use tauri::{Emitter,Manager};
 use adb::Device;
@@ -14,7 +15,7 @@ async fn update_status(app:tauri::AppHandle)->Result<updates::UpdateStatus,Strin
 #[tauri::command]
 async fn update_analyzers(app:tauri::AppHandle,force:bool,prepare:bool)->Result<updates::UpdateStatus,String>{
     let root=managed_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move||updates::run(&root,force,prepare)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move||updates::run(&root,force,prepare,&|p|{let _=app.emit("update-progress",p);})).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
@@ -23,9 +24,9 @@ async fn list_devices(adb_path: String) -> Result<Vec<Device>, String> {
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, analyzer_path: String, network_csv: String) -> Result<Report, String> {
-    let root=if analyzer_path.trim().is_empty(){app.path().app_local_data_dir().map_err(|e|e.to_string())?.join("analyzers").to_string_lossy().into_owned()}else{analyzer_path};
+async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, network_csv: String) -> Result<Report, String> {
     let lock_root=managed_root(&app)?;
+    let root=lock_root.to_string_lossy().into_owned();
     tauri::async_runtime::spawn_blocking(move || {let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, &network_csv, &|msg|{let _=app.emit("audit-progress",msg);})})
         .await.map_err(|e| e.to_string())?
 }

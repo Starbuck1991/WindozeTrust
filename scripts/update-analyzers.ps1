@@ -16,6 +16,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Root = [IO.Path]::GetFullPath($Root)
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 $statePath = Join-Path $Root 'update-state.json'
+function Stage([string]$Name,[int]$Done,[string]$Message) { Write-Host "WT_STAGE|$Name|$Done|6|$Message" }
 function Now { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Invoke-Checked {
     param([string]$Exe,[string[]]$Arguments)
@@ -143,8 +144,10 @@ if (-not $Force -and $state.last_attempt -gt ((Now)-86400) -and $state.last_atte
 if (-not $state.engine_dir -and -not $Prepare) { Write-Output 'Initial preparation requires explicit action'; exit 0 }
 $state.last_attempt=Now
 Save-State $state
+Stage 'engines' 0 'Checking engine versions'
 # Engine slots stay at their original absolute path; Python venv launchers are not relocatable.
 if ($state.profile -ne $Profile -or -not $state.engine_dir) {
+    Stage 'engines' 0 'Preparing private runtime and engines'
     $state.sources.engines.last_attempt=Now
     $slot=New-Slot 'engines'
     try {
@@ -182,7 +185,10 @@ $active=Full $state.engine_dir
 
 # Each catalog is updated independently. No updater writes into the active catalog.
 # The state file is the atomic publication point.
+$done=1
 foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
+    Stage $source $done "Checking $source"
+    $done++
     if ($source -eq 'clamav' -and $SkipClamDatabase) { continue }
     # Respect CDN rate limiting even on repeated manual clicks. The failure
     # time is persisted in the state independently of the active database.
@@ -283,6 +289,7 @@ foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
+Stage 'cleanup' 6 'Finalizing local snapshots'
 # Preserve current and previous data snapshots, clean only our old unreferenced GUID directories.
 $keep=@()
 foreach ($path in @($state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file,$state.nvd_file)+@($state.previous.Values)) {
