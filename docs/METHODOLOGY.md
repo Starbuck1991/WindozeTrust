@@ -1,24 +1,40 @@
-# Methodology (draft)
-A trust index is a reproducible summary of observed evidence, not a probability that the device is safe or a certification of a manufacturer. Nationality is not a scoring criterion.
+# Methodology (provisional)
+A trust index summarizes evidence, not the probability that a phone is safe or a certification of a manufacturer. Nationality is not a scoring criterion. See [analyzers and limitations](ANALYZERS.md).
 
-## Two independent audit domains
-- **Device security against external threats**: boot integrity, bootloader lock, verity, SELinux, build and ADB configuration, patch recency and future detection of malware in third-party applications.
-- **Privacy with respect to manufacturer-deployed software**: preinstalled package provenance, granted sensitive permissions and privileges, special access, local malware/spyware detection in preinstalled software, and network behavior attributed to applications.
+## Independent indices (protection-privacy-simulation-v2)
 
-Evidence can inform both domains without rerunning tests or double-counting it within a score. Current inventory and permission checks include the active user's applications and do not establish manufacturer attribution. System-package flags are not proof that the manufacturer authored or installed the package; third-party flags likewise do not prove later installation. Future analysis must establish provenance (where available) and distinguish manufacturer, bundled partners and user-installed apps. An unknown provenance remains unknown.
+Security measures protection against threats, not the absence of known malware. Privacy measures exposure to tracking and espionage by installed software. No combined score is produced. Package partition and system/third-party flags are evidence of placement, not proof of authorship or installation time.
 
-The JSON report tags checks by their primary domain. The interface and JSON report expose separate security and privacy assessments, each with its own nullable 0–100 score and verdict. Scores remain null and verdicts inconclusive until the relevant methodology and necessary evidence are available. No combined score is calculated; weights and coverage thresholds are not finalized. A secure boot chain cannot compensate for observed privacy abuse. A privacy finding does not automatically imply a vulnerability to outside attackers.
+| Security category | Points |
+|---|---:|
+| Vulnerability candidates | 20 |
+| System integrity | 20 |
+| Isolation, privileges and root | 15 |
+| Patches and update policy | 10 |
+| Installation protection | 10 |
+| Data protection | 10 |
+| Dynamic protection (simulated) | 10 |
+| Debug and administration | 5 |
+| Total | 100 |
 
-Record each test as pass, finding, inconclusive, not run or error, with evidence and limitations. Missing data must never count as a pass. Report coverage separately (completed applicable test weight / total applicable weight), and suppress a composite score when critical tests or adequate coverage are missing. Confirmed serious findings must not be hidden by averaging. Avoid double-counting signatures and overlapping evidence. Network destinations, sensitive permissions and unsigned/unrecognized packages alone are not proof of malware.
+| Privacy category | Points | Individual weights |
+|---|---:|---|
+| Granted permissions | 25 | Camera/mic 7, communications data 6, location 6, files/identifiers 6 |
+| Code behavior | 25 | Collection 10, persistence 7, remote execution/loading 8 |
+| Special access and privileges | 15 | Accessibility 6, notifications 4, keyboards/administration 5 |
+| Tracking | 10 | Advertising 5, telemetry 5 |
+| User control | 15 | Revocation restrictions 8, factory partition placement 7 |
+| Dynamic network audit (simulated) | 10 | Network tests 10 |
+| Total | 100 | |
 
-Version test definitions, weights and thresholds; calibrate against known clean and malicious samples under controlled conditions before publishing a score. Document device build, scenario, duration and rule versions. Never claim absence of spyware, including dormant code, compromised firmware or encrypted exfiltration.
+The privacy weights reflect network observation as corroboration and a way to find behavior missed by static tools, not proof of transmitted personal data. The split within each category is provisional. Security weights are unchanged. The source of truth is the weighted definitions in audit.rs.
 
-## Basic ADB tests (basic-adb-v0.3)
-The active Android user is queried automatically. Read-only tests cover boot state, bootloader lock, verity, SELinux, build type, signing tags, debuggability, ADB authorization configuration, patch age (provisional 90-day threshold based on PC UTC date), system/third-party inventory, selected granted permissions, privileged package flags, accessibility, notification listeners, keyboards, always-on VPN and device/profile owners.
-Property values and package state are self-reported, not attested. Permission parsing is best effort; partial package/user coverage is unknown. A grant or configured service is not proof of actual use or malware. Inventory and permission enumeration are informational, not security passes. Warnings require review; unknown values are never passes. Device/profile owner listing does not cover every active administrator. Other users, AppOps and firmware internals are not covered. Neither domain receives a numeric score or favorable verdict until its required checks and scoring methodology are implemented and validated. A confirmed compromise must override a favorable verdict in the affected domain; missing evidence in one domain must not influence the other.
+## Evaluation
+Pass earns the test's weight; warning earns the weight minus its penalty (or zero when no graded penalty exists); unknown and informational tests earn zero and remain unmeasured. Correlated review indicators use a provisional half-weight penalty rounded up, not a finding of wrongdoing. CVE candidates use the highest severity penalty for applicable base-branch candidates; variants remain qualified. No score is normalized over available evidence.
 
-## Local privacy pipeline (local-privacy-v0.4)
-Acquired APKs (including splits) are hashed and scanned locally. Package scope, installer and partition location are clues, not confirmed manufacturer authorship. Local engine signature/heuristic/tracker matches require review; skipped inputs, missing dependencies and timeouts are unknown. Quark confidence is a rule-match measure, not a probability of malware. APKiD matches are informational. ClamAV uses official signatures with a provisional seven-day freshness check and reports limit/encrypted alerts as unknown. Exodus-compatible analysis matches the upstream public code_signature expressions against Androguard DEX class names using a cached public tracker database; exodus-core is not installed. Certificate extraction is not cryptographic signature verification. Imported PCAPdroid CSV records IPs, ports, package, counts and optionally hostnames; host matches against Exodus network signatures are evidence only. Capture identity, completeness, time window and encrypted contents are not independently validated. The numeric privacy score and favorable verdict are withheld pending validation and attributable coverage. A 30-minute acquisition/scan budget is provisional; in-flight subprocesses may finish later than the budget.
+The dynamic suite is not executed. Each index assumes 10 points, explicitly marked simulated. Real coverage excludes the simulated points. A provisional score is emitted if real evidence exists; it is incomplete when weighted or critical tests remain unknown. No favorable shield is permitted during simulation. A confirmed compromise, explicitly marked and supported by evidence, invalidates the affected index regardless of weight. This is a scoring contract for future validated findings, not an implemented exfiltration detector. A warning or domain connection alone must never be treated as confirmation.
 
-## Security index v0.5 (provisional)
-Security weights: third-party malware 30, OSV/KEV vulnerability candidates 20, integrity 20 (boot 5, bootloader 4, verity 2, SELinux 4, debuggable 2, authenticated ADB 1, build type 1, signing tags 1), patch age 15, root indicators 10, configuration 5 (encryption 2, unknown-source AppOps 1, screen credential 2). A pass earns its weight, a warning earns zero but counts toward observed coverage, unknown earns zero and lowers coverage. No index if coverage <80% or any critical test (third-party malware, CVE, boot, lock, SELinux, root) is unknown. A score is an absolute evidence score, not normalized over available evidence. A favorable shield requires 100% coverage and no warnings. A heuristic match is not a confirmed compromise. Tests remain provisional until physical-device calibration. No privacy score is produced. APK analysis prioritizes third-party packages before system packages within the shared time budget. Root checks never execute su. Lock credential parser reads only the selected user's credential type from dumpsys lock_settings, not credentials. NVD official yearly JSON 2.0 data feeds enrich only the CVE identifiers in the local Android OSV catalog, retaining CVSS and source; no inference from NVD CPE alone. Each feed is validated against its published uncompressed size and SHA-256 META values. Unchanged feed and alias selection reuse previous results; missing NVD records are counted and not silently interpreted as no vulnerability. NVD updates are independent and require no key; missing NVD does not invalidate OSV/KEV candidate matching. 
+## Evidence and limitations
+Read-only ADB properties are self-reported, not independently attested. Inventory, permission grants, privilege flags, package identities, fixed runtime flags and enabled special accesses are correlated per application. Quark code patterns are not proof of execution; Exodus library matches are not proof of tracking activity; APKiD is complementary and unweighted. Missing packages, unsupported formats and timeouts are unknown. No antivirus scan is performed. OSV and CISA KEV identify candidate vulnerabilities; NVD enriches known CVE identifiers with CVSS, not independent firmware applicability. Root checks never execute su. Screen-lock checks do not read user secrets.
+
+Future dynamic tests must be deterministic and use synthetic data, fixed conditions and expected results, with explicit limitations of encrypted traffic, attribution and observation windows. No PCAPdroid capture or phone modification is performed in the simulation. Physical-device calibration and validation of the scoring methodology are still necessary. Never claim absence of spyware from missing findings.

@@ -81,3 +81,5 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 @media(prefers-reduced-motion:reduce){.phone-spinner{animation:none}}
 
 .audit-blocked .block-detail,.block-detail{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}.audit-blocked .primary{margin-top:0}.audit-blocked .phone-dialog-icon{color:var(--error)}
+
+.check-status.compromised{color:#f87171}:root[data-mode="light"] .check-status.compromised{color:#b91c1c}

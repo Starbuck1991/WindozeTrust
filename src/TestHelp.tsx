@@ -5,7 +5,7 @@ const explanations: Record<string,string> = {
  patch:"Compara la fecha del parche de seguridad declarada por Android con la fecha del PC. Un parche antiguo aumenta el riesgo de vulnerabilidades conocidas, pero una fecha reciente no demuestra que todos los parches estén instalados.",
  inventory:"Enumera paquetes del usuario activo, rutas de APK, instalador declarado y, cuando se puede, huellas SHA-256. La ubicación en una partición del sistema es un indicio de preinstalación, no prueba de autoría.",
  permissions:"Examina permisos sensibles concedidos, privilegios y accesos especiales. Tener un permiso no demuestra que se utilice ni que se envíen datos.",
- network:"Módulo dinámico pendiente de desarrollo. Se asumen 35 puntos exclusivamente para la simulación; no hay captura ni evidencia real.",
+ network:"Módulo dinámico pendiente de desarrollo. Se asumen 10 puntos exclusivamente para la simulación; no hay captura ni evidencia real.",
  network_security:"Se asumen 10 puntos de protección dinámica solo para desarrollo, sin ejecutar las pruebas.",
  code:"Patrones de comportamiento estático Quark correlacionados con permisos y privilegios. No demuestran espionaje ni ejecución.",
  tracking:"Firmas Exodus y sus categorías declaradas. La presencia de una biblioteca no demuestra que transmita datos.",
