@@ -1,4 +1,4 @@
-use crate::adb;
+use crate::{adb,privacy};
 use chrono::{NaiveDate, Utc};
 use serde::Serialize;
 use std::collections::{BTreeMap,BTreeSet};
@@ -25,6 +25,7 @@ pub struct Report {
     checks: Vec<Check>,
     security: DomainAssessment,
     privacy: DomainAssessment,
+    analysis: privacy::ScanReport,
 }
 fn shell(path:&str,serial:&str,cmd:&[&str])->Result<String,String>{
     let mut args=vec!["-s",serial,"shell"];args.extend_from_slice(cmd);
@@ -148,7 +149,7 @@ fn permission_checks(path:&str,serial:&str,user:&str,known:&BTreeSet<String>)->V
             format!("{} aplicaciones con indicador PRIVILEGED declarado; bloques {}/{}. No implica malware.",data.privileged.len(),data.packages.len(),known.len()),data.privileged.into_iter().collect()),
     ]
 }
-pub fn run(path:&str,serial:&str)->Result<Report,String>{
+pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(String))->Result<Report,String>{
     if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
     let properties=[
         ("manufacturer","Fabricante","ro.product.manufacturer"),
@@ -210,7 +211,11 @@ pub fn run(path:&str,serial:&str)->Result<Report,String>{
             None=>unknown(id,"inventory",title,"Inventario no disponible."),
         });
     }
-    Ok(Report{methodology:"basic-adb-v0.3",observations,system_packages,third_party_packages,inventory_errors,checks,security:DomainAssessment::inconclusive(),privacy:DomainAssessment::inconclusive()})
+    let analysis=privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,network,progress);
+    let engine_findings=analysis.packages.iter().flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
+    checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
+    checks.push(check("network_import","network","Conexiones PCAPdroid",if analysis.network.status=="finding"{Status::Warning}else if analysis.network.status=="info"{Status::Info}else{Status::Unknown},analysis.network.detail.clone(),vec![]));
+    Ok(Report{methodology:"local-privacy-v0.4",observations,system_packages,third_party_packages,inventory_errors,checks,security:DomainAssessment::inconclusive(),privacy:DomainAssessment::inconclusive(),analysis})
 }
 #[cfg(test)]
 mod tests{

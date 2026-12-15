@@ -4,8 +4,13 @@ use wait_timeout::ChildExt;
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Device { pub serial: String, pub state: String, pub model: String }
 
-pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
-    let program = if path.is_empty() { "adb" } else { path };
+fn read_bounded(r:&mut impl Read)->std::io::Result<Vec<u8>>{
+    const LIMIT:usize=16*1024*1024+1;
+    let mut data=Vec::new();let mut buf=[0u8;8192];
+    loop{let n=r.read(&mut buf)?;if n==0{break;}let keep=n.min(LIMIT.saturating_sub(data.len()));data.extend_from_slice(&buf[..keep]);}
+    Ok(data)
+}
+pub fn capture(program: &str, args: &[&str], timeout: Duration) -> Result<(i32,String,String), String> {
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)] {
@@ -15,17 +20,21 @@ pub fn run(path: &str, args: &[&str]) -> Result<String, String> {
     let mut child = cmd.spawn().map_err(|e| format!("ADB: {e}. Comprueba la ruta a adb.exe."))?;
     let mut stdout = child.stdout.take().ok_or("ADB stdout no disponible")?;
     let mut stderr = child.stderr.take().ok_or("ADB stderr no disponible")?;
-    let out = thread::spawn(move || { let mut b=Vec::new(); stdout.read_to_end(&mut b).map(|_| b) });
-    let err = thread::spawn(move || { let mut b=Vec::new(); stderr.read_to_end(&mut b).map(|_| b) });
-    let status = match child.wait_timeout(Duration::from_secs(30)) {
+    let out = thread::spawn(move || read_bounded(&mut stdout));
+    let err = thread::spawn(move || read_bounded(&mut stderr));
+    let status = match child.wait_timeout(timeout) {
         Ok(Some(s)) => s,
-        Ok(None) => { let _=child.kill(); let _=child.wait(); return Err("ADB: tiempo de espera agotado (30 s)".into()); }
+        Ok(None) => { let _=child.kill(); let _=child.wait(); return Err(format!("Tiempo de espera agotado ({} s)",timeout.as_secs())); }
         Err(e) => { let _=child.kill(); let _=child.wait(); return Err(e.to_string()); }
     };
     let bytes=out.join().map_err(|_| "Error leyendo ADB")?.map_err(|e| e.to_string())?;
     let errors=err.join().map_err(|_| "Error leyendo ADB")?.map_err(|e| e.to_string())?;
-    if !status.success() { return Err(format!("ADB: {}",String::from_utf8_lossy(&errors).trim())); }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    if bytes.len()>16*1024*1024 || errors.len()>16*1024*1024 {return Err("Salida del proceso demasiado grande".into());}
+    Ok((status.code().unwrap_or(-1),String::from_utf8_lossy(&bytes).into_owned(),String::from_utf8_lossy(&errors).into_owned()))
+}
+pub fn run(path:&str,args:&[&str])->Result<String,String>{
+    let (code,out,err)=capture(if path.is_empty(){"adb"}else{path},args,Duration::from_secs(30))?;
+    if code!=0{return Err(format!("ADB: {}",err.trim()));}Ok(out)
 }
 pub fn parse_devices(raw: &str) -> Vec<Device> {
     raw.lines().filter_map(|line| {
