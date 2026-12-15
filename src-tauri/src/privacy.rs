@@ -194,6 +194,7 @@ fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
 }
 #[derive(Clone)]
 struct Job{package:usize,apk:usize,file:PathBuf,sha:String,size:u64,required:bool,label:String,cached:Vec<EngineResult>}
+fn apk_label(package:&str,remote:&str)->String{format!("{package} · {}",remote.rsplit('/').next().unwrap_or(remote))}
 fn job_cache(root:&Path,job:&Job,name:&'static str,rev:Option<&str>)->Option<EngineResult>{job.cached.iter().find(|r|r.engine==name).cloned().or_else(||read_cache(root,name,rev,&job.sha))}
 fn mandatory_engine(name:&str)->bool{matches!(name,"ClamAV"|"Quark")}
 fn valid_malware_result(r:&EngineResult)->bool{policy::mandatory_result(r.engine,r.status)}
@@ -289,7 +290,7 @@ fn resident_batch(daemon:&mut crate::clam_resident::Daemon,jobs:&[Job],root:&Pat
         let group_rows=std::thread::scope(|s|{
             let threads:Vec<_>=group.iter().map(|&n|s.spawn(move||{
                 let j=&jobs[n];let started=Instant::now();
-                progress(format!("Paquetes {done}/{total} · ClamAV residente · {}",j.label));
+                progress(format!("Paquetes {done}/{total} · ClamAV · {}",j.label));
                 let mut r=match crate::clam_resident::scan_at(addr,&j.file,cancel){
                     Ok(msg) if msg=="OK"=>result("ClamAV","clear","Sin coincidencias en las firmas oficiales disponibles.",vec![]),
                     Ok(msg) if policy::clam_limit(&msg)=>result("ClamAV","unknown","Análisis incompleto por límite del motor o contenido cifrado.",vec![msg]),
@@ -494,7 +495,7 @@ fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTr
                                 batch_bytes+=size;session.save_apk(record.remote_path.clone(),size,sha.clone());(size,sha,vec![])
                             })};
                             match acquired{
-                                Ok((size,sha,cached))=>{remaining-=size;record.bytes=Some(size);record.sha256=Some(sha.clone());jobs.push(Job{package:packages.len(),apk:item.apks.len(),file,sha,size,required:item.scope=="third_party",label:format!("{} · {}",item.package,record.remote_path),cached});},
+                                Ok((size,sha,cached))=>{remaining-=size;record.bytes=Some(size);record.sha256=Some(sha.clone());jobs.push(Job{package:packages.len(),apk:item.apks.len(),file,sha,size,required:item.scope=="third_party",label:apk_label(&item.package,&record.remote_path),cached});},
                                 Err(e)=>{record.error=Some(e);let _=fs::remove_file(&file);}
                             }
                         }
@@ -620,6 +621,9 @@ mod tests{
         assert!(validate_quark_rules(&[one.clone(),two],&expected).is_ok());
         assert!(validate_quark_rules(&[one.clone()],&expected).is_err());
         assert!(validate_quark_rules(&[one.clone(),one],&expected).is_err());
+    }
+    #[test]fn apk_progress_label_uses_basename(){
+        assert_eq!(apk_label("com.block.juggle","/data/app/~~example/com.block.juggle-example/split_config.arm64_v8a.apk"),"com.block.juggle · split_config.arm64_v8a.apk");
     }
     #[test]fn installer_whitespace(){
         let m=installer_map("package:com.test  installer=com.android.vending\npackage:com.other installer=null\n");
