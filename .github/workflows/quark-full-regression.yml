@@ -1,0 +1,175 @@
+name: Quark full regression - 14 original APKs
+on:
+  push:
+    branches: [diagnostics/quark-backends]
+    paths: ['diagnostics/quark-full-request.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.samples.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Discover original APKs
+        id: samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/quark-test-apks" > release.json
+          python - <<'PY'
+          import json, os
+          request = json.load(open("diagnostics/quark-full-request.json"))
+          expected = {a["name"]: a for a in request["samples"]}
+          if len(expected) != 14:
+              raise SystemExit("Expected all 14 original APKs")
+          assets = json.load(open("release.json"))["assets"]
+          selected = []
+          for a in assets:
+              if a["name"] not in expected:
+                  continue
+              fixed = expected[a["name"]]
+              if any(a[k] != fixed[k] for k in ("id", "size", "digest")):
+                  raise SystemExit("Original APK changed: "+a["name"])
+              ref = request["reference_runs"].get(str(a["id"]), {})
+              selected.append({"id": a["id"], "name": a["name"], "url": a["browser_download_url"],
+                  "digest": a["digest"], "size": a["size"],
+                  "ref_run": ref.get("run", 0), "ref_artifact": ref.get("artifact", "")})
+          if len(selected) != 14 or {a["name"] for a in selected} != set(expected):
+              raise SystemExit("Original APKs missing or duplicated")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix="+json.dumps({"include": selected})+"\n")
+          PY
+  profile:
+    needs: discover
+    name: ${{ matrix.name }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 14
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install only Quark and diagnostics
+        shell: pwsh
+        run: |
+          python -m pip install quark-engine==26.10.1 dextrace==26.9.1 psutil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze
+          python scripts/quark-graph-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-memory-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-speed-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch uploaded APK and fixed Quark rules
+        shell: pwsh
+        env:
+          APK_URL: ${{ matrix.url }}
+          APK_SHA: ${{ matrix.digest }}
+          APK_SIZE: ${{ matrix.size }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Invoke-WebRequest -Uri $env:APK_URL -OutFile "$root\sample.apk"
+          if ((Get-Item "$root\sample.apk").Length -ne [long]$env:APK_SIZE) { throw 'APK size mismatch' }
+          $hash=(Get-FileHash "$root\sample.apk" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:APK_SHA -and $env:APK_SHA -ne "sha256:$hash") { throw 'APK SHA-256 mismatch' }
+          $revision='9dbe0d018555769e906f28a9725742f9f861981d'
+          Invoke-WebRequest "https://codeload.github.com/ev-flow/quark-rules/zip/$revision" -OutFile "$root\rules.zip"
+          Expand-Archive "$root\rules.zip" -DestinationPath $root
+          Write-Host "APK SHA-256: $hash"
+      - name: Profile memory and speed optimization (900-second limit)
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          $rules="$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules"
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\compact" --timeout 900 --backend dextrace --optimize --memory-optimize --speed-optimize
+          exit $LASTEXITCODE
+      - name: Compare against original complete-battery results
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE_ID: ${{ matrix.id }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          if (-not (Test-Path "$root\compact\profile.jsonl")) { throw 'New profile missing' }
+          gh run download 49649723139 --repo $env:GITHUB_REPOSITORY --name "quark-profile-$env:SAMPLE_ID" --dir "$root\original"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compare-quark-battery.py "$root\original" "$root\compact" --label original
+          exit $LASTEXITCODE
+      - name: Compare with previous completed optimized reference
+        if: ${{ always() && matrix.ref_run != 0 }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_RUN: ${{ matrix.ref_run }}
+          REF_ARTIFACT: ${{ matrix.ref_artifact }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          if (-not (Test-Path "$root\compact\profile.jsonl")) { throw 'New profile missing' }
+          gh run download $env:REF_RUN --repo $env:GITHUB_REPOSITORY --name $env:REF_ARTIFACT --dir "$root\reference"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compare-quark-battery.py "$root\reference\compact" "$root\compact" --label optimized-reference --full
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: quark-full-${{ matrix.id }}
+          path: ${{ runner.temp }}/quark-profile/compact/
+          if-no-files-found: warn
+  summary:
+    needs: profile
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Gather independent APK profiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --pattern 'quark-full-*' --dir results || echo "::warning::Some profiles unavailable"
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          request = json.load(open("diagnostics/quark-full-request.json"))
+          lines = ["## Quark full regression", "", "| APK | Analysis | Rules | Seconds | Peak MiB | Original comparison | Optimized reference |", "|---|---|---:|---:|---:|---|---|"]
+          passed = 0
+          for sample in request["samples"]:
+              root = Path("results") / ("quark-full-"+str(sample["id"]))
+              def read(name):
+                  path = root / name
+                  return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+              s = read("summary.json")
+              o = read("comparison-original.json")
+              r = read("comparison-optimized-reference.json")
+              reference_required = str(sample["id"]) in request["reference_runs"]
+              ok = s.get("status") == "complete" and o.get("verified") and (not reference_required or r.get("verified"))
+              passed += bool(ok)
+              lines.append("| {} | {} | {}/{} | {} | {} | {} | {} |".format(
+                  sample["name"], s.get("status", "missing"),
+                  s.get("rules_completed", 0), s.get("rules_expected", "?"),
+                  round(s["seconds"], 2) if "seconds" in s else "-",
+                  round(s["peak_rss_bytes"]/2**20, 2) if "peak_rss_bytes" in s else "-",
+                  "PASS" if o.get("verified") else "FAIL / missing",
+                  "PASS" if r.get("verified") else ("FAIL / missing" if reference_required else "N/A")))
+          lines += ["", f"**Validated: {passed}/14.**"]
+          report = "\n".join(lines)+"\n"
+          print(report)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              out.write(report)
+          Path("battery-summary.md").write_text(report, encoding="utf-8")
+          if passed != 14:
+              raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: quark-full-summary
+          path: battery-summary.md
+          if-no-files-found: warn

@@ -1,0 +1,112 @@
+{
+  "samples": [
+    {
+      "id": 887053529,
+      "name": "com.duckduckgo.mobile.android.apk",
+      "size": 74233970,
+      "digest": "sha256:1c473d877336fc64c8614b50ee1b9769646b05b0f612722d417c193a15658eac"
+    },
+    {
+      "id": 887054292,
+      "name": "com.facebook.katana.apk",
+      "size": 254615298,
+      "digest": "sha256:18739b87227485ff304bd488e54cbacd430625995182cd61ae444560c143b208"
+    },
+    {
+      "id": 887056833,
+      "name": "com.facebook.services.apk",
+      "size": 3869908,
+      "digest": "sha256:e8c75778f64998b2a5b3b6adbf997d4072d05855f349eede88079ad2829941d1"
+    },
+    {
+      "id": 887056897,
+      "name": "com.google.android.apps.messaging.apk",
+      "size": 96204420,
+      "digest": "sha256:70a6d9edad1ae3e1bb5f2bc08ed3a43cfec49d78be6ba9c391027a843119095a"
+    },
+    {
+      "id": 887057818,
+      "name": "com.google.android.apps.photos.apk",
+      "size": 74925307,
+      "digest": "sha256:e5ddf996b9e0c9ff7248381809d19504a0871585d8b092ba4d2f63b99315bb81"
+    },
+    {
+      "id": 887058684,
+      "name": "com.google.android.apps.youtube.music.apk",
+      "size": 82465676,
+      "digest": "sha256:064f2d78168f43b2b6bb351d77561fded0229ee6d7c065ee59754888b7e6c31a"
+    },
+    {
+      "id": 887059405,
+      "name": "com.google.android.gms.apk",
+      "size": 193882858,
+      "digest": "sha256:fc539e9d3a89675f3bcc86710be612671a76ed2471ce2cf46f38d5fdf2585f33"
+    },
+    {
+      "id": 887060956,
+      "name": "com.google.android.googlequicksearchbox.apk",
+      "size": 280483564,
+      "digest": "sha256:7fdb9d6edb6279cd3f42e214dadf5b2094e2ea2466be5d8b3f7a1e65be98a63b"
+    },
+    {
+      "id": 887063679,
+      "name": "com.google.android.youtube.apk",
+      "size": 68347089,
+      "digest": "sha256:1f66d609587657c0181e142129bb182bff62e7cc5a7a5209188d6243a5e35f4e"
+    },
+    {
+      "id": 887064081,
+      "name": "com.instagram.android.apk",
+      "size": 288587474,
+      "digest": "sha256:d12d15e633ce9d76ccf903eec5f950e99404c2ca28d62d8ac2c99b89e58c79d3"
+    },
+    {
+      "id": 887066604,
+      "name": "com.linkedin.android.apk",
+      "size": 98563344,
+      "digest": "sha256:28accafdd566f2e952bf8d9e29a59b2ecff7952bcbfb3945704b4fcd8aff0aee"
+    },
+    {
+      "id": 887067711,
+      "name": "com.opera.browser.apk",
+      "size": 60331943,
+      "digest": "sha256:b315c83238c0b64941d86b745f8e8d5a6a81e5b260c051839f12123997e299eb"
+    },
+    {
+      "id": 887068284,
+      "name": "com.tiktok.lite.go.apk",
+      "size": 68691841,
+      "digest": "sha256:0754c301dfbeffe57eb4d01aec1d16434810fad2c9ecb2497711259c20a4b170"
+    },
+    {
+      "id": 887069050,
+      "name": "com.zhiliaoapp.musically.go.apk",
+      "size": 101823544,
+      "digest": "sha256:b7b37e26b44054c8d11596c114ec7a268184d2273f0da3b5846d52ac1c13cf32"
+    }
+  ],
+  "quark": "26.10.1",
+  "dextrace": "26.9.1",
+  "rule_revision": "9dbe0d018555769e906f28a9725742f9f861981d",
+  "optimizations": [
+    "graph",
+    "compact-memory",
+    "exact-speed"
+  ],
+  "timeout_seconds": 900,
+  "original_run": 49649723139,
+  "reference_runs": {
+    "887053529": {
+      "run": 49662543700,
+      "artifact": "quark-memory-duckduckgo"
+    },
+    "887054292": {
+      "run": 49666756593,
+      "artifact": "quark-speed-887054292"
+    },
+    "887064081": {
+      "run": 49663117971,
+      "artifact": "quark-memory-887064081"
+    }
+  }
+}
