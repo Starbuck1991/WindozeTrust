@@ -5,16 +5,21 @@ import { ShieldCheck, Smartphone, RefreshCw, Terminal, ScanSearch, Database, Net
 type Device = { serial: string; state: string; model: string };
 type Observation = { id: string; label: string; value: string | null; error: string | null };
 type Verdict = "inconclusive" | "passed" | "compromised";
-type Check = { id: string; module: string; title: string; status: "pass" | "warning" | "info" | "unknown"; detail: string; evidence: string[] };
+type Check = { domain: "security" | "privacy"; id: string; module: string; title: string; status: "pass" | "warning" | "info" | "unknown"; detail: string; evidence: string[] };
 type Report = { checks: Check[]; verdict: Verdict; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[]; score: number | null };
-const modules = [
-  { icon: ScanSearch, name: "Malware y spyware", id: "malware", description: "Firmas locales y análisis estático", ready: false },
-  { icon: Database, name: "Aplicaciones preinstaladas", id: "inventory", description: "Inventario ADB; análisis APK pendiente", ready: true },
-  { icon: Network, name: "Tráfico de red", id: "network", description: "Captura y atribución por aplicación", ready: false },
-  { icon: LockKeyhole, id: "permissions", name: "Permisos y privilegios", description: "Permisos concedidos y accesos sensibles", ready: true },
-  { icon: ShieldCheck, id: "integrity", name: "Integridad del sistema", description: "Arranque, SELinux y configuración de seguridad", ready: true },
-  { icon: Calendar, name: "Parches de seguridad", id: "patch", description: "Antigüedad del parche declarado", ready: true },
-];
+const groups = [
+  { id: "security", title: "Seguridad del dispositivo", description: "Protección frente a amenazas externas.", modules: [
+    { icon: ShieldCheck, id: "integrity", name: "Integridad del sistema", description: "Arranque, SELinux y configuración de seguridad", ready: true },
+    { icon: Calendar, id: "patch", name: "Parches de seguridad", description: "Antigüedad del parche declarado", ready: true },
+    { icon: ScanSearch, id: "external_malware", name: "Malware en aplicaciones de terceros", description: "Detección local; procedencia por verificar", ready: false },
+  ] },
+  { id: "privacy", title: "Privacidad frente al fabricante", description: "Software preinstalado, accesos a datos y comunicaciones.", modules: [
+    { icon: Database, id: "inventory", name: "Aplicaciones preinstaladas", description: "Inventario ADB; análisis APK y procedencia pendientes", ready: true },
+    { icon: LockKeyhole, id: "permissions", name: "Permisos y privilegios", description: "Accesos sensibles; atribución al fabricante pendiente", ready: true },
+    { icon: ScanSearch, id: "malware", name: "Malware y spyware preinstalado", description: "Firmas locales y análisis estático", ready: false },
+    { icon: Network, id: "network", name: "Tráfico de red", description: "Captura y atribución por aplicación", ready: false },
+  ] },
+] as const;
 function TrustShield({ verdict }: { verdict: Verdict }) {
   const label = verdict === "passed" ? "Pruebas superadas" : verdict === "compromised" ? "Compromiso detectado" : "Sin veredicto";
   return <svg className={"trust-shield verdict-"+verdict} width="76" height="76" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={label}>
@@ -71,8 +76,8 @@ export default function App() {
       <p className="muted">Si aparece unauthorized, acepta la autorización RSA en Android.</p></aside>
       <main>
         <section className="panel overview"><div><p className="eyebrow">ÍNDICE DE CONFIANZA</p><div className="score">{report?.score ?? "—"}<span>/100</span></div></div><TrustShield verdict={report?.verdict ?? "inconclusive"}/></section>
-        <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2></div>{modules.map(m=><div className="module" key={m.name}><m.icon size={21}/><div><strong>{m.name}</strong><p>{m.description}</p></div><span className="status">{moduleStatus(m.id,m.ready,report,busy)}</span></div>)}<button className="primary" disabled={busy||!selected} onClick={scan}><ScanSearch size={17}/>{busy?"Procesando…":"Ejecutar pruebas"}</button></section>
-        {report&&<section className="panel"><div className="section-title"><h2>Resultados observados</h2><button onClick={exportReport}><FileJson size={15}/> JSON</button></div>{report.checks.map(c=><details className="check-result" key={c.id}><summary><strong>{c.title}</strong><span className={"check-status "+c.status}>{checkLabels[c.status]}</span></summary><p>{c.detail}</p>{c.evidence.length>0&&<pre>{c.evidence.join("\n")}</pre>}</details>)}<details><summary>Propiedades del dispositivo</summary>{report.observations.map(o=><div className="observation" key={o.id}><span>{o.label}</span><strong>{o.value??"No disponible"}</strong>{o.error&&<small>{o.error}</small>}</div>)}</details><p>Paquetes del sistema: {report.system_packages?.length??"No disponible"} · Paquetes de terceros: {report.third_party_packages?.length??"No disponible"}</p>{report.inventory_errors.map(e=><p className="muted" key={e}>{e}</p>)}<details><summary>Ver inventario de paquetes</summary><pre>{[...(report.system_packages??[]),...(report.third_party_packages??[])].join("\n")}</pre></details></section>}
+        <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2></div>{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3><p className="muted">{g.description}</p>{g.modules.map(m=><div className="module" key={m.id}><m.icon size={21}/><div><strong>{m.name}</strong><p>{m.description}</p></div><span className="status">{moduleStatus(m.id,m.ready,report,busy)}</span></div>)}</section>)}<button className="primary" disabled={busy||!selected} onClick={scan}><ScanSearch size={17}/>{busy?"Procesando…":"Ejecutar pruebas"}</button></section>
+        {report&&<section className="panel"><div className="section-title"><h2>Resultados observados</h2><button onClick={exportReport}><FileJson size={15}/> JSON</button></div>{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3>{report.checks.filter(c=>c.domain===g.id).map(c=><details className="check-result" key={c.id}><summary><strong>{c.title}</strong><span className={"check-status "+c.status}>{checkLabels[c.status]}</span></summary><p>{c.detail}</p>{c.evidence.length>0&&<pre>{c.evidence.join("\n")}</pre>}</details>)}</section>)}<details><summary>Propiedades del dispositivo</summary>{report.observations.map(o=><div className="observation" key={o.id}><span>{o.label}</span><strong>{o.value??"No disponible"}</strong>{o.error&&<small>{o.error}</small>}</div>)}</details><p>Paquetes del sistema: {report.system_packages?.length??"No disponible"} · Paquetes de terceros: {report.third_party_packages?.length??"No disponible"}</p>{report.inventory_errors.map(e=><p className="muted" key={e}>{e}</p>)}<details><summary>Ver inventario de paquetes</summary><pre>{[...(report.system_packages??[]),...(report.third_party_packages??[])].join("\n")}</pre></details></section>}
         <section className="panel"><h2><Terminal size={16}/> Registro de operaciones</h2><pre className="log">{logs.join("\n")}</pre></section>
       </main>
     </div>

@@ -9,7 +9,7 @@ pub struct Observation { id: &'static str, label: &'static str, value: Option<St
 #[serde(rename_all="snake_case")]
 enum Status { Pass, Warning, Info, Unknown }
 #[derive(Serialize)]
-struct Check { id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String> }
+struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String> }
 #[derive(Serialize)]
 pub struct Report {
     methodology: &'static str,
@@ -33,7 +33,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{id,module,title,status,detail:detail.into(),evidence}
+    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])

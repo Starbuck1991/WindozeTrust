@@ -1,13 +1,13 @@
 # Methodology (draft)
 A trust index is a reproducible summary of observed evidence, not a probability that the device is safe or a certification of a manufacturer. Nationality is not a scoring criterion.
 
-Proposed weights, subject to validation:
-- Known malware and spyware: 30%
-- Preinstalled application analysis: 20%
-- Network observations: 25%
-- Sensitive permissions and privileges: 10%
-- System integrity: 10%
-- Patch recency: 5%
+## Two independent audit domains
+- **Device security against external threats**: boot integrity, bootloader lock, verity, SELinux, build and ADB configuration, patch recency and future detection of malware in third-party applications.
+- **Privacy with respect to manufacturer-deployed software**: preinstalled package provenance, granted sensitive permissions and privileges, special access, local malware/spyware detection in preinstalled software, and network behavior attributed to applications.
+
+Evidence can inform both domains without rerunning tests or double-counting it within a score. Current inventory and permission checks include the active user's applications and do not establish manufacturer attribution. System-package flags are not proof that the manufacturer authored or installed the package; third-party flags likewise do not prove later installation. Future analysis must establish provenance (where available) and distinguish manufacturer, bundled partners and user-installed apps. An unknown provenance remains unknown.
+
+The JSON report tags checks by their primary domain. Separate scores and coverage are planned; no weights or aggregation are finalized. A secure boot chain cannot compensate for observed privacy abuse. A privacy finding does not automatically imply a vulnerability to outside attackers.
 
 Record each test as pass, finding, inconclusive, not run or error, with evidence and limitations. Missing data must never count as a pass. Report coverage separately (completed applicable test weight / total applicable weight), and suppress a composite score when critical tests or adequate coverage are missing. Confirmed serious findings must not be hidden by averaging. Avoid double-counting signatures and overlapping evidence. Network destinations, sensitive permissions and unsigned/unrecognized packages alone are not proof of malware.
 
