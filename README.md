@@ -24,6 +24,7 @@ For tests: generate icons first (`npm run icons`), then `cargo test --manifest-p
 Windows GitHub Actions compiles the desktop application, runs the initial parser tests and uploads the unsigned NSIS installer and executable as artifacts. The standalone executable requires WebView2 and an external ADB. No published release yet. Dependency lockfiles should be generated and committed after the first validated build; CI currently resolves dependencies.
 
 ## Implemented
+- Five appearance themes (Ultraviolet, Astro, Carbon, Emerald, Bloodmoon) with light, dark and system modes; preferences are stored locally.
 - Detect connected ADB devices, including unauthorized/offline status.
 - Read selected system properties, SELinux state and package inventory, without root.
 - Local JSON report. No serial included intentionally, but installed application names can be sensitive.

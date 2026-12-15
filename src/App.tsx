@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ThemeControls } from "./ThemeControls";
 import { invoke } from "@tauri-apps/api/core";
 import { ShieldCheck, Smartphone, RefreshCw, Terminal, ScanSearch, Database, Network, LockKeyhole, Calendar, FileJson } from "lucide-react";
 type Device = { serial: string; state: string; model: string };
@@ -40,7 +41,7 @@ export default function App() {
     const a=document.createElement("a");a.href=url;a.download="windozetrust-inventory.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   return <div className="shell">
-    <header><div className="brand"><ShieldCheck size={30}/><div><h1>WindozeTrust</h1><p>ANDROID SECURITY & PRIVACY · 0.1.0</p></div></div><span className="tag">LOCAL / SIN API</span></header>
+    <header><div className="brand"><ShieldCheck size={30}/><div><h1>WindozeTrust</h1><p>ANDROID SECURITY & PRIVACY · 0.1.0</p></div></div><ThemeControls /></header>
     <div className="layout">
       <aside className="panel sidebar"><h2><Smartphone size={16}/> Dispositivos</h2><label htmlFor="adb">Ruta de ADB (opcional)</label><input id="adb" placeholder="adb en PATH o ruta a adb.exe" value={adbPath} disabled={busy} onChange={e=>{setAdbPath(e.target.value);setDevices([]);setSelected("");setReport(null)}}/><button disabled={busy} onClick={refresh}><RefreshCw size={15}/> Detectar dispositivos</button>
       {devices.length===0&&<p className="muted">Sin dispositivos detectados</p>}
