@@ -5,7 +5,10 @@ param(
     [Parameter(Mandatory=$true)][string]$Profile,
     [switch]$Force,
     [switch]$Prepare,
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [switch]$SkipClamDatabase,
+    [string]$CveScript='',
+    [string]$Python=''
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -31,7 +34,7 @@ function Save-State {
 }
 function New-Source { @{last_success=0;last_attempt=0;revision='';error=''} }
 function New-State {
-    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';clam_db='';last_attempt=0;previous=@{};sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);clamav=(New-Source)}}
+    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';clam_db='';last_attempt=0;previous=@{};cve_file='';sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);clamav=(New-Source);cve=(New-Source)}}
 }
 # PowerShell 5.1 lacks ConvertFrom-Json -AsHashtable.
 function Convert-Map($value) {
@@ -48,9 +51,34 @@ function New-Slot([string]$Kind) {
 }
 function Full([string]$Relative) {
     if (-not $Relative) { throw 'No active local data' }
-    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|clamav-db))?$' -and
+    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|clamav-db|cve\.json))?$' -and
         $Relative -notmatch '^engines/[a-f0-9]{32}/quark-rules/rules$') { throw 'Invalid managed relative path' }
     return (Join-Path $Root $Relative)
+}
+function Install-Rules([string]$Destination) {
+    $headers=@{'User-Agent'='WindozeTrust';'Accept'='application/vnd.github+json'}
+    $meta=Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/ev-flow/quark-rules/commits/master' -Headers $headers -TimeoutSec 60
+    $sha=[string]$meta.sha
+    if ($sha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid Quark revision' }
+    $stage=Join-Path ([IO.Path]::GetDirectoryName($Destination)) ('rules-download-'+[Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        $zip=Join-Path $stage 'rules.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/ev-flow/quark-rules/zip/$sha" -OutFile $zip -TimeoutSec 120
+        if ((Get-Item -LiteralPath $zip).Length -gt 67108864) { throw 'Rules ZIP too large' }
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage
+        $dir=Join-Path $stage "quark-rules-$sha"
+        $list=@(Get-ChildItem -LiteralPath (Join-Path $dir 'rules') -Filter '*.json' -File)
+        if ($list.Count -lt 10) { throw 'Missing Quark rules' }
+        foreach ($rule in $list) {
+            $v=Get-Content -LiteralPath $rule.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $v.PSObject.Properties['crime'] -or -not $v.PSObject.Properties['api'] -or -not $v.PSObject.Properties['score']) { throw "Invalid rule $($rule.Name)" }
+        }
+        if (Test-Path -LiteralPath $Destination) { throw 'Destination already exists' }
+        Move-Item -LiteralPath $dir -Destination $Destination
+        Set-Content -LiteralPath (Join-Path $Destination 'revision.txt') -Value $sha -Encoding ascii
+        return $sha
+    } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
 function Validate-Rules([string]$Dir) {
     $rules = @(Get-ChildItem -LiteralPath $Dir -Filter '*.json' -File)
@@ -106,6 +134,8 @@ if (Test-Path -LiteralPath $statePath) {
     if ($state.schema -ne 1 -or -not $state.sources) { throw 'Unknown updater state schema' }
 }
 if (-not $state.previous) { $state.previous=@{} }
+if (-not $state.sources.cve) { $state.sources.cve=New-Source }
+if (-not $state.ContainsKey('cve_file')) { $state.cve_file='' }
 if (-not $Force -and $state.last_attempt -gt ((Now)-86400) -and $state.last_attempt -le (Now)) { Write-Output 'Already checked within 24 hours'; exit 0 }
 if (-not $state.engine_dir -and -not $Prepare) { Write-Output 'Initial preparation requires explicit action'; exit 0 }
 $state.last_attempt=Now
@@ -117,7 +147,7 @@ if ($state.profile -ne $Profile -or -not $state.engine_dir) {
     try {
         $target=Full $slot
         # The bundled setup script contains the exact CI-tested version pins.
-        & $SetupScript -Root $target -SkipClamDatabase
+        & $SetupScript -Root $target -Python $Python -SkipClamDatabase
         $null=Validate-Rules (Join-Path $target 'quark-rules/rules')
         Validate-Trackers (Join-Path $target 'trackers.json')
         foreach ($file in @('quark/Scripts/quark.exe','exodus/Scripts/python.exe','apkid/Scripts/apkid.exe','clamav/clamscan.exe','clamav/freshclam.exe')) {
@@ -131,8 +161,8 @@ if ($state.profile -ne $Profile -or -not $state.engine_dir) {
         $next.quark_rules="$slot/quark-rules/rules"
         $next.trackers_file="$slot/trackers.json"
         Source-Success $next 'engines' $Profile
-        $revision=(& git -C (Join-Path $target 'quark-rules') rev-parse HEAD) -join ''
-        if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40,64}$') { throw 'Invalid Quark revision' }
+        $revision=(Get-Content -LiteralPath (Join-Path $target 'quark-rules/revision.txt') -Raw).Trim()
+        if ($revision -notmatch '^[a-f0-9]{40}$') { throw 'Invalid Quark revision' }
         Source-Success $next 'quark' $revision
         Source-Success $next 'exodus' ((Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $target 'trackers.json')).Hash.ToLowerInvariant())
         Save-State $next
@@ -149,20 +179,19 @@ $active=Full $state.engine_dir
 
 # Each catalog is updated independently. No updater writes into the active catalog.
 # The state file is the atomic publication point.
-foreach ($source in @('quark','exodus','clamav')) {
+foreach ($source in @('quark','exodus','clamav','cve')) {
+    if ($source -eq 'clamav' -and $SkipClamDatabase) { continue }
     $state.sources[$source].last_attempt=Now
     $candidate=New-Slot 'data'
     $stage=Full $candidate
-    $oldKey=@{quark='quark_rules';exodus='trackers_file';clamav='clam_db'}[$source]
+    $oldKey=@{quark='quark_rules';exodus='trackers_file';clamav='clam_db';cve='cve_file'}[$source]
     $old=$state[$oldKey]
     try {
         switch ($source) {
             'quark' {
                 $checkout=Join-Path $stage 'quark-rules'
-                Invoke-Checked 'git' @('-c','http.lowSpeedLimit=1000','-c','http.lowSpeedTime=45','clone','--depth','1','https://github.com/quark-engine/quark-rules.git',$checkout)
+                $revision=Install-Rules $checkout
                 $null=Validate-Rules (Join-Path $checkout 'rules')
-                $revision=(& git -C $checkout rev-parse HEAD) -join ''
-                if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[a-f0-9]{40,64}$') { throw 'Invalid Quark revision' }
                 # Keep the actual data path simple and immutable.
                 Move-Item -LiteralPath (Join-Path $checkout 'rules') -Destination (Join-Path $stage 'rules')
                 Remove-Item -LiteralPath $checkout -Recurse -Force
@@ -180,6 +209,15 @@ foreach ($source in @('quark','exodus','clamav')) {
                 Remove-Item -LiteralPath $validator -Force
                 $revision=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
                 $new="$candidate/trackers.json"
+            }
+            'cve' {
+                if (-not $CveScript) { throw 'CVE importer missing' }
+                $file=Join-Path $stage 'cve.json'
+                Invoke-Checked (Join-Path $active 'exodus/Scripts/python.exe') @('-I',$CveScript,$file)
+                $v=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($v.schema -ne 1 -or @($v.entries).Count -lt 100) { throw 'CVE catalog validation failed' }
+                $revision=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+                $new="$candidate/cve.json"
             }
             'clamav' {
                 $db=Join-Path $stage 'clamav-db'

@@ -8,6 +8,7 @@ on:
       - 'scripts/setup-analyzers.ps1'
       - 'src-tauri/src/exodus_local.py'
       - 'scripts/update-analyzers.ps1'
+      - 'scripts/update-cve.py'
 permissions:
   contents: read
 jobs:
@@ -23,10 +24,13 @@ jobs:
         shell: powershell
         run: |
           ./scripts/update-analyzers.ps1 -Root "$env:RUNNER_TEMP\updater-selftest" -SetupScript ./scripts/setup-analyzers.ps1 -Profile fixture -SelfTest
+      - name: Test CVE importer
+        shell: pwsh
+        run: python scripts/update-cve.py --self-test
       - name: Prepare isolated analyzers
         shell: pwsh
         run: |
-          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -Python (Get-Command python).Source -SkipClamDatabase
+          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -SkipClamDatabase
       - name: Scan a pinned public Androguard test APK (never execute)
         shell: pwsh
         run: |

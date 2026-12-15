@@ -39,7 +39,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
+    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])
@@ -149,6 +149,36 @@ fn permission_checks(path:&str,serial:&str,user:&str,known:&BTreeSet<String>)->V
             format!("{} aplicaciones con indicador PRIVILEGED declarado; bloques {}/{}. No implica malware.",data.privileged.len(),data.packages.len(),known.len()),data.privileged.into_iter().collect()),
     ]
 }
+fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
+    let Some(version)=version.filter(|s|!s.is_empty()&&s.chars().all(|c|c.is_ascii_digit()||c=='.'))else{return unknown("cve","cve","Vulnerabilidades conocidas","Versión Android no reconocida.");};
+    let Some(patch)=patch_level.and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{return unknown("cve","cve","Vulnerabilidades conocidas","Parche declarado no válido.");};
+    let Some(path)=crate::updates::cve_path(std::path::Path::new(root))else{return unknown("cve","cve","Vulnerabilidades conocidas","Base local OSV/KEV no disponible.");};
+    let data=std::fs::read(&path).ok().filter(|b|b.len()<=64*1024*1024).and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let Some(data)=data else{return unknown("cve","cve","Vulnerabilidades conocidas","Base local inválida.");};
+    let Some(entries)=data.get("entries").and_then(serde_json::Value::as_array)else{return unknown("cve","cve","Vulnerabilidades conocidas","Base local sin entradas.");};
+    let now=Utc::now();let retrieved=data.get("retrieved_at").and_then(|v|v.as_str()).and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok());
+    let stale=retrieved.map_or(true,|d|{let age=now.signed_duration_since(d.with_timezone(&Utc)).num_days();age>7||age<0});
+    let major=version.split('.').next().unwrap_or(version);
+    let mut exact=0usize;let mut variants=0usize;let mut findings=BTreeSet::new();
+    for row in entries{
+        let Some(branch)=row.get("branch").and_then(|v|v.as_str())else{continue;};
+        let same=branch==version||branch==major;
+        let variant=branch.starts_with(&format!("{major}-"));
+        if !same&&!variant{continue;}
+        if same{exact+=1;}else{variants+=1;}
+        let Some(fixed)=row.get("fixed").and_then(|v|v.as_str()).and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{continue;};
+        if fixed<=patch{continue;}
+        let id=row.get("id").and_then(|v|v.as_str()).unwrap_or("?");
+        let cves=row.get("cves").and_then(|v|v.as_array()).map(|v|v.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        let sev=row.get("severity").and_then(|v|v.as_str()).unwrap_or("Unknown");
+        let component=row.get("component").and_then(|v|v.as_str()).unwrap_or("");
+        findings.insert(format!("{id} {cves} · {sev} · {component} · rama {branch} · parche {fixed}{}{}",if row.get("kev").and_then(|v|v.as_bool())==Some(true){" · CISA KEV"}else{""},if variant{" · variante sin confirmar"}else{""}));
+    }
+    let status=if !findings.is_empty(){Status::Warning}else{Status::Unknown};
+    let detail=format!("{} avisos candidatos; {} registros de rama base, {} de variantes. Catálogo {}. Se comparan fechas y ramas Android, no se verifica código, revisiones QPR, hardware ni correcciones adicionales del fabricante. No es una lista exhaustiva.",findings.len(),exact,variants,if stale{"desactualizado o fecha no válida"}else{"consultado recientemente"});
+    let mut evidence:Vec<_>=findings.into_iter().collect();evidence.push(format!("Fuente: {}",data.get("sources").unwrap_or(&serde_json::Value::Null)));
+    check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence)
+}
 pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(String))->Result<Report,String>{
     if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
     let properties=[
@@ -178,6 +208,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(St
         property(&observations,"selinux","SELinux",&["Enforcing"],&["Permissive","Disabled"]),
         patch(get(&observations,"patch"),Utc::now().date_naive()),
     ];
+    checks.push(cve_check(analyzers,get(&observations,"android"),get(&observations,"patch")));
     let mut inventory_errors=Vec::new();
     let user=shell(path,serial,&["am","get-current-user"]).ok().filter(|s|s.parse::<u32>().is_ok());
     let mut system_packages=None;let mut third_party_packages=None;

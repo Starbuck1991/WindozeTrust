@@ -4,9 +4,10 @@ use std::{collections::BTreeMap,fs::{self,File,OpenOptions},path::{Path,PathBuf}
 use fs2::FileExt;
 
 // Change only with a new set of CI-validated setup-script pins.
-const PROFILE:&str="quark-26.10.1_androguard-4.1.4_apkid-3.1.0_clamav-1.5.5";
+const PROFILE:&str="quark-26.10.1_androguard-4.1.4_apkid-3.1.0_clamav-1.5.5_python-3.11.18";
 const SETUP:&str=include_str!("../../scripts/setup-analyzers.ps1");
 const UPDATER:&str=include_str!("../../scripts/update-analyzers.ps1");
+const CVE:&str=include_str!("../../scripts/update-cve.py");
 
 #[derive(Deserialize,Serialize,Default,Clone)]
 pub struct Source {
@@ -24,6 +25,7 @@ pub struct State {
     pub trackers_file:String,
     pub clam_db:String,
     pub last_attempt:i64,
+    #[serde(default)] pub cve_file:String,
     pub sources:BTreeMap<String,Source>,
 }
 #[derive(Serialize)]
@@ -63,6 +65,7 @@ fn managed_path(root:&Path,rel:&str)->Option<PathBuf>{
     if !path.canonicalize().ok()?.starts_with(root.canonicalize().ok()?){return None;}
     Some(path)
 }
+pub fn cve_path(root:&Path)->Option<PathBuf>{let s=read(root).ok()?;managed_path(root,&s.cve_file)}
 pub fn paths(root:&Path)->Paths{
     if let Ok(s)=read(root){
         if let Some(engines)=managed_path(root,&s.engine_dir){
@@ -93,11 +96,12 @@ pub fn run(root:&Path,force:bool,prepare:bool)->Result<UpdateStatus,String>{
     let temp=tempfile::Builder::new().prefix("windozetrust-updater-").tempdir().map_err(|e|e.to_string())?;
     let script=temp.path().join("update-analyzers.ps1");let setup=temp.path().join("setup-analyzers.ps1");
     fs::write(&script,UPDATER).map_err(|e|e.to_string())?;fs::write(&setup,SETUP).map_err(|e|e.to_string())?;
+    let cve=temp.path().join("update-cve.py");fs::write(&cve,CVE).map_err(|e|e.to_string())?;
     let system=std::env::var_os("SystemRoot").ok_or("SystemRoot no disponible")?;
     let exe=PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let script=script.to_str().ok_or("Ruta del script inválida")?;let setup=setup.to_str().ok_or("Ruta del instalador inválida")?;
     let root_arg=root.to_str().ok_or("Ruta local inválida")?;
-    let mut args=vec!["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",script,"-Root",root_arg,"-SetupScript",setup,"-Profile",PROFILE];
+    let mut args=vec!["-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",script,"-Root",root_arg,"-SetupScript",setup,"-Profile",PROFILE,"-CveScript",cve.to_str().ok_or("Ruta CVE inválida")?];
     if force{args.push("-Force");}if prepare{args.push("-Prepare");}
     let output=adb::capture(exe.to_str().ok_or("Ruta de PowerShell inválida")?,&args,Duration::from_secs(1800));
     let mut result=status(root);

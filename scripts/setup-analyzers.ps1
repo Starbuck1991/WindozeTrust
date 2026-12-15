@@ -17,6 +17,55 @@ function Invoke-Checked {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) { throw "$Exe failed with code $LASTEXITCODE" }
 }
+function Install-Rules([string]$Destination) {
+    $headers=@{'User-Agent'='WindozeTrust';'Accept'='application/vnd.github+json'}
+    $meta=Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/ev-flow/quark-rules/commits/master' -Headers $headers -TimeoutSec 60
+    $sha=[string]$meta.sha
+    if ($sha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid Quark revision' }
+    $stage=Join-Path ([IO.Path]::GetDirectoryName($Destination)) ('rules-download-'+[Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        $zip=Join-Path $stage 'rules.zip'
+        Invoke-WebRequest -UseBasicParsing -Uri "https://codeload.github.com/ev-flow/quark-rules/zip/$sha" -OutFile $zip -TimeoutSec 120
+        if ((Get-Item -LiteralPath $zip).Length -gt 67108864) { throw 'Rules ZIP too large' }
+        Expand-Archive -LiteralPath $zip -DestinationPath $stage
+        $dir=Join-Path $stage "quark-rules-$sha"
+        $list=@(Get-ChildItem -LiteralPath (Join-Path $dir 'rules') -Filter '*.json' -File)
+        if ($list.Count -lt 10) { throw 'Missing Quark rules' }
+        foreach ($rule in $list) {
+            $v=Get-Content -LiteralPath $rule.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if (-not $v.PSObject.Properties['crime'] -or -not $v.PSObject.Properties['api'] -or -not $v.PSObject.Properties['score']) { throw "Invalid rule $($rule.Name)" }
+        }
+        if (Test-Path -LiteralPath $Destination) { throw 'Destination already exists' }
+        Move-Item -LiteralPath $dir -Destination $Destination
+        Set-Content -LiteralPath (Join-Path $Destination 'revision.txt') -Value $sha -Encoding ascii
+        return $sha
+    } finally { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+}
+# Application-private CPython; no installer, admin elevation or global PATH changes.
+if (-not $Python -and -not $UpdateOnly) {
+    $runtime=Join-Path $Root 'runtime'
+    $Python=Join-Path $runtime 'python\python.exe'
+    if (-not (Test-Path -LiteralPath $Python)) {
+        $archive=Join-Path $Root 'python-runtime.tar.gz'
+        $tmp=Join-Path $Root ('runtime-stage-'+[Guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.11.18%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz' -OutFile $archive -TimeoutSec 180
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '8b5c2975a210b47741382af0ed9d9308e7bb019600132b9eb6486d261f3fdd13') { throw 'Python runtime SHA-256 mismatch.' }
+            New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+            Invoke-Checked (Join-Path $env:SystemRoot 'System32\tar.exe') @('-xzf',$archive,'-C',$tmp)
+            $candidate=Join-Path $tmp 'python\python.exe'
+            if (-not (Test-Path -LiteralPath $candidate)) { throw 'Python executable missing from runtime.' }
+            Invoke-Checked $candidate @('--version')
+            if (Test-Path -LiteralPath $runtime) { throw 'Incomplete runtime already exists.' }
+            Move-Item -LiteralPath $tmp -Destination $runtime
+        } finally {
+            if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        }
+    }
+    Invoke-Checked $Python @('--version')
+}
 function Ensure-Environment {
     param([string]$Name,[string[]]$Packages)
     $venv = Join-Path $Root $Name
@@ -24,7 +73,7 @@ function Ensure-Environment {
     if (-not (Test-Path -LiteralPath $exe)) {
         if ($UpdateOnly) { Write-Warning "$Name is not installed."; return }
         if ($Python) { Invoke-Checked $Python @('-m','venv',$venv) }
-        else { Invoke-Checked 'py' @('-3.11','-m','venv',$venv) }
+        else { throw 'Python runtime unavailable.' }
     }
     if (-not $UpdateOnly) {
         Invoke-Checked $exe (@('-m','pip','install','--disable-pip-version-check') + $Packages)
@@ -34,19 +83,9 @@ function Ensure-Environment {
 }
 Ensure-Environment 'quark' @('quark-engine==26.10.1')
 Ensure-Environment 'exodus' @('androguard==4.1.4')
-$rules = Join-Path $Root 'quark-rules'
-$ruleUrl = 'https://github.com/quark-engine/quark-rules.git'
-if (-not (Test-Path -LiteralPath $rules)) {
-    Invoke-Checked 'git' @('clone','--depth','1',$ruleUrl,$rules)
-} else {
-    $origin = & git -C $rules remote get-url origin
-    if ($LASTEXITCODE -ne 0 -or $origin -ne $ruleUrl) { throw 'Unexpected rules repository origin.' }
-    Invoke-Checked 'git' @('-C',$rules,'pull','--ff-only')
-}
-if (-not (Get-ChildItem -LiteralPath (Join-Path $rules 'rules') -Filter '*.json' -File | Select-Object -First 1)) {
-    throw 'No Quark rules downloaded.'
-}
-Invoke-Checked 'git' @('-C',$rules,'rev-parse','HEAD')
+$rules=Join-Path $Root 'quark-rules'
+if (-not (Test-Path -LiteralPath $rules)) { $null=Install-Rules $rules }
+elseif ($UpdateOnly) { Write-Warning 'Use the managed updater to refresh the immutable rules snapshot.' }
 $quark = Join-Path $Root 'quark\Scripts\quark.exe'
 if (Test-Path -LiteralPath $quark) { Invoke-Checked $quark @('--version') }
 
