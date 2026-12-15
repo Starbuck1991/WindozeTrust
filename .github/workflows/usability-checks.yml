@@ -29,3 +29,8 @@ jobs:
             rustfmt --edition 2021 --config skip_children=true --emit stdout $_.FullName > $null
             if ($LASTEXITCODE -ne 0) { throw "Rust syntax error in $($_.Name)" }
           }
+      - name: Check Rust types and run regression tests (no Windows package)
+        shell: pwsh
+        run: |
+          npm run icons
+          cargo test --manifest-path src-tauri/Cargo.toml

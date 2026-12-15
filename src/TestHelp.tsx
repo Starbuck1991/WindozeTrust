@@ -3,7 +3,7 @@ import { CircleHelp } from "lucide-react";
 const explanations: Record<string,string> = {
  integrity:"Comprueba las propiedades declaradas de Verified Boot, el gestor de arranque, verity, SELinux, compilación y autorización ADB. Una configuración anómala puede reducir la protección; no verifica criptográficamente el firmware.",
  patch:"Compara la fecha del parche de seguridad declarada por Android con la fecha del PC. Un parche antiguo aumenta el riesgo de vulnerabilidades conocidas, pero una fecha reciente no demuestra que todos los parches estén instalados.",
- external_malware:"Analiza APK marcados por Android como aplicaciones de terceros mediante ClamAV y Quark. Una coincidencia requiere revisión; esta clasificación no demuestra cuándo se instaló la aplicación.",
+ external_malware:"Analiza APK marcados por Android como aplicaciones de terceros mediante ClamAV y Quark. ClamAV busca firmas; Quark aporta patrones de comportamiento informativos. Ambos deben completarse. Esta clasificación no demuestra cuándo se instaló la aplicación.",
  inventory:"Enumera paquetes del usuario activo, rutas de APK, instalador declarado y, cuando se puede, huellas SHA-256. La ubicación en una partición del sistema es un indicio de preinstalación, no prueba de autoría.",
  permissions:"Examina permisos sensibles concedidos, privilegios y accesos especiales. Tener un permiso no demuestra que se utilice ni que se envíen datos.",
  malware:"Busca firmas conocidas, patrones de comportamiento, ofuscación y rastreadores en APK con ClamAV, Quark, APKiD y Exodus. Las alertas necesitan contexto; no detectar coincidencias no garantiza ausencia de spyware.",
@@ -28,7 +28,7 @@ const explanations: Record<string,string> = {
  system_packages:"Enumera aplicaciones que Android clasifica como del sistema. No acredita que las haya escrito el fabricante.",
  third_party_packages:"Enumera aplicaciones clasificadas como de terceros. Pueden incluir software preinstalado.",
  local_engines:"Resume las coincidencias de los analizadores en APK del sistema y su cobertura. No confirma la procedencia ni el compromiso.",
- third_party_local:"Resume coincidencias de ClamAV y Quark en APK de terceros; una alerta no equivale automáticamente a malware confirmado.",
+ third_party_local:"Requiere cobertura de ClamAV y Quark en todos los APK de terceros. Solo las firmas ClamAV penalizan; los patrones Quark no prueban malware.",
  network_import:"Agrupa flujos observados por UID y destino. Las consultas DNS y el SNI visible son indicios, no pruebas de exfiltración.",
  user:"Comprueba que se puede identificar el usuario Android activo para atribuir correctamente el inventario.",
  root:"Comprueba el UID de ADB, binarios su visibles y gestores conocidos sin ejecutar su. No detecta todos los mecanismos de root oculto.",

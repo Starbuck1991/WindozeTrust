@@ -46,6 +46,27 @@ pub fn capture_cancel(program:&str,args:&[&str],timeout:Duration,cancel:Option<&
     if bytes.len()>16*1024*1024 || errors.len()>16*1024*1024 {return Err("Salida del proceso demasiado grande".into());}
     Ok((status.code().unwrap_or(-1),String::from_utf8_lossy(&bytes).into_owned(),String::from_utf8_lossy(&errors).into_owned()))
 }
+pub fn copy_shell_file(program:&str,serial:&str,remote:&str,local:&std::path::Path,size:u64,cancel:&AtomicBool)->Result<(),String>{
+    if !remote.starts_with('/')||!remote.ends_with(".apk")||!remote.bytes().all(|b|b.is_ascii_alphanumeric()||b"/._-+=~@".contains(&b))||remote.split('/').any(|p|p=="."||p==".."){return Err("Ruta APK no válida".into());}
+    let file=std::fs::File::create(local).map_err(|e|e.to_string())?;
+    let mut cmd=Command::new(program);
+    cmd.args(["-s",serial,"exec-out","cat",remote]).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::null());
+    #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+    let mut child=cmd.spawn().map_err(|e|e.to_string())?;
+    let started=Instant::now();
+    let limit=Duration::from_secs((30+size.div_ceil(2*1024*1024)).clamp(45,300));
+    loop{
+        let written=std::fs::metadata(local).map(|m|m.len()).unwrap_or(0);
+        if cancel.load(Ordering::Relaxed)||started.elapsed()>limit||written>size{
+            let _=child.kill();let _=child.wait();let _=std::fs::remove_file(local);return Err("Lectura APK interrumpida o fuera de límites".into());
+        }
+        match child.try_wait(){
+            Ok(Some(status))=>{if status.success()&&std::fs::metadata(local).map(|m|m.len()).unwrap_or(0)==size{return Ok(());}let _=std::fs::remove_file(local);return Err("Lectura shell denegada o incompleta".into());},
+            Ok(None)=>thread::sleep(Duration::from_millis(50)),
+            Err(e)=>{let _=child.kill();let _=child.wait();let _=std::fs::remove_file(local);return Err(e.to_string());}
+        }
+    }
+}
 pub fn run(path:&str,args:&[&str])->Result<String,String>{
     let (code,out,err)=capture(if path.is_empty(){"adb"}else{path},args,Duration::from_secs(30))?;
     if code!=0{return Err(format!("ADB: {}",err.trim()));}Ok(out)

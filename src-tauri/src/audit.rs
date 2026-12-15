@@ -245,8 +245,9 @@ fn malware_check(analysis:&privacy::ScanReport,third:Option<&[String]>)->Check{
             if a.error.is_some()||a.sha256.is_none(){ok=false;}
             for engine in ["ClamAV","Quark"]{
                 match a.engines.iter().find(|e|e.engine==engine){
-                    Some(e) if e.status=="clear"=>{},
-                    Some(e) if e.status=="finding"=>{findings.push(format!("{name} · {engine} · {} · {}",e.detail,e.evidence.join(" | ")));},
+                    Some(e) if crate::scan_policy::mandatory_result(engine,e.status)=>{
+                        if engine=="ClamAV"&&e.status=="finding"{findings.push(format!("{name} · {engine} · {} · {}",e.detail,e.evidence.join(" | ")));}
+                    },
                     _=>ok=false,
                 }
             }
@@ -254,7 +255,7 @@ fn malware_check(analysis:&privacy::ScanReport,third:Option<&[String]>)->Check{
         if ok{complete+=1;}
     }
     let status=if complete!=third.len(){Status::Unknown}else if !findings.is_empty(){Status::Warning}else{Status::Pass};
-    check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",status,format!("{complete}/{} paquetes con todos los APK y resultados de ambos motores. Las coincidencias requieren revisión y no confirman compromiso. Una coincidencia no compensa la falta de cobertura de otros APK. La clasificación Android no prueba que la app se instalara después de la compra.",third.len()),findings)
+    check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",status,format!("{complete}/{} paquetes con todos los APK y resultados de ambos motores. Solo las coincidencias de firmas de ClamAV penalizan esta categoría; Quark aporta evidencia de comportamiento, no diagnóstico de malware. Ambos análisis deben estar completos. Una coincidencia no compensa la falta de cobertura de otros APK. La clasificación Android no prueba que la app se instalara después de la compra.",third.len()),findings)
 }
 const SECURITY_CATEGORIES:&[(&str,u8,&[(&str,u8)])]=&[
         ("malware",30,&[("third_party_local",30)]),
@@ -466,7 +467,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
     let blocker=gate.reason();
     let mut security=security_score(&checks);
     if let Some(reason)=&blocker{security.score=None;security.verdict="inconclusive";security.detail=format!("Auditoría interrumpida: {}. {}",reason.title,reason.detail);}else if analysis.cancelled{security.score=None;security.verdict="inconclusive";security.detail="Auditoría cancelada: informe parcial, sin índice de seguridad.".into();}
-    Ok(Report{methodology:"security-evidence-v0.6",blocker,partial_mode,observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy:DomainAssessment::inconclusive(),analysis})
+    Ok(Report{methodology:"security-evidence-v0.7",blocker,partial_mode,observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy:DomainAssessment::inconclusive(),analysis})
 }
 #[cfg(test)]
 mod tests{
@@ -492,8 +493,8 @@ mod tests{
         assert!(security_preflight(&checks).is_some());
     }
     #[test]fn finding_does_not_hide_incomplete_malware_coverage(){
-        let first=privacy::PackageResult{package:"a".into(),scope:"third_party",installer:None,origin_hint:"unknown",error:None,apks:vec![privacy::ApkResult{remote_path:"/a.apk".into(),sha256:Some("sha".into()),bytes:Some(1),error:None,engines:vec![privacy::EngineResult{engine:"ClamAV",status:"finding",detail:"fixture".into(),evidence:vec![]},privacy::EngineResult{engine:"Quark",status:"clear",detail:"fixture".into(),evidence:vec![]}]}]};
-        let analysis=privacy::ScanReport{cancelled:false,cache_hits:0,transfers_reused:0,packages:vec![first],engines:vec![],network:privacy::empty_network("fixture"),elapsed_seconds:0,unprocessed:1};
+        let first=privacy::PackageResult{package:"a".into(),scope:"third_party",installer:None,origin_hint:"unknown",error:None,apks:vec![privacy::ApkResult{remote_path:"/a.apk".into(),sha256:Some("sha".into()),bytes:Some(1),error:None,engines:vec![privacy::EngineResult{elapsed_ms:None,engine:"ClamAV",status:"finding",detail:"fixture".into(),evidence:vec![]},privacy::EngineResult{elapsed_ms:None,engine:"Quark",status:"info",detail:"fixture".into(),evidence:vec![]}]}]};
+        let analysis=privacy::ScanReport{engine_times_ms:BTreeMap::new(),cancelled:false,cache_hits:0,transfers_reused:0,packages:vec![first],engines:vec![],network:privacy::empty_network("fixture"),elapsed_seconds:0,unprocessed:1};
         let check=malware_check(&analysis,Some(&["a".into(),"b".into()]));
         assert_eq!(check.status,Status::Unknown);assert!(!check.evidence.is_empty());
     }
