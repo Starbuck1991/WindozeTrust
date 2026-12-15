@@ -69,7 +69,7 @@ jobs:
           Write-Host "Profiling $env:APK_NAME"
           python -u scripts/profile-quark.py "$root\sample.apk" "$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules" "$root\result" --timeout 420
           $status=$LASTEXITCODE
-          if ($status -eq 124) { Write-Warning 'Timed out; see saved partial rule results and stacks'; exit 0 }
+          if ($status -eq 124) { Write-Warning 'Timed out; see saved partial rule results and stacks' }
           exit $status
       - uses: actions/upload-artifact@v7
         if: always()

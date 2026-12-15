@@ -1,7 +1,8 @@
 """Profile the installed Quark CLI on one APK; never execute APK code.
 Preserve partial results and Python stacks after an external timeout."""
 import argparse
-import faulthandler
+import threading
+import traceback
 import functools
 import hashlib
 import importlib.metadata
@@ -27,8 +28,21 @@ def digest(path):
 def child(apk, rules, out):
     log = out / "profile.jsonl"
     with (out / "stacks.log").open("w", encoding="utf-8") as stacks:
-        faulthandler.enable(file=stacks, all_threads=True)
-        faulthandler.dump_traceback_later(15, repeat=True, file=stacks)
+        # The Windows native timed stack dumper itself produced access
+        # violations at 15-second boundaries. Sample Python frames under the
+        # GIL instead; this does not install native exception handlers.
+        stop = threading.Event()
+        main_id = threading.get_ident()
+        def sample():
+            while not stop.wait(15):
+                frame = sys._current_frames().get(main_id)
+                if frame is not None:
+                    stacks.write(f"\nSample at {time.time()}\n")
+                    stacks.write("".join(traceback.format_stack(frame)))
+                    stacks.flush()
+                del frame
+        sampler = threading.Thread(target=sample, daemon=True)
+        sampler.start()
         try:
             emit(log, "import_start")
             from quark.core.quark import Quark
@@ -120,7 +134,8 @@ def child(apk, rules, out):
             emit(log, "complete", rules=len(actual))
             return 0
         finally:
-            faulthandler.cancel_dump_traceback_later()
+            stop.set()
+            sampler.join(timeout=2)
 
 
 def parent(apk, rules, out, timeout):
@@ -177,7 +192,8 @@ def parent(apk, rules, out, timeout):
     active = started[-1] if len(started) > len(done) else None
     if status == "complete" and not any(r["event"] == "complete" for r in rows):
         status = "error"
-    summary = {"status": status, "seconds": time.monotonic()-start,
+    summary = {"status": status, "exit_code": process.returncode, "seconds": time.monotonic()-start,
+               "peak_rss_bytes": max((r.get("rss_bytes",0) for r in rows),default=0),
                "rules_completed": len(done), "rules_expected": len(manifest),
                "active_rule_at_stop": active,
                "slowest_rules": sorted(done, key=lambda x: x["seconds"], reverse=True)[:10],
@@ -185,6 +201,8 @@ def parent(apk, rules, out, timeout):
                                    if r["event"].startswith("phase_")), None)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(json.dumps(summary, indent=2))
+    if status == "error":
+        print((out / "console.log").read_text(encoding="utf-8", errors="replace")[-4000:])
     return {"complete": 0, "timeout": 124, "error": 1}[status]
 
 
