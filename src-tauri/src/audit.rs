@@ -323,7 +323,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let detail=format!("{detail} NVD: {} (solo enriquecimiento; no determina aplicabilidad).",if nvd_entries.is_none(){"no disponible"}else if nvd_age.is_some_and(|age|(0..=7).contains(&age)){"catálogo local disponible"}else{"catálogo local desactualizado o fecha no válida"});
     check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence)
 }
-pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool)->Result<Report,String>{
+pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>))->Result<Report,String>{
     if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
     let properties=[
         ("manufacturer","Fabricante","ro.product.manufacturer"),
@@ -395,7 +395,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
     let known=match (&system_packages,&third_party_packages){(Some(a),Some(b))=>Some(a.iter().chain(b).cloned().collect::<BTreeSet<_>>()),_=>None};
     checks.push(root_check(path,serial,known.as_ref()));
     if user.is_none(){checks.push(unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas","Usuario activo desconocido."));checks.push(unknown("screen_lock","configuration","Bloqueo de pantalla","Usuario activo desconocido."));}
-    let network=privacy::automatic_network(path,serial,user.as_deref(),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,capture_network&&!cancel.load(std::sync::atomic::Ordering::Relaxed),progress,cancel);
+    let network=privacy::automatic_network(path,serial,user.as_deref(),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,capture_network&&!cancel.load(std::sync::atomic::Ordering::Relaxed),progress,cancel,phone);
     let analysis=privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,network,progress,cancel);
     let engine_findings=analysis.packages.iter().filter(|p|p.scope=="system").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
     checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));

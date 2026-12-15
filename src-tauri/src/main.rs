@@ -4,6 +4,7 @@ mod audit;
 mod privacy;
 mod scan_worker;
 mod pcap;
+mod phone_prompt;
 mod updates;
 mod update_progress;
 mod export;
@@ -38,7 +39,7 @@ async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, c
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;if guard.is_some(){return Err("Ya hay una auditoría en ejecución".into());}*guard=Some(cancel.clone());}
     let audit_guard=AuditGuard(app.clone());
-    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel)})
+    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);})})
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
@@ -48,6 +49,7 @@ async fn export_report(app:tauri::AppHandle,json:String)->Result<export::ExportR
 }
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
         .invoke_handler(tauri::generate_handler![list_devices, audit_device, update_status, update_analyzers, export_report, cancel_audit])
         .run(tauri::generate_context!())

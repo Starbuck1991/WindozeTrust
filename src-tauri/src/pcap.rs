@@ -1,4 +1,4 @@
-use crate::adb;
+use crate::{adb,phone_prompt::{PhoneAction,PhonePrompt}};
 use serde::Deserialize;
 use std::{collections::{BTreeMap,BTreeSet},fs,path::Path,time::{Duration,Instant},thread};
 const PKG:&str="com.emanuelef.remote_capture";
@@ -56,7 +56,7 @@ fn control(path:&str,serial:&str,user:&str,args:&[&str])->Result<(),String>{
     if out.contains("Error:")||!out.contains("Starting:"){return Err("Android no inició la actividad de control de PCAPdroid.".into());}
     Ok(())
 }
-pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String),cancel:&std::sync::atomic::AtomicBool)->Result<Capture,String>{
+pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String),cancel:&std::sync::atomic::AtomicBool,phone:&dyn Fn(Option<PhoneAction>))->Result<Capture,String>{
     use std::sync::atomic::Ordering;
     if user.parse::<u32>().is_err(){return Err("Usuario Android desconocido.".into());}
     let exe=crate::updates::paths(Path::new(root)).engines.join("exodus/Scripts/python.exe");
@@ -74,7 +74,8 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
         progress("Red: descargando PCAPdroid oficial y verificando SHA-256".into());
         let apk=tmp.path().join("pcapdroid.apk");
         python(&exe,&["-I",local(&script)?,"--download",local(&apk)?],180)?;
-        progress("Red: instalando PCAPdroid; confirma en Android si se solicita".into());
+        let _prompt=PhonePrompt::new(phone,PhoneAction::Install);
+        progress("Red: instalando PCAPdroid".into());
         let (code,out,err)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"install","--user",user,local(&apk)?],Duration::from_secs(120))?;
         if code!=0||!out.lines().any(|l|l.trim()=="Success")||!installed_for(path,serial,user)?{return Err(format!("Instalación PCAPdroid: {out} {err}"));}
         installed=true;
@@ -91,7 +92,8 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     // Re-check immediately before starting. Never stop a pre-existing VPN.
     if active(path,serial)?||vpn_active(&shell(path,serial,&["dumpsys","connectivity"])?){return Err("Ha aparecido una VPN o captura activa.".into());}
     if cancel.load(Ordering::Relaxed){return Err("Captura cancelada antes de iniciar la VPN.".into());}
-    progress("Red: autoriza el inicio de captura y la VPN en Android".into());
+    let start_prompt=PhonePrompt::new(phone,PhoneAction::CaptureStart);
+    progress("Red: iniciando captura y VPN".into());
     control(path,serial,user,&["--es","action","start","--es","pcap_dump_mode","pcap_file","--es","pcap_name",&name,
         "--ez","root_capture","false","--ez","tls_decryption","false","--ez","socks5_enabled","false","--ez","auto_block_private_dns","false",
         "--es","block_quic","never","--es","ip_mode","both","--ez","pcapng_format","false","--ez","dump_extensions","true",
@@ -105,6 +107,7 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
         if cancel.load(Ordering::Relaxed){progress("Red: cancela la autorización pendiente en Android; si se inició la VPN se detendrá antes de salir.".into());}else{progress(format!("Red: esperando autorización en Android ({} s)",start_wait.elapsed().as_secs()));}
         thread::sleep(Duration::from_secs(2));
     }
+    drop(start_prompt);
     let start=Instant::now();let mut capped=false;
     while start.elapsed()<Duration::from_secs(SAMPLE)&&!cancel.load(Ordering::Relaxed){
         if !active(path,serial).unwrap_or(false){break;}
@@ -114,7 +117,8 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     }
     let seconds=start.elapsed().as_secs();
     if active(path,serial)?{
-        progress("Red: autoriza detener la captura en Android si se solicita".into());
+        let _prompt=PhonePrompt::new(phone,PhoneAction::CaptureStop);
+        progress("Red: deteniendo captura".into());
         control(path,serial,user,&["--es","action","stop"])?;
         let wait=Instant::now();
         while active(path,serial)?{

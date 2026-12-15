@@ -317,11 +317,11 @@ pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,tra
     result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid y coincidencias de dominios requieren revisión; {} reglas de red Exodus, {} incompatibles.",result.connections,result.invalid_rows,result.network_rules,result.skipped_network_rules);
     result
 }
-pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String),cancel:&AtomicBool)->NetworkResult{
+pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String),cancel:&AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>))->NetworkResult{
     let mut result=NetworkResult{status:"unknown",detail:"Captura automática desactivada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
     if !enabled{return result;}
     let Some(user)=user else{result.detail="Usuario Android desconocido; no se inició captura.".into();return result;};
-    let capture=match crate::pcap::capture(path,serial,user,root,progress,cancel){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
+    let capture=match crate::pcap::capture(path,serial,user,root,progress,cancel,phone){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
     let sys:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let (rules,skipped)=network_rules(&Tools::new(root).trackers());
     result.network_rules=rules.len();result.skipped_network_rules=skipped;

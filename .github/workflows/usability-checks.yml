@@ -1,0 +1,21 @@
+name: Usability checks (no executable)
+on:
+  push:
+    branches: [usability-pending-audit]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Type check only (no build)
+        run: npx tsc --noEmit
+      - name: Test device discovery and authorization lifecycle
+        run: node --experimental-strip-types --test tests/device-discovery.test.mjs

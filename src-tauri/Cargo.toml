@@ -19,3 +19,5 @@ regex = "1"
 url = "2"
 fs2 = "0.4"
 arboard = { version = "3", default-features = false }
+
+tauri-plugin-window-state = "=2.5.1"
