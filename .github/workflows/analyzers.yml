@@ -89,7 +89,15 @@ jobs:
           $list = "$env:RUNNER_TEMP\clamav-batch.txt"
           [IO.File]::WriteAllLines($list,@($apk,$clean),(New-Object Text.UTF8Encoding($false)))
           $out = & $exe --database $db --max-scantime=20000 --no-summary --file-list $list
-          if ($LASTEXITCODE -ne 1 -or ($out -join ' ') -notmatch 'FOUND' -or ($out -join ' ') -notmatch ': OK') { throw "Batch scan failed: $out" }
+          $code = $LASTEXITCODE
+          $out | Write-Host
+          $infected = @($out | Where-Object { $_ -match 'Test-debug\.apk: WindozeTrust\.TestFixture(?:\.UNOFFICIAL)? FOUND$' })
+          $benign = @($out | Where-Object { $_ -match 'benign\.txt: OK$' })
+          if ($code -ne 1 -or $infected.Count -ne 1 -or $benign.Count -ne 1) { throw "Batch scan failed (exit $code): $out" }
+          Write-Host 'Mixed batch verdicts validated successfully.'
+          # GitHub's pwsh wrapper propagates LASTEXITCODE unless explicitly
+          # handled. Exit 1 above is the expected signature detection result.
+          exit 0
           # This local test signature only validates the executable and exit-code handling.
           # The production scanner still requires official FreshClam data and freshness checks.
 
