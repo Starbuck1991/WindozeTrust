@@ -1,9 +1,8 @@
 {
   "tag": "quark-test-apks",
   "samples": [
-    "Facebook Services",
-    "DuckDuckGo",
-    "Instagram"
+    "DuckDuckGo"
   ],
-  "reason": "Compare memory and performance of supported alternative backends and versions"
+  "configurations": 4,
+  "reason": "User requested single sample screening before expanding tests"
 }
