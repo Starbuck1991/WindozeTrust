@@ -457,7 +457,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
         }
     };
     let analysis=if gate.stopped(){privacy::empty_analysis(system,third,engines,network,&gate)}else{
-        privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system,third,analyzers,network,engines,progress,cancel,&gate)
+        privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system,third,analyzers,network,engines,progress,cancel,&gate,session)
     };
     let engine_findings=analysis.packages.iter().filter(|p|p.scope=="system").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
     checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
@@ -493,7 +493,7 @@ mod tests{
     }
     #[test]fn finding_does_not_hide_incomplete_malware_coverage(){
         let first=privacy::PackageResult{package:"a".into(),scope:"third_party",installer:None,origin_hint:"unknown",error:None,apks:vec![privacy::ApkResult{remote_path:"/a.apk".into(),sha256:Some("sha".into()),bytes:Some(1),error:None,engines:vec![privacy::EngineResult{engine:"ClamAV",status:"finding",detail:"fixture".into(),evidence:vec![]},privacy::EngineResult{engine:"Quark",status:"clear",detail:"fixture".into(),evidence:vec![]}]}]};
-        let analysis=privacy::ScanReport{cancelled:false,cache_hits:0,packages:vec![first],engines:vec![],network:privacy::empty_network("fixture"),elapsed_seconds:0,unprocessed:1};
+        let analysis=privacy::ScanReport{cancelled:false,cache_hits:0,transfers_reused:0,packages:vec![first],engines:vec![],network:privacy::empty_network("fixture"),elapsed_seconds:0,unprocessed:1};
         let check=malware_check(&analysis,Some(&["a".into(),"b".into()]));
         assert_eq!(check.status,Status::Unknown);assert!(!check.evidence.is_empty());
     }

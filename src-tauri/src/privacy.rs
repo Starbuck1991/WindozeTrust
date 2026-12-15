@@ -22,7 +22,7 @@ pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connect
 #[derive(Serialize,Clone)]
 pub struct Destination { pub uid:Option<i32>,pub host_evidence:Vec<String>,pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
 #[derive(Serialize)]
-pub struct ScanReport { pub cancelled:bool,pub cache_hits:usize,pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
+pub struct ScanReport { pub cancelled:bool,pub cache_hits:usize,pub transfers_reused:usize,pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
 fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{engine,status,detail:detail.into(),evidence}}
 fn missing(engine:&'static str,detail:impl Into<String>)->EngineResult{result(engine,"unknown",detail,vec![])}
 fn utf8(p:&Path)->Result<&str,String>{p.to_str().ok_or("Ruta local no válida".into())}
@@ -175,7 +175,8 @@ fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
     use std::io::Write;
     if let Ok(mut f)=tempfile::NamedTempFile::new_in(dir){if f.write_all(&data).is_ok(){let _=f.persist(&p);}}
 }
-struct Job{package:usize,apk:usize,file:PathBuf,sha:String,required:bool,label:String}
+struct Job{package:usize,apk:usize,file:PathBuf,sha:String,required:bool,label:String,cached:Vec<EngineResult>}
+fn job_cache(root:&Path,job:&Job,name:&'static str,rev:Option<&str>)->Option<EngineResult>{job.cached.iter().find(|r|r.engine==name).cloned().or_else(||read_cache(root,name,rev,&job.sha))}
 fn mandatory_engine(name:&str)->bool{matches!(name,"ClamAV"|"Quark")}
 fn valid_malware_result(r:&EngineResult)->bool{matches!(r.status,"clear"|"finding")}
 fn check_job(gate:&Gate<'_>,job:&Job,r:&EngineResult){if job.required&&mandatory_engine(r.engine)&&!valid_malware_result(r){gate.block("apk",format!("{} · {}",job.label,r.engine),format!("{} No se puede completar la comprobación obligatoria de malware. Corrige el problema y reintenta.",r.detail));}}
@@ -189,7 +190,7 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
     for (local_n,j) in jobs.iter().enumerate(){
         let n=offset+local_n;
         if cancel.load(Ordering::Relaxed){break;}
-        if let Some(r)=read_cache(root,name,rev,&j.sha){check_job(gate,j,&r);outcomes.push((n,r,true));continue;}
+        if let Some(r)=job_cache(root,j,name,rev){check_job(gate,j,&r);outcomes.push((n,r,true));continue;}
         if consecutive_failures>=3{let r=missing(name,"Motor suspendido en este lote tras tres fallos de ejecución consecutivos; se reintentará en el siguiente lote.");check_job(gate,j,&r);outcomes.push((n,r,false));continue;}
         progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} del lote",local_n+1,jobs.len()));
         let output=work.join(format!("{name}-{n}.json"));let _=fs::remove_file(&output);
@@ -212,7 +213,7 @@ fn clam_batch(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,va
     let mut outcomes=Vec::new();
     let mut pending=Vec::new();let mut hits=Vec::new();
     for (n,j) in jobs.iter().enumerate(){
-        if let Some(r)=read_cache(root,"ClamAV",rev,&j.sha){hits.push((n,r,true));}else{pending.push(n);}
+        if let Some(r)=job_cache(root,j,"ClamAV",rev){hits.push((n,r,true));}else{pending.push(n);}
     }
     if pending.is_empty()&&*validated{return hits;}
     if cancel.load(Ordering::Relaxed){return outcomes;}
@@ -260,6 +261,20 @@ fn acquire(adb_path:&str,serial:&str,remote:&str,local:&Path,remaining:u64,cance
     if code!=0{return Err(format!("ADB pull: {err}"));}
     if fs::metadata(local).map_err(|e|e.to_string())?.len()!=size{return Err("Tamaño del APK cambiado durante la adquisición".into());}
     Ok((size,hash(local)?))
+}
+fn remote_digest(raw:&str,remote:&str)->Option<String>{
+    let mut lines=raw.lines();let line=lines.next()?;
+    if lines.any(|l|!l.trim().is_empty()){return None;}
+    let (digest,name)=line.split_once(char::is_whitespace)?;
+    if name.trim_start()!=remote||digest.len()!=64||!digest.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+    Some(digest.to_ascii_lowercase())
+}
+fn revalidate_remote(adb_path:&str,serial:&str,remote:&str,expected:&str,cancel:&AtomicBool)->bool{
+    if !valid_remote(remote)||cancel.load(Ordering::Relaxed){return false;}
+    let program=if adb_path.is_empty(){"adb"}else{adb_path};
+    match adb::capture_cancel(program,&["-s",serial,"shell","sha256sum",remote],Duration::from_secs(30),Some(cancel)){
+        Ok((0,out,_))=>remote_digest(&out,remote).as_deref()==Some(expected),_=>false,
+    }
 }
 fn origin_hint(paths:&[String],scope:&str)->&'static str{
     const PARTITIONS:&[&str]=&["/system/","/system_ext/","/product/","/vendor/","/odm/","/oem/","/apex/"];
@@ -329,7 +344,7 @@ pub fn engine_metadata(root:&str)->Vec<EngineResult>{Tools::new(root).metadata()
 pub fn network_revision(root:&str)->Option<String>{hash(&Tools::new(root).trackers()).ok()}
 pub fn empty_analysis(system:&[String],third:&[String],engines:Vec<EngineResult>,network:NetworkResult,gate:&Gate<'_>)->ScanReport{
     let total=system.iter().chain(third).collect::<BTreeSet<_>>().len();
-    ScanReport{cancelled:gate.user_cancelled(),cache_hits:0,packages:vec![],engines,network,elapsed_seconds:0,unprocessed:total}
+    ScanReport{cancelled:gate.user_cancelled(),cache_hits:0,transfers_reused:0,packages:vec![],engines,network,elapsed_seconds:0,unprocessed:total}
 }
 pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String),cancel:&AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>))->NetworkResult{
     let mut result=NetworkResult{status:"unknown",detail:"Captura automática desactivada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
@@ -358,16 +373,16 @@ pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String
     result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
     result
 }
-pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,engines:Vec<EngineResult>,progress:&(dyn Fn(String)+Sync),cancel:&AtomicBool,gate:&Gate<'_>)->ScanReport{
+pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,engines:Vec<EngineResult>,progress:&(dyn Fn(String)+Sync),cancel:&AtomicBool,gate:&Gate<'_>,session:&mut crate::audit_session::Session)->ScanReport{
     let started=Instant::now();let tools=Tools::new(root);let root=Path::new(root);
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
-    let mut packages=Vec::new();let mut cache_hits=0;
+    let mut packages=Vec::new();let mut cache_hits=0;let mut transfers_reused=0;
     let names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
     let total=names.len();
     let enabled:BTreeSet<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
-    if enabled.is_empty(){return ScanReport{cancelled:gate.user_cancelled(),cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
+    if enabled.is_empty(){return ScanReport{cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
     let installer=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
-    let work=match tempfile::Builder::new().prefix("windozetrust-batch-").tempdir(){Ok(t)=>t,Err(e)=>{gate.block("apk","Carpeta temporal no disponible",e.to_string());return ScanReport{cancelled:gate.user_cancelled(),cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}};
+    let work=match tempfile::Builder::new().prefix("windozetrust-batch-").tempdir(){Ok(t)=>t,Err(e)=>{gate.block("apk","Carpeta temporal no disponible",e.to_string());return ScanReport{cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}};
     let script=work.path().join("analyzer_worker.py");let helper=work.path().join("exodus_local.py");
     let worker_ready=fs::write(&script,include_str!("analyzer_worker.py")).and_then(|_|fs::write(&helper,include_str!("exodus_local.py"))).is_ok();
     if !worker_ready&&!third.is_empty(){gate.block("apk","No se pudieron preparar los trabajadores","No se pudieron crear los scripts temporales de los motores.");}
@@ -394,8 +409,23 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
                         let mut record=ApkResult{remote_path:remote,sha256:None,bytes:None,error:None,engines:vec![]};
                         if cancel.load(Ordering::Relaxed){record.error=Some("Operación cancelada".into());}
                         else{
-                            match acquire(adb_path,serial,&record.remote_path,&file,remaining,cancel){
-                                Ok((size,sha))=>{remaining-=size;batch_bytes+=size;record.bytes=Some(size);record.sha256=Some(sha.clone());jobs.push(Job{package:packages.len(),apk:item.apks.len(),file,sha,required:item.scope=="third_party",label:format!("{} · {}",item.package,record.remote_path)});},
+                            // A retry can avoid copying an APK only if it was previously
+                            // acquired and hashed locally in this phone session, the current
+                            // device-reported SHA-256 matches, and every enabled engine
+                            // already has a reusable result under its current revision.
+                            let reused=session.apk(&record.remote_path).and_then(|(size,sha)|{
+                                if *size==0||*size>remaining||*size>MAX_APK{return None;}
+                                let cached=ENGINES.iter().copied().filter(|name|enabled.contains(name)).map(|name|read_cache(root,name,rev(name),sha)).collect::<Option<Vec<_>>>()?;
+                                if revalidate_remote(adb_path,serial,&record.remote_path,sha,cancel){Some((*size,sha.clone(),cached))}else{None}
+                            });
+                            let acquired=if let Some((size,sha,cached))=reused{
+                                transfers_reused+=1;Ok((size,sha,cached))
+                            }else if cancel.load(Ordering::Relaxed){Err("Operación interrumpida".into())}
+                            else{acquire(adb_path,serial,&record.remote_path,&file,remaining,cancel).map(|(size,sha)|{
+                                batch_bytes+=size;session.save_apk(record.remote_path.clone(),size,sha.clone());(size,sha,vec![])
+                            })};
+                            match acquired{
+                                Ok((size,sha,cached))=>{remaining-=size;record.bytes=Some(size);record.sha256=Some(sha.clone());jobs.push(Job{package:packages.len(),apk:item.apks.len(),file,sha,required:item.scope=="third_party",label:format!("{} · {}",item.package,record.remote_path),cached});},
                                 Err(e)=>{record.error=Some(e);let _=fs::remove_file(&file);}
                             }
                         }
@@ -434,15 +464,22 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         progress(format!("Paquetes {cursor}/{total} · lote recorrido · {cache_hits} resultados reutilizados"));
     }
     let cancelled=gate.user_cancelled();
-    ScanReport{unprocessed:total-packages.len(),cancelled,cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs()}
+    ScanReport{unprocessed:total-packages.len(),cancelled,cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs()}
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn remote_hash_requires_exact_file_and_hex(){
+        let sha="a".repeat(64);
+        assert_eq!(remote_digest(&format!("{sha}  /base.apk\n"),"/base.apk").as_deref(),Some(sha.as_str()));
+        assert!(remote_digest(&format!("{sha}  /other.apk"),"/base.apk").is_none());
+        assert!(remote_digest(&format!("{sha}  /base.apk\nunexpected"),"/base.apk").is_none());
+        assert!(remote_digest("error /base.apk","/base.apk").is_none());
+    }
     #[test]fn only_unavailable_mandatory_third_party_results_block(){
         let cancel=AtomicBool::new(false);
         let gate=Gate::new(true,&cancel);
-        let mut job=Job{package:0,apk:0,file:PathBuf::new(),sha:"sha".into(),required:true,label:"com.test".into()};
+        let mut job=Job{package:0,apk:0,file:PathBuf::new(),sha:"sha".into(),required:true,label:"com.test".into(),cached:vec![]};
         check_job(&gate,&job,&result("Quark","finding","fixture",vec![]));
         check_job(&gate,&job,&missing("Exodus","fixture"));
         assert!(!gate.stopped());

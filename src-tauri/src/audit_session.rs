@@ -1,11 +1,12 @@
 use crate::privacy::NetworkResult;
-use std::time::Instant;
+use std::{time::Instant,collections::BTreeMap};
 
 #[derive(Default)]
 pub struct Session {
     device:Option<(String,String)>,
     network:Option<(String,Instant,NetworkResult)>,
     pub last_report:Option<serde_json::Value>,
+    apk_hashes:BTreeMap<String,(u64,String)>,
 }
 impl Session {
     pub fn select(&mut self,path:&str,serial:&str){
@@ -33,6 +34,8 @@ impl Session {
         }
     }
     pub fn clear_network(&mut self){self.network=None;}
+    pub fn apk(&self,path:&str)->Option<&(u64,String)>{self.apk_hashes.get(path)}
+    pub fn save_apk(&mut self,path:String,size:u64,sha:String){self.apk_hashes.insert(path,(size,sha));}
 }
 
 #[cfg(test)]
@@ -43,12 +46,13 @@ mod tests{
         let mut n=crate::privacy::empty_network("fixture");n.status="info";n.connections=1;
         s.save_network("key".into(),&n);
         s.last_report=Some(serde_json::json!({"test":true}));
+        s.save_apk("/base.apk".into(),123,"digest".into());
         s.select("adb","");
         s.select("adb","A");
         assert!(s.matches_device("adb","A"));assert!(!s.matches_device("adb","B"));
         assert!(s.network("key").is_some());assert!(s.network("different").is_none());
-        assert!(s.last_report.is_some());
-        s.select("adb","B");assert!(s.network("key").is_none());assert!(s.last_report.is_none());
+        assert!(s.last_report.is_some());assert_eq!(s.apk("/base.apk").unwrap().0,123);
+        s.select("adb","B");assert!(s.network("key").is_none());assert!(s.last_report.is_none());assert!(s.apk("/base.apk").is_none());
     }
     #[test]fn incomplete_network_is_not_reused(){
         let mut s=Session::default();
