@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adb;
 mod audit;
+mod audit_gate;
+mod audit_session;
 mod privacy;
 mod scan_worker;
 mod pcap;
@@ -14,6 +16,19 @@ use audit::Report;
 use std::{path::PathBuf,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 #[derive(Default)]
 struct AuditControl(Mutex<Option<Arc<AtomicBool>>>);
+#[derive(Default)]
+struct SessionControl(Mutex<audit_session::Session>);
+#[tauri::command]
+fn select_audit_device(app:tauri::AppHandle,adb_path:String,serial:String)->Result<(),String>{
+    let state=app.state::<SessionControl>();
+    let mut session=state.0.try_lock().map_err(|_|"Auditoría en ejecución")?;
+    session.select(&adb_path,&serial);Ok(())
+}
+#[tauri::command]
+fn previous_audit(app:tauri::AppHandle)->Option<serde_json::Value>{
+    let state=app.state::<SessionControl>();
+    let session=state.0.try_lock().ok()?;session.last_report.clone()
+}
 struct AuditGuard(tauri::AppHandle);
 impl Drop for AuditGuard{fn drop(&mut self){if let Ok(mut s)=self.0.state::<AuditControl>().0.lock(){*s=None;}}}
 #[tauri::command]
@@ -33,13 +48,13 @@ async fn list_devices(adb_path: String) -> Result<Vec<Device>, String> {
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, capture_network: bool) -> Result<Report, String> {
+async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, capture_network: bool, partial_mode: bool) -> Result<Report, String> {
     let lock_root=managed_root(&app)?;
     let root=lock_root.to_string_lossy().into_owned();
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;if guard.is_some(){return Err("Ya hay una auditoría en ejecución".into());}*guard=Some(cancel.clone());}
     let audit_guard=AuditGuard(app.clone());
-    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);})})
+    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;session.select(&adb_path,&serial);let report=audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);},&mut session,partial_mode)?;session.last_report=serde_json::to_value(&report).ok();Ok(report)})
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
@@ -51,7 +66,8 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, update_status, update_analyzers, export_report, cancel_audit])
+        .manage(SessionControl::default())
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, update_status, update_analyzers, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }

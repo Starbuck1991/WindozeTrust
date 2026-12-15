@@ -79,3 +79,5 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .phone-dialog button{width:100%;margin-top:4px}
 @keyframes phone-spin{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){.phone-spinner{animation:none}}
+
+.audit-blocked .block-detail,.block-detail{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}.audit-blocked .primary{margin-top:0}.audit-blocked .phone-dialog-icon{color:var(--error)}

@@ -19,3 +19,13 @@ jobs:
         run: npx tsc --noEmit
       - name: Test device discovery and authorization lifecycle
         run: node --experimental-strip-types --test tests/device-discovery.test.mjs
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Parse Rust sources without compiling
+        shell: pwsh
+        run: |
+          Get-ChildItem src-tauri/src -Filter *.rs | ForEach-Object {
+            rustfmt --edition 2021 --config skip_children=true --emit stdout $_.FullName > $null
+            if ($LASTEXITCODE -ne 0) { throw "Rust syntax error in $($_.Name)" }
+          }
