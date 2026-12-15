@@ -1,10 +1,11 @@
-name: Profile audit APKs individually
+name: Compare Quark versions and backends
 on:
   push:
-    branches: [diagnostics/quark]
+    branches: [diagnostics/quark-backends]
     paths: ['diagnostics/quark-request.json']
 permissions:
   contents: read
+  actions: read
 jobs:
   discover:
     runs-on: ubuntu-latest
@@ -23,8 +24,11 @@ jobs:
           selected = [{"id": a["id"], "name": a["name"], "url": a["browser_download_url"],
                        "digest": a.get("digest") or "", "size": a["size"]}
                       for a in assets if a["name"].lower().endswith(".apk")]
-          if not selected:
-              raise SystemExit("No APK uploaded to quark-test-apks")
+          names = {"com.facebook.services.apk", "com.duckduckgo.mobile.android.apk", "com.instagram.android.apk"}
+          selected = [a for a in selected if a["name"] in names]
+          if len(selected) != 3:
+              raise SystemExit("Missing representative original APKs")
+          selected = [dict(a, version=v, backend=b) for a in selected for v,b in (("26.10.1","androguard"),("26.7.1","androguard"),("26.12.1","dextrace"))]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write("matrix="+json.dumps({"include": selected})+"\n")
           PY
@@ -34,7 +38,7 @@ jobs:
     timeout-minutes: 30
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
@@ -42,7 +46,13 @@ jobs:
         with:
           python-version: '3.11'
       - name: Install only Quark and diagnostics
-        run: python -m pip install quark-engine==26.10.1 psutil
+        env:
+          QUARK_VERSION: ${{ matrix.version }}
+        shell: pwsh
+        run: |
+          python -m pip install "quark-engine==$env:QUARK_VERSION" psutil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze
       - name: Fetch uploaded APK and fixed Quark rules
         shell: pwsh
         env:
@@ -64,16 +74,31 @@ jobs:
         shell: pwsh
         env:
           APK_NAME: ${{ matrix.name }}
+          BACKEND: ${{ matrix.backend }}
+          QUARK_VERSION: ${{ matrix.version }}
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
-          Write-Host "Profiling $env:APK_NAME"
-          python -u scripts/profile-quark.py "$root\sample.apk" "$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules" "$root\result" --timeout 420
+          Write-Host "Profiling $env:APK_NAME with Quark $env:QUARK_VERSION / $env:BACKEND"
+          python -u scripts/profile-quark.py "$root\sample.apk" "$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules" "$root\result" --timeout 420 --backend $env:BACKEND
           $status=$LASTEXITCODE
           if ($status -eq 124) { Write-Warning 'Timed out; see saved partial rule results and stacks' }
           exit $status
+      - name: Compare common rule results to original baseline
+        if: always()
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAMPLE_ID: ${{ matrix.id }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          if (-not (Test-Path "$root\result\profile.jsonl")) { throw 'No profile results' }
+          gh run download 49649723139 --repo $env:GITHUB_REPOSITORY --name "quark-profile-$env:SAMPLE_ID" --dir "$root\baseline"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compare-quark-profiles.py "$root\baseline" "$root\result"
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: quark-profile-${{ matrix.id }}
+          name: quark-profile-${{ matrix.id }}-${{ matrix.version }}-${{ matrix.backend }}
           path: ${{ runner.temp }}/quark-profile/result/
           if-no-files-found: warn

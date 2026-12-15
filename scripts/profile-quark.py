@@ -25,7 +25,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def child(apk, rules, out):
+def child(apk, rules, out, backend):
     log = out / "profile.jsonl"
     with (out / "stacks.log").open("w", encoding="utf-8") as stacks:
         # The Windows native timed stack dumper itself produced access
@@ -46,7 +46,6 @@ def child(apk, rules, out):
         try:
             emit(log, "import_start")
             from quark.core.quark import Quark
-            from quark.core.dextraceapkinfo import DexTraceImp
             entry = next(iter(importlib.metadata.entry_points(
                 group="console_scripts", name="quark"))).load()
             emit(log, "import_done", quark=importlib.metadata.version("quark-engine"))
@@ -71,9 +70,11 @@ def child(apk, rules, out):
                 setattr(cls, name, wrapped)
 
             wrap_phase(Quark, "__init__")
-            for name in ("__init__", "_build_graph", "_register_abstract_methods",
-                         "_register_no_caller_callee_methods"):
-                wrap_phase(DexTraceImp, name)
+            if backend == "dextrace":
+                from quark.core.dextraceapkinfo import DexTraceImp
+                for name in ("__init__", "_build_graph", "_register_abstract_methods",
+                             "_register_no_caller_callee_methods"):
+                    wrap_phase(DexTraceImp, name)
 
             def wrap_operation(name):
                 original = getattr(Quark, name)
@@ -120,7 +121,7 @@ def child(apk, rules, out):
                     state["rule"] = None
             Quark.run = run
             sys.argv = ["quark", "-a", str(apk), "-r", str(rules),
-                        "-o", str(out / "quark.json")]
+                        "--core-library", backend, "-o", str(out / "quark.json")]
             try:
                 entry()
             except SystemExit as exc:
@@ -138,7 +139,7 @@ def child(apk, rules, out):
             sampler.join(timeout=2)
 
 
-def parent(apk, rules, out, timeout):
+def parent(apk, rules, out, timeout, backend):
     import psutil
     out.mkdir(parents=True, exist_ok=False)
     log = out / "profile.jsonl"
@@ -148,12 +149,12 @@ def parent(apk, rules, out, timeout):
     manifest = [{"name": p.relative_to(rules).as_posix(), "sha256": digest(p)}
                 for p in sorted(rules.rglob("*.json"))]
     emit(log, "sample", apk=apk.name, sha256=digest(apk), bytes=apk.stat().st_size,
-         dex=dex, rules=manifest, timeout_seconds=timeout)
+         dex=dex, rules=manifest, timeout_seconds=timeout, backend=backend)
     start = time.monotonic()
     status = "error"
     with (out / "console.log").open("w", encoding="utf-8") as console:
         command = [sys.executable, "-I", "-u", str(Path(__file__).resolve()),
-                   str(apk), str(rules), str(out), "--child"]
+                   str(apk), str(rules), str(out), "--child", "--backend", backend]
         process = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT)
         try:
             monitored = psutil.Process(process.pid)
@@ -212,11 +213,12 @@ if __name__ == "__main__":
     parser.add_argument("rules", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("--timeout", type=int, default=420)
+    parser.add_argument("--backend", choices=("dextrace", "androguard"), default="dextrace")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     apk, rules, out = (p.resolve() for p in (args.apk, args.rules, args.out))
     if args.child:
-        sys.exit(child(apk, rules, out))
+        sys.exit(child(apk, rules, out, args.backend))
     if not apk.is_file() or not rules.is_dir() or args.timeout < 1:
         parser.error("APK, rule directory and positive timeout required")
-    sys.exit(parent(apk, rules, out, args.timeout))
+    sys.exit(parent(apk, rules, out, args.timeout, args.backend))
