@@ -1,0 +1,13 @@
+# Architecture
+## Current
+React UI → allowlisted Tauri commands → Rust ADB adapter → authorized Android device.
+Use direct process arguments; never concatenate a host shell command. Explicit device selection and timeouts. Export only requested local reports.
+
+## Planned modules
+- ADB resolver: discover existing installations, optionally install verified open-source ADB binaries with appropriate licensing.
+- APK inventory: acquire readable installed APKs/splits, SHA-256, signing certificates, permissions, manifest and DEX inspection. Record unreadable packages as unknown.
+- Static scanning: evaluate YARA rules and an Androguard-compatible local analyzer; assess redistribution and licenses before bundling Python or tools. Track rule provenance, date, hash and license. No remote APK upload.
+- Network: evaluate PCAPdroid integration and Android VPN authorization; distinguish DNS/IP attribution from encrypted content. Capture window, idle/active scenario and traffic coverage must be explicit. VPN blind spots remain.
+- Integrity: system-reported verified boot and SELinux properties are not independent attestation. Assess patch dates and permissions in context.
+- Reporting: versioned evidence, coverage, scoring, HTML/JSON/CSV, reproducible protocol.
+- Distribution: Windows x64, no permanent servers, no paid API. Lock dependencies and verify build assets; code signing optional and not assumed.

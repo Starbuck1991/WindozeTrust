@@ -1,0 +1,57 @@
+import { useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ShieldCheck, Smartphone, RefreshCw, Terminal, ScanSearch, Database, Network, LockKeyhole, Calendar, FileJson } from "lucide-react";
+type Device = { serial: string; state: string; model: string };
+type Observation = { id: string; label: string; value: string | null; error: string | null };
+type Report = { methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[]; score: number | null };
+const modules = [
+  { icon: ScanSearch, name: "Malware y spyware", description: "Firmas locales y análisis estático", ready: false },
+  { icon: Database, name: "Aplicaciones preinstaladas", description: "Inventario ADB; análisis APK pendiente", ready: true },
+  { icon: Network, name: "Tráfico de red", description: "Captura y atribución por aplicación", ready: false },
+  { icon: LockKeyhole, name: "Permisos e integridad", description: "Propiedades de arranque y SELinux; permisos pendientes", ready: true },
+  { icon: Calendar, name: "Parches de seguridad", description: "Fecha declarada por el dispositivo", ready: true },
+];
+export default function App() {
+  const [adbPath,setAdbPath]=useState("");
+  const [devices,setDevices]=useState<Device[]>([]);
+  const [selected,setSelected]=useState("");
+  const [busy,setBusy]=useState(false);
+  const [report,setReport]=useState<Report|null>(null);
+  const [logs,setLogs]=useState<string[]>(["Conecta un dispositivo con depuración USB autorizada."]);
+  const log=(msg:string)=>setLogs(old=>[...old, new Date().toLocaleTimeString()+"  "+msg]);
+  async function refresh(){
+    setBusy(true);setReport(null);
+    try {
+      const result=await invoke<Device[]>("list_devices",{adbPath:adbPath.trim()});
+      setDevices(result);setSelected(result.find(d=>d.state==="device")?.serial??"");
+      log(result.length+" dispositivo(s) detectado(s).");
+    } catch(e){setDevices([]);setSelected("");log(String(e));} finally{setBusy(false);}
+  }
+  async function scan(){
+    setBusy(true);setReport(null);log("Iniciando inventario local de solo lectura…");
+    try {
+      const result=await invoke<Report>("audit_device",{adbPath:adbPath.trim(),serial:selected});
+      setReport(result);log("Inventario finalizado. Índice no disponible en esta versión.");
+    } catch(e){log(String(e));} finally{setBusy(false);}
+  }
+  function exportReport(){
+    if(!report)return;
+    const url=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:"application/json"}));
+    const a=document.createElement("a");a.href=url;a.download="windozetrust-inventory.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }
+  return <div className="shell">
+    <header><div className="brand"><ShieldCheck size={30}/><div><h1>WindozeTrust</h1><p>ANDROID SECURITY & PRIVACY · 0.1.0</p></div></div><span className="tag">LOCAL / SIN API</span></header>
+    <div className="layout">
+      <aside className="panel sidebar"><h2><Smartphone size={16}/> Dispositivos</h2><label htmlFor="adb">Ruta de ADB (opcional)</label><input id="adb" placeholder="adb en PATH o ruta a adb.exe" value={adbPath} disabled={busy} onChange={e=>{setAdbPath(e.target.value);setDevices([]);setSelected("");setReport(null)}}/><button disabled={busy} onClick={refresh}><RefreshCw size={15}/> Detectar dispositivos</button>
+      {devices.length===0&&<p className="muted">Sin dispositivos detectados</p>}
+      {devices.map(d=><button key={d.serial} className={"device "+(selected===d.serial?"chosen":"")} disabled={busy||d.state!=="device"} onClick={()=>{setSelected(d.serial);setReport(null)}}><Smartphone size={18}/><span>{d.model||d.serial}<small>{d.state}</small></span></button>)}
+      <p className="muted">Si aparece unauthorized, acepta la autorización RSA en Android.</p></aside>
+      <main>
+        <section className="panel overview"><div><p className="eyebrow">ÍNDICE DE CONFIANZA</p><div className="score">—<span>/100</span></div><p className="muted">No evaluado. El inventario inicial no certifica la seguridad.</p></div><ShieldCheck size={76} strokeWidth={1}/></section>
+        <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2><span className="tag">FASE 1</span></div>{modules.map(m=><div className="module" key={m.name}><m.icon size={21}/><div><strong>{m.name}</strong><p>{m.description}</p></div><span className={m.ready?"status":"muted status"}>{m.ready?"Parcial":"Pendiente"}</span></div>)}<button className="primary" disabled={busy||!selected} onClick={scan}><ScanSearch size={17}/>{busy?"Procesando…":"Ejecutar inventario"}</button></section>
+        {report&&<section className="panel"><div className="section-title"><h2>Resultados observados</h2><button onClick={exportReport}><FileJson size={15}/> JSON</button></div>{report.observations.map(o=><div className="observation" key={o.id}><span>{o.label}</span><strong>{o.value??"No disponible"}</strong>{o.error&&<small>{o.error}</small>}</div>)}<p>Paquetes del sistema: {report.system_packages?.length??"No disponible"} · Paquetes de terceros: {report.third_party_packages?.length??"No disponible"}</p>{report.inventory_errors.map(e=><p className="muted" key={e}>{e}</p>)}<details><summary>Ver inventario de paquetes</summary><pre>{[...(report.system_packages??[]),...(report.third_party_packages??[])].join("\n")}</pre></details></section>}
+        <section className="panel"><h2><Terminal size={16}/> Registro de operaciones</h2><pre className="log">{logs.join("\n")}</pre></section>
+      </main>
+    </div><footer>Doctor Windoze · Código abierto · Prototipo de inventario, sin veredicto de seguridad.</footer>
+  </div>;
+}

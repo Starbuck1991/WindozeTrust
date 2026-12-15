@@ -1,2 +1,36 @@
 # WindozeTrust
-Open-source Android security and privacy auditing tool
+Local, open-source Android security and privacy auditing tool for Doctor Windoze.
+
+**Development status: 0.1.0 scaffold.** This is an ADB inventory prototype, not a malware scanner yet. No trust score is calculated. No paid API, telemetry, cloud analysis, Docker, WSL or root is required.
+
+## Stack
+Rust + Tauri 2 · React 19 · TypeScript · Vite · Tailwind CSS 4 · Lucide.
+The interface is an original implementation inspired by the workflow of [ScrcpyGUI](https://github.com/kil0bit-kb/scrcpy-gui) (MIT); no source code from that project has been copied.
+
+## Windows prerequisites (for developers)
+- Windows 10/11 x64, Git, Node.js 22 LTS, Rust stable (MSVC toolchain), Visual Studio C++ Build Tools with Desktop development with C++, and Microsoft Edge WebView2.
+- [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+- ADB available on PATH or specify the absolute path to an existing adb.exe (e.g. scrcpy's ADB). [Android platform-tools](https://developer.android.com/tools/releases/platform-tools). USB debugging and RSA authorization required. ADB is not bundled yet.
+
+## Build locally
+```powershell
+npm install
+npm run desktop:dev
+npm run desktop:build
+```
+For tests: generate icons first (`npm run icons`), then `cargo test --manifest-path src-tauri/Cargo.toml`.
+
+## CI
+Windows GitHub Actions compiles the desktop application, runs the initial parser tests and uploads the unsigned NSIS installer and executable as artifacts. The standalone executable requires WebView2 and an external ADB. No published release yet. Dependency lockfiles should be generated and committed after the first validated build; CI currently resolves dependencies.
+
+## Implemented
+- Detect connected ADB devices, including unauthorized/offline status.
+- Read selected system properties, SELinux state and package inventory, without root.
+- Local JSON report. No serial included intentionally, but installed application names can be sensitive.
+- No changes to Android settings or installed applications.
+
+## Roadmap
+See [architecture](docs/ARCHITECTURE.md) and [methodology](docs/METHODOLOGY.md). APK acquisition and local scanning, network capture, verified rule updates, permissions review and scoring are pending. A lack of findings never proves absence of spyware.
+
+## License
+MIT. Third-party components retain their own licenses. Windows and WebView2 are platform dependencies, not part of this project's source license.
