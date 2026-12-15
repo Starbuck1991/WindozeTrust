@@ -1,6 +1,7 @@
 """Profile the installed Quark CLI on one APK; never execute APK code.
 Preserve partial results and Python stacks after an external timeout."""
 import argparse
+import os
 import threading
 import traceback
 import functools
@@ -190,21 +191,22 @@ def child(apk, rules, out, backend, optimize, memory_optimize, speed_optimize):
             sampler.join(timeout=2)
 
 
-def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_optimize):
+def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_optimize, hash_seed):
     import psutil
     out.mkdir(parents=True, exist_ok=False)
     log = out / "profile.jsonl"
+    resource_log = out / "resources.jsonl"
     with zipfile.ZipFile(apk) as z:
         dex = [{"name": i.filename, "bytes": i.file_size}
                for i in z.infolist() if i.filename.lower().endswith(".dex")]
     manifest = [{"name": p.relative_to(rules).as_posix(), "sha256": digest(p)}
                 for p in sorted(rules.rglob("*.json"))]
     emit(log, "sample", apk=apk.name, sha256=digest(apk), bytes=apk.stat().st_size,
-         dex=dex, rules=manifest, timeout_seconds=timeout, backend=backend)
+         dex=dex, rules=manifest, timeout_seconds=timeout, backend=backend, hash_seed=hash_seed)
     start = time.monotonic()
     status = "error"
     with (out / "console.log").open("w", encoding="utf-8") as console:
-        command = [sys.executable, "-I", "-u", str(Path(__file__).resolve()),
+        command = [sys.executable, "-P", "-s", "-u", str(Path(__file__).resolve()),
                    str(apk), str(rules), str(out), "--child", "--backend", backend]
         if optimize:
             command.append("--optimize")
@@ -212,7 +214,11 @@ def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_o
             command.append("--memory-optimize")
         if speed_optimize:
             command.append("--speed-optimize")
-        process = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT)
+        # -I also ignores PYTHONHASHSEED. Remove Python environment overrides,
+        # preserve the isolated import path with -P/-s, then fix only the hash seed.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("PYTHON")}
+        env["PYTHONHASHSEED"] = str(hash_seed)
+        process = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT, env=env)
         try:
             monitored = psutil.Process(process.pid)
             while process.poll() is None:
@@ -224,7 +230,7 @@ def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_o
                 try:
                     cpu = monitored.cpu_times()
                     info = monitored.memory_info()
-                    emit(log, "resource", elapsed=elapsed,
+                    emit(resource_log, "resource", elapsed=elapsed,
                          cpu_seconds=cpu.user+cpu.system,
                          rss_bytes=info.rss, kernel_peak_rss_bytes=getattr(info, "peak_wset", info.rss))
                 except psutil.Error:
@@ -240,12 +246,24 @@ def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_o
             if process.poll() is None:
                 process.kill()
                 process.wait()
+    # Parent and child never append to the same file concurrently.
+    # Merge complete records only after exit. Flag malformed events rather
+    # than silently dropping them from successful analyses.
     rows = []
-    for line in log.read_text(encoding="utf-8").splitlines():
-        try:
-            rows.append(json.loads(line))
-        except json.JSONDecodeError:
-            pass
+    malformed = []
+    for path in (log, resource_log):
+        if not path.exists():
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                malformed.append({"file": path.name, "line": number})
+    if malformed and status == "complete":
+        status = "error"
+    if not malformed:
+        rows.sort(key=lambda r: r["time"])
+        log.write_text("".join(json.dumps(r)+"\n" for r in rows), encoding="utf-8")
     done = [r for r in rows if r["event"] == "rule_done"]
     started = [r for r in rows if r["event"] == "rule_start"]
     active = started[-1] if len(started) > len(done) else None
@@ -255,6 +273,7 @@ def parent(apk, rules, out, timeout, backend, optimize, memory_optimize, speed_o
                "peak_rss_bytes": max((max(r.get("rss_bytes",0), r.get("kernel_peak_rss_bytes",0)) for r in rows),default=0),
                "sampled_peak_rss_bytes": max((r.get("rss_bytes",0) for r in rows),default=0),
                "rules_completed": len(done), "rules_expected": len(manifest),
+               "hash_seed": hash_seed, "malformed_records": malformed,
                "active_rule_at_stop": active,
                "slowest_rules": sorted(done, key=lambda x: x["seconds"], reverse=True)[:10],
                "last_phase": next((r for r in reversed(rows)
@@ -276,6 +295,7 @@ if __name__ == "__main__":
     parser.add_argument("--optimize", action="store_true")
     parser.add_argument("--memory-optimize", action="store_true")
     parser.add_argument("--speed-optimize", action="store_true")
+    parser.add_argument("--hash-seed", type=int, default=20261215)
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     apk, rules, out = (p.resolve() for p in (args.apk, args.rules, args.out))
@@ -283,8 +303,10 @@ if __name__ == "__main__":
         parser.error("Memory experiment requires optimized DexTrace")
     if args.speed_optimize and not args.memory_optimize:
         parser.error('Speed experiment requires the compact memory variant')
+    if not 0 <= args.hash_seed <= 4294967295:
+        parser.error("Hash seed out of range")
     if args.child:
         sys.exit(child(apk, rules, out, args.backend, args.optimize, args.memory_optimize, args.speed_optimize))
     if not apk.is_file() or not rules.is_dir() or args.timeout < 1:
         parser.error("APK, rule directory and positive timeout required")
-    sys.exit(parent(apk, rules, out, args.timeout, args.backend, args.optimize, args.memory_optimize, args.speed_optimize))
+    sys.exit(parent(apk, rules, out, args.timeout, args.backend, args.optimize, args.memory_optimize, args.speed_optimize, args.hash_seed))

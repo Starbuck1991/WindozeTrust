@@ -1,0 +1,7 @@
+{
+  "samples": [
+    "com.duckduckgo.mobile.android.apk"
+  ],
+  "reason": "Fix concurrent telemetry writes and compare exact evidence with equal hash seed",
+  "hash_seed": 20261215
+}

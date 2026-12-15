@@ -1,12 +1,23 @@
 """Compare a full optimized run with its original and optional optimized reference."""
 import argparse
 import json
+import re
 from pathlib import Path
 
 
 def load(root):
     root = Path(root)
-    rows = [json.loads(line) for line in (root / "profile.jsonl").read_text(encoding="utf-8").splitlines()]
+    rows, telemetry_fragments = [], []
+    for number, line in enumerate((root / "profile.jsonl").read_text(encoding="utf-8").splitlines(), 1):
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError:
+            # Historical Windows profiles had competing appenders. Only
+            # tolerate an unambiguous orphan RAM-sample suffix, never a rule.
+            if re.fullmatch(r'\s*[a-z_]*rss_bytes":\s*\d+\s*}\s*', line):
+                telemetry_fragments.append(number)
+            else:
+                raise
     summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
     sample = next(r for r in rows if r["event"] == "sample")
     graph = next((r for r in rows if r["event"] == "graph_fingerprint"), None)
@@ -16,7 +27,9 @@ def load(root):
             if r["rule"] in rules:
                 raise RuntimeError("Duplicate rule: "+r["rule"])
             rules[r["rule"]] = (r["stages"], r["confidence"])
-    return summary, sample, graph, rules
+    if len(rules) != summary["rules_completed"]:
+        raise RuntimeError("Rule records do not match profile summary")
+    return summary, sample, graph, rules, telemetry_fragments
 
 
 def json_report(root):
@@ -36,8 +49,8 @@ p.add_argument("candidate")
 p.add_argument("--label", choices=("original", "optimized-reference"), required=True)
 p.add_argument("--full", action="store_true")
 args = p.parse_args()
-a, sa, ga, ra = load(args.baseline)
-b, sb, gb, rb = load(args.candidate)
+a, sa, ga, ra, ta = load(args.baseline)
+b, sb, gb, rb, tb = load(args.candidate)
 same_input = sa["sha256"] == sb["sha256"] and sa["rules"] == sb["rules"]
 common = ra.keys() & rb.keys()
 missing = sorted(ra.keys() - rb.keys())
@@ -52,6 +65,7 @@ valid = bool(same_input and common and not missing and not mismatches and comple
              and (not args.full or (same_graph and same_json and len(ra) == len(rb))))
 report = {
     "reference": args.label, "verified": valid, "same_input": same_input,
+    "baseline_telemetry_fragment_lines": ta, "candidate_telemetry_fragment_lines": tb,
     "baseline_status": a["status"], "candidate_status": b["status"],
     "baseline_rules": len(ra), "candidate_rules": len(rb), "expected_rules": b["rules_expected"],
     "compared": len(common), "mismatches": mismatches, "missing_previous_rules": missing,

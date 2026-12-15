@@ -1,0 +1,90 @@
+name: Quark deterministic evidence - DuckDuckGo
+on:
+  push:
+    branches: [diagnostics/quark-backends]
+    paths: ['diagnostics/quark-determinism-request.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      url: ${{ steps.samples.outputs.url }}
+      digest: ${{ steps.samples.outputs.digest }}
+      size: ${{ steps.samples.outputs.size }}
+    steps:
+      - name: Discover owner-uploaded APKs
+        id: samples
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/quark-test-apks" > release.json
+          python - <<'PY'
+          import json, os
+          assets = json.load(open("release.json"))["assets"]
+          selected = [{"id": a["id"], "name": a["name"], "url": a["browser_download_url"],
+                       "digest": a.get("digest") or "", "size": a["size"]}
+                      for a in assets if a["name"].lower().endswith(".apk")]
+          selected = [a for a in selected if a["name"] == "com.duckduckgo.mobile.android.apk"]
+          if len(selected) != 1 or selected[0]["digest"] != "sha256:1c473d877336fc64c8614b50ee1b9769646b05b0f612722d417c193a15658eac":
+              raise SystemExit("Original DuckDuckGo APK missing or changed")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key in ("url", "digest", "size"):
+                  f.write(f"{key}={selected[0][key]}\n")
+          PY
+  profile:
+    needs: discover
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install only Quark and diagnostics
+        shell: pwsh
+        run: |
+          python -m pip install quark-engine==26.10.1 dextrace==26.9.1 psutil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip freeze
+          python scripts/quark-graph-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-memory-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-speed-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch uploaded APK and fixed Quark rules
+        shell: pwsh
+        env:
+          APK_URL: ${{ needs.discover.outputs.url }}
+          APK_SHA: ${{ needs.discover.outputs.digest }}
+          APK_SIZE: ${{ needs.discover.outputs.size }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          Invoke-WebRequest -Uri $env:APK_URL -OutFile "$root\sample.apk"
+          if ((Get-Item "$root\sample.apk").Length -ne [long]$env:APK_SIZE) { throw 'APK size mismatch' }
+          $hash=(Get-FileHash "$root\sample.apk" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:APK_SHA -and $env:APK_SHA -ne "sha256:$hash") { throw 'APK SHA-256 mismatch' }
+          $revision='9dbe0d018555769e906f28a9725742f9f861981d'
+          Invoke-WebRequest "https://codeload.github.com/ev-flow/quark-rules/zip/$revision" -OutFile "$root\rules.zip"
+          Expand-Archive "$root\rules.zip" -DestinationPath $root
+          Write-Host "APK SHA-256: $hash"
+      - name: Compare memory-only and speed variant with identical hash seed
+        shell: pwsh
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          $rules="$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules"
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\baseline" --timeout 420 --backend dextrace --optimize --memory-optimize --hash-seed 20261215
+          $baseline=$LASTEXITCODE
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\compact" --timeout 420 --backend dextrace --optimize --memory-optimize --speed-optimize --hash-seed 20261215
+          $compact=$LASTEXITCODE
+          python scripts/compare-quark-battery.py "$root\baseline" "$root\compact" --label optimized-reference --full
+          $comparison=$LASTEXITCODE
+          if ($baseline -ne 0 -or $compact -ne 0 -or $comparison -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: quark-determinism-duckduckgo
+          path: |
+            ${{ runner.temp }}/quark-profile/baseline/
+            ${{ runner.temp }}/quark-profile/compact/
+          if-no-files-found: warn
