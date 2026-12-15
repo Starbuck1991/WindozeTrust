@@ -11,6 +11,11 @@ enum Status { Pass, Warning, Info, Unknown }
 #[derive(Serialize)]
 struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String> }
 #[derive(Serialize)]
+struct DomainAssessment { score: Option<u8>, verdict: &'static str }
+impl DomainAssessment {
+    fn inconclusive() -> Self { Self { score: None, verdict: "inconclusive" } }
+}
+#[derive(Serialize)]
 pub struct Report {
     methodology: &'static str,
     observations: Vec<Observation>,
@@ -18,8 +23,8 @@ pub struct Report {
     third_party_packages: Option<Vec<String>>,
     inventory_errors: Vec<String>,
     checks: Vec<Check>,
-    score: Option<u8>,
-    verdict: &'static str,
+    security: DomainAssessment,
+    privacy: DomainAssessment,
 }
 fn shell(path:&str,serial:&str,cmd:&[&str])->Result<String,String>{
     let mut args=vec!["-s",serial,"shell"];args.extend_from_slice(cmd);
@@ -205,7 +210,7 @@ pub fn run(path:&str,serial:&str)->Result<Report,String>{
             None=>unknown(id,"inventory",title,"Inventario no disponible."),
         });
     }
-    Ok(Report{methodology:"basic-adb-v0.2",observations,system_packages,third_party_packages,inventory_errors,checks,score:None,verdict:"inconclusive"})
+    Ok(Report{methodology:"basic-adb-v0.3",observations,system_packages,third_party_packages,inventory_errors,checks,security:DomainAssessment::inconclusive(),privacy:DomainAssessment::inconclusive()})
 }
 #[cfg(test)]
 mod tests{
