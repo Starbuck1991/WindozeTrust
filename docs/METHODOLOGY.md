@@ -13,4 +13,6 @@ Record each test as pass, finding, inconclusive, not run or error, with evidence
 
 Version test definitions, weights and thresholds; calibrate against known clean and malicious samples under controlled conditions before publishing a score. Document device build, scenario, duration and rule versions. Never claim absence of spyware, including dormant code, compromised firmware or encrypted exfiltration.
 
-Version 0.1 only collects observations; no score or malware verdict is implemented.
+## Basic ADB tests (basic-adb-v0.2)
+The active Android user is queried automatically. Read-only tests cover boot state, bootloader lock, verity, SELinux, build type, signing tags, debuggability, ADB authorization configuration, patch age (provisional 90-day threshold based on PC UTC date), system/third-party inventory, selected granted permissions, privileged package flags, accessibility, notification listeners, keyboards, always-on VPN and device/profile owners.
+Property values and package state are self-reported, not attested. Permission parsing is best effort; partial package/user coverage is unknown. A grant or configured service is not proof of actual use or malware. Inventory and permission enumeration are informational, not security passes. Warnings require review; unknown values are never passes. Device/profile owner listing does not cover every active administrator. Other users, AppOps and firmware internals are not covered. No composite score or malware verdict is emitted until the critical malware and network modules are implemented and validated.

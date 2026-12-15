@@ -52,3 +52,5 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .overview > svg.verdict-compromised { color: #f87171; }
 :root[data-mode="light"] .overview > svg.verdict-passed { color: #15803d; }
 :root[data-mode="light"] .overview > svg.verdict-compromised { color: #b91c1c; }
+
+.check-result{border-bottom:1px solid var(--border);padding:10px 0}.check-result summary{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0;font-size:13px}.check-result summary strong:before{content:"▸";margin-right:8px;color:var(--muted)}.check-result[open] summary strong:before{content:"▾"}.check-result p{font-size:12px;color:var(--muted);margin:8px 0}.check-status{font-size:11px;white-space:nowrap;color:var(--muted)}.check-status.pass{color:#4ade80}.check-status.warning{color:#facc15}:root[data-mode="light"] .check-status.pass{color:#15803d}:root[data-mode="light"] .check-status.warning{color:#a16207}

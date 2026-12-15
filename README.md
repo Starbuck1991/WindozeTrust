@@ -1,7 +1,7 @@
 # WindozeTrust
 Local, open-source Android security and privacy auditing tool for Doctor Windoze.
 
-**Development status: 0.1.0 scaffold.** This is an ADB inventory prototype, not a malware scanner yet. No trust score is calculated. No paid API, telemetry, cloud analysis, Docker, WSL or root is required.
+**Development status: 0.1.0 scaffold.** This implements basic read-only ADB security checks, not a malware scanner yet. No trust score is calculated. No paid API, telemetry, cloud analysis, Docker, WSL or root is required.
 
 ## Stack
 Rust + Tauri 2 · React 19 · TypeScript · Vite · Tailwind CSS 4 · Lucide.
@@ -26,12 +26,12 @@ Windows GitHub Actions compiles the desktop application, runs the initial parser
 ## Implemented
 - Five appearance themes (Ultraviolet, Astro, Carbon, Emerald, Bloodmoon) with light, dark and system modes; preferences are stored locally.
 - Detect connected ADB devices, including unauthorized/offline status.
-- Read selected system properties, SELinux state and package inventory, without root.
+- Read-only basic checks: verified boot, bootloader, verity, SELinux, build configuration, patch age, package inventory, selected granted permissions, privileged flags, accessibility, notification listeners, keyboards, always-on VPN and device/profile owners.
 - Local JSON report. No serial included intentionally, but installed application names can be sensitive.
 - No changes to Android settings or installed applications.
 
 ## Roadmap
-See [architecture](docs/ARCHITECTURE.md) and [methodology](docs/METHODOLOGY.md). APK acquisition and local scanning, network capture, verified rule updates, permissions review and scoring are pending. A lack of findings never proves absence of spyware.
+See [architecture](docs/ARCHITECTURE.md) and [methodology](docs/METHODOLOGY.md). APK acquisition and local scanning, network capture, verified rule updates, deeper permissions review and scoring are pending. A lack of findings never proves absence of spyware.
 
 ## License
 MIT. Third-party components retain their own licenses. Windows and WebView2 are platform dependencies, not part of this project's source license.
