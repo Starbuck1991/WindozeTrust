@@ -1,0 +1,78 @@
+name: Quark production regression
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/quark-production-regression.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  production-worker:
+    name: ${{ matrix.apk }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - apk: com.duckduckgo.mobile.android.apk
+            sha: 1c473d877336fc64c8614b50ee1b9769646b05b0f612722d417c193a15658eac
+            run: 49670174968
+            reference: quark-determinism-duckduckgo
+            timeout: 374
+          - apk: com.facebook.katana.apk
+            sha: 18739b87227485ff304bd488e54cbacd430625995182cd61ae444560c143b208
+            run: 49671199885
+            reference: quark-determinism-887054292
+            timeout: 900
+          - apk: com.instagram.android.apk
+            sha: d12d15e633ce9d76ccf903eec5f950e99404c2ca28d62d8ac2c99b89e58c79d3
+            run: 49671199885
+            reference: quark-determinism-887064081
+            timeout: 900
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+      - name: Install pinned production Quark
+        shell: pwsh
+        run: |
+          python -m pip install quark-engine==26.10.1 dextrace==26.9.1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch exact APK, verified rules and controlled comparison
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APK_NAME: ${{ matrix.apk }}
+          APK_SHA: ${{ matrix.sha }}
+          REFERENCE_RUN: ${{ matrix.run }}
+          REFERENCE: ${{ matrix.reference }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          gh release download quark-test-apks --repo $env:GITHUB_REPOSITORY --pattern $env:APK_NAME --output "$root\sample.apk"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-FileHash "$root\sample.apk" -Algorithm SHA256).Hash.ToLowerInvariant() -ne $env:APK_SHA) { throw 'APK SHA-256 mismatch' }
+          $revision='9dbe0d018555769e906f28a9725742f9f861981d'
+          Invoke-WebRequest "https://codeload.github.com/ev-flow/quark-rules/zip/$revision" -OutFile "$root\rules.zip"
+          Expand-Archive "$root\rules.zip" -DestinationPath $root
+          gh run download $env:REFERENCE_RUN --repo $env:GITHUB_REPOSITORY --name $env:REFERENCE --dir "$root\reference"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise actual embedded worker and compare all rule evidence
+        shell: pwsh
+        env:
+          SCAN_TIMEOUT: ${{ matrix.timeout }}
+        run: |
+          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
+          python scripts/test-quark-production.py "$root\sample.apk" "$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules" "$root\reference\compact\quark.json" "$root\production.json" $env:SCAN_TIMEOUT
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: production-${{ matrix.apk }}
+          path: ${{ runner.temp }}/quark-profile/production.json
+          if-no-files-found: warn

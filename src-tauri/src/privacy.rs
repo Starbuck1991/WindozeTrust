@@ -84,7 +84,7 @@ impl Tools {
         ENGINES.iter().map(|&name|{
             if !self.ready(name){return missing(name,"Motor o datos locales no disponibles. Consulte la preparación de analizadores.");}
             let version=match name{
-                "Quark"=>run_engine(&self.quark(),&["--version"],15),
+                "Quark"=>run_engine(&self.python_for("Quark"),&["-I","-c","from importlib.metadata import version; q=version('quark-engine'); d=version('dextrace'); assert (q,d)==('26.10.1','26.9.1'), 'Quark/DexTrace versions incompatible; update analyzers'; print('Quark '+q+' / DexTrace '+d+' (optimized)')"],15),
                 "APKiD"=>run_engine(&self.apkid(),&["--help"],15),
                 _=>run_engine(&self.python(),&["-I","-c","from importlib.metadata import version; print('Exodus public signatures / Androguard '+version('androguard'))"],15),
             };
@@ -116,7 +116,12 @@ impl Tools {
         // Managed engine slots are immutable; include slot and the actual
         // signature bytes, so a rules change invalidates only its own engine.
         h.update(self.paths.engines.to_string_lossy().as_bytes());
-        h.update(include_bytes!("analyzer_worker.py"));
+        if name=="Quark"{
+            h.update(include_bytes!("quark_worker.py"));
+            h.update(include_bytes!("quark_graph.py"));
+            h.update(include_bytes!("quark_memory.py"));
+            h.update(include_bytes!("quark_speed.py"));
+        }else{h.update(include_bytes!("analyzer_worker.py"));}
         match name{
             "Quark"=>{let mut paths=fs::read_dir(self.rules()).ok()?.filter_map(|e|e.ok().map(|e|e.path())).filter(|p|p.extension().is_some_and(|x|x=="json")).collect::<Vec<_>>();paths.sort();if paths.is_empty(){return None;}for p in paths{h.update(p.file_name()?.to_string_lossy().as_bytes());h.update(hash(&p).ok()?.as_bytes());}},
             "APKiD"=>{h.update(hash(&self.apkid()).ok()?.as_bytes());},
@@ -213,6 +218,8 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
             },
             None=>{consecutive_failures=consecutive_failures.saturating_add(1);missing(name,"No se pudo iniciar el trabajador del motor.")}
         };
+        // Quark drains its graph report and must never serve a second APK.
+        if name=="Quark"{*worker=None;}
         let _=fs::remove_file(&output);
         r.elapsed_ms=Some(started.elapsed().as_millis() as u64);
         write_cache(root,rev,&j.sha,&r);
@@ -407,13 +414,17 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let installer=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
     let work=match tempfile::Builder::new().prefix("windozetrust-batch-").tempdir(){Ok(t)=>t,Err(e)=>{gate.block("apk","Carpeta temporal no disponible",e.to_string());return ScanReport{engine_times_ms,cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}};
     let script=work.path().join("analyzer_worker.py");let helper=work.path().join("exodus_local.py");
+    let quark_script=work.path().join("quark_worker.py");
+    let quark_ready=fs::write(&quark_script,include_str!("quark_worker.py"))
+        .and_then(|_|fs::write(work.path().join("quark_graph.py"),include_str!("quark_graph.py")))
+        .and_then(|_|fs::write(work.path().join("quark_memory.py"),include_str!("quark_memory.py")))
+        .and_then(|_|fs::write(work.path().join("quark_speed.py"),include_str!("quark_speed.py"))).is_ok();
     let worker_ready=fs::write(&script,include_str!("analyzer_worker.py")).and_then(|_|fs::write(&helper,include_str!("exodus_local.py"))).is_ok();
-    if !worker_ready&&!third.is_empty(){gate.block("apk","No se pudieron preparar los trabajadores","No se pudieron crear los scripts temporales de los motores.");}
+    if (!worker_ready||(!quark_ready&&enabled.contains("Quark")))&&!third.is_empty(){gate.block("apk","No se pudieron preparar los trabajadores","No se pudieron crear los scripts temporales de los motores.");}
     progress(format!("Paquetes 0/{total} · verificando versiones y firmas para la caché"));
     let revs:BTreeMap<_,_>=ENGINES.iter().map(|&name|(name,if enabled.contains(name){tools.fingerprint(name)}else{None})).collect();
     let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
-    let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;
-    let parallel_quark=std::thread::available_parallelism().map(|n|n.get()>=8).unwrap_or(false);
+    let mut quark=None;let mut apkid=None;let mut exodus=None;
     let mut batch=prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,0,progress);
     loop{
         let Prepared{first,next:cursor,packages:mut records,mut jobs,transfers_reused:reused,elapsed_ms}=batch;
@@ -435,17 +446,13 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
             if entry.len()==1{unique.push(job);}else{if job.required{if let Some(first)=unique.iter_mut().find(|j|j.sha==job.sha){first.required=true;}}let _=fs::remove_file(job.file);}
         }
         let jobs=unique;
-        let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
+        // Serial Quark scans bound the peak to one APK graph, irrespective of CPU count.
         let t=Instant::now();
-        let [q,q2]=std::thread::scope(|s|{
-            let q=s.spawn(||if !gate.stopped()&&worker_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs[..split],root,work.path(),&script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total,0,gate)}else{vec![]});
-            let q2=s.spawn(||if !gate.stopped()&&worker_ready&&enabled.contains("Quark")&&split<jobs.len(){python_batch("Quark",&tools,&jobs[split..],root,work.path(),&script,&helper,rev("Quark"),&mut quark2,cancel,progress,first,total,split,gate)}else{vec![]});
-            [q.join().unwrap_or_default(),q2.join().unwrap_or_default()]
-        });
+        let q=if !gate.stopped()&&quark_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs,root,work.path(),&quark_script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total,0,gate)}else{vec![]};
         *engine_times_ms.entry("Quark".into()).or_default()+=t.elapsed().as_millis() as u64;
         let a=if !gate.stopped()&&worker_ready&&enabled.contains("APKiD"){let t=Instant::now();let rows=python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total,0,gate);*engine_times_ms.entry("APKiD".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
         let e=if !gate.stopped()&&worker_ready&&enabled.contains("Exodus"){let t=Instant::now();let rows=python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total,0,gate);*engine_times_ms.entry("Exodus".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
-        let outcomes=[q,q2,a,e];
+        let outcomes=[q,a,e];
         for rows in outcomes{for (n,r,cached) in rows{if let Some(job)=jobs.get(n){if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{packages[pi].apks[ai].engines.push(r.clone());if cached{cache_hits+=1;}}}}}}
         for job in &jobs{
             if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{let apk=&mut packages[pi].apks[ai];

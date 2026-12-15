@@ -4,7 +4,12 @@ pub struct Worker{child:Child,input:ChildStdin,rx:mpsc::Receiver<String>}
 impl Worker{
     pub fn new(exe:&Path,script:&Path,mode:&str,config:&Path,helper:&Path)->Result<Self,String>{
         let mut cmd=Command::new(exe);
-        cmd.arg("-I").arg("-u").arg(script).arg(mode).arg(config).arg(helper).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+        if mode=="Quark"{
+            // -I would ignore the hash seed used in the equivalence tests.
+            for (key,_) in std::env::vars_os(){if key.to_string_lossy().to_ascii_uppercase().starts_with("PYTHON"){cmd.env_remove(key);}}
+            cmd.env("PYTHONHASHSEED","20261215").arg("-P").arg("-s");
+        }else{cmd.arg("-I");}
+        cmd.arg("-u").arg(script).arg(mode).arg(config).arg(helper).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]{use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
         let mut child=cmd.spawn().map_err(|e|e.to_string())?;
         let input=child.stdin.take().ok_or("Worker stdin ausente")?;

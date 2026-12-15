@@ -86,7 +86,7 @@ function Ensure-Environment {
     }
     Invoke-Checked $exe @('-m','pip','freeze')
 }
-Ensure-Environment 'quark' @('quark-engine==26.10.1')
+Ensure-Environment 'quark' @('quark-engine==26.10.1','dextrace==26.9.1')
 Ensure-Environment 'exodus' @('androguard==4.1.4')
 $rules=Join-Path $Root 'quark-rules'
 if (-not (Test-Path -LiteralPath $rules)) { $null=Install-Rules $rules }

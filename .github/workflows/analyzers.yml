@@ -8,6 +8,9 @@ on:
       - 'scripts/setup-analyzers.ps1'
       - 'src-tauri/src/exodus_local.py'
       - 'src-tauri/src/analyzer_worker.py'
+      - 'src-tauri/src/quark_*.py'
+      - 'src-tauri/src/scan_worker.rs'
+      - 'src-tauri/src/updates.rs'
       - 'scripts/test-workers.py'
       - 'scripts/update-analyzers.ps1'
       - 'scripts/update-cve.py'
@@ -109,8 +112,8 @@ jobs:
 
           # Reuse an existing installation with the actual old profile. Migration
           # must happen once, preserving the engine slot and throttling downloads.
-          $profile='quark-26.10.1_androguard-4.1.4_apkid-3.1.0_python-3.11.18'
-          $oldProfile=$profile.Replace('_python','_clamav-1.5.5_python')
+          $profile='quark-26.10.1_dextrace-26.9.1_androguard-4.1.4_apkid-3.1.0_python-3.11.18'
+          $oldProfile=$profile.Replace('_dextrace-26.9.1','').Replace('_python','_clamav-1.5.5_python')
           $state.profile=$oldProfile
           $state.sources.engines.revision=$oldProfile
           $state | Add-Member -NotePropertyName clam_db -NotePropertyValue '' -Force

@@ -10,6 +10,23 @@ The security model assesses declared protection, CVEs, boot, SELinux, build, roo
 
 A future dedicated Android helper will execute deterministic synthetic-data tests with known expected outcomes. The previous passive PCAP implementation remains isolated for future development but is not invoked during this simulation. No PCAPdroid installation or capture is performed.
 
+## Quark production optimization
+
+Quark 26.10.1 uses DexTrace 26.9.1 explicitly. The exact graph traversal,
+compact temporary invoke report and static parameter matching have been
+validated on 14 APKs with all 282 rules. Controlled comparisons on
+DuckDuckGo, Facebook and Instagram used the same Python hash seed
+(20261215) and verified full normalized JSON and graph identity.
+
+Each uncached APK gets a fresh isolated Quark process; no drained graph
+or cache survives into the next APK. Quark scans run serially to limit
+peak memory. The deadline scales with APK size (90–900 seconds).
+APKiD and Exodus retain their persistent workers. A previous engine
+slot can be adopted without reinstalling only if its Quark/DexTrace
+versions match the pins. Quark result caches are invalidated by changes
+to its embedded worker or optimization modules; other engine cache
+identities are unchanged when their slot is preserved.
+
 ## Validation
 
 CI runs the pinned real Quark/APKiD/Exodus fixture, exact Quark rule inventory checks, repeated worker equivalence and live catalogue updates. Rust unit tests cover score weights, separation of real versus simulated coverage, unknown handling and correlated evidence. Physical phone tests are still required.

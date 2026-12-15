@@ -4,7 +4,7 @@ use std::{collections::BTreeMap,fs::{self,File,OpenOptions},path::{Path,PathBuf}
 use fs2::FileExt;
 
 // Change only with a new set of CI-validated setup-script pins.
-const PROFILE:&str="quark-26.10.1_androguard-4.1.4_apkid-3.1.0_python-3.11.18";
+const PROFILE:&str="quark-26.10.1_dextrace-26.9.1_androguard-4.1.4_apkid-3.1.0_python-3.11.18";
 const SETUP:&str=include_str!("../../scripts/setup-analyzers.ps1");
 const UPDATER:&str=include_str!("../../scripts/update-analyzers.ps1");
 const CVE:&str=include_str!("../../scripts/update-cve.py");
@@ -83,7 +83,7 @@ pub fn paths(root:&Path)->Paths{
 fn due(last:i64,now:i64)->bool{last<=0||last>now||now.saturating_sub(last)>=86400}
 pub fn status(root:&Path)->UpdateStatus{
     match read(root){
-        Ok(s)=>{let prepared=managed_path(root,&s.engine_dir).is_some();UpdateStatus{prepared,expected_profile:PROFILE,due:due(s.last_attempt,chrono::Utc::now().timestamp()),state:s,error:None}},
+        Ok(s)=>{let prepared=managed_path(root,&s.engine_dir).is_some();UpdateStatus{prepared,expected_profile:PROFILE,due:s.profile!=PROFILE||due(s.last_attempt,chrono::Utc::now().timestamp()),state:s,error:None}},
         Err(e)=>UpdateStatus{prepared:false,expected_profile:PROFILE,due:false,state:State::default(),error:Some(e)},
     }
 }
