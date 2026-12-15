@@ -9,6 +9,7 @@ on:
       - 'src-tauri/src/exodus_local.py'
       - 'scripts/update-analyzers.ps1'
       - 'scripts/update-cve.py'
+      - 'src-tauri/src/pcap_metadata.py'
 permissions:
   contents: read
 jobs:
@@ -24,6 +25,9 @@ jobs:
         shell: powershell
         run: |
           ./scripts/update-analyzers.ps1 -Root "$env:RUNNER_TEMP\updater-selftest" -SetupScript ./scripts/setup-analyzers.ps1 -Profile fixture -SelfTest
+      - name: Test PCAPdroid metadata parser
+        shell: pwsh
+        run: python src-tauri/src/pcap_metadata.py --self-test
       - name: Test CVE importer
         shell: pwsh
         run: python scripts/update-cve.py --self-test

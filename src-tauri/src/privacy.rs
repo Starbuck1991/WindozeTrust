@@ -18,7 +18,7 @@ pub struct PackageResult { pub package:String,pub scope:&'static str,pub install
 #[derive(Serialize)]
 pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connections:usize,pub invalid_rows:usize,pub network_rules:usize,pub skipped_network_rules:usize,pub destinations:Vec<Destination> }
 #[derive(Serialize)]
-pub struct Destination { pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
+pub struct Destination { pub uid:Option<i32>,pub host_evidence:Vec<String>,pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
 #[derive(Serialize)]
 pub struct ScanReport { pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
 fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{engine,status,detail:detail.into(),evidence}}
@@ -221,7 +221,7 @@ pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,tra
         let k=(package.clone(),ip.clone(),port,protocol.clone(),host.clone());
         let d=data.entry(k).or_insert_with(||{
             let trackers=host.as_ref().map(|h|rules.iter().filter(|(_,r)|r.is_match(h)).map(|(name,_)|name.clone()).collect()).unwrap_or_default();
-            Destination{scope:scope(&package,system,third),package,ip,port,protocol,host,trackers,connections:0,sent:0,received:0,malicious_flag:false}
+            Destination{uid:None,host_evidence:vec![],scope:scope(&package,system,third),package,ip,port,protocol,host,trackers,connections:0,sent:0,received:0,malicious_flag:false}
         });
         d.connections+=1;d.sent=d.sent.saturating_add(sent);d.received=d.received.saturating_add(received);d.malicious_flag|=r.get(17)==Some("yes");result.connections+=1;
     }
@@ -230,34 +230,65 @@ pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,tra
     result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid y coincidencias de dominios requieren revisión; {} reglas de red Exodus, {} incompatibles.",result.connections,result.invalid_rows,result.network_rules,result.skipped_network_rules);
     result
 }
-pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:&str,progress:&dyn Fn(String))->ScanReport{
+pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String))->NetworkResult{
+    let mut result=NetworkResult{status:"unknown",detail:"Captura automática desactivada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
+    if !enabled{return result;}
+    let Some(user)=user else{result.detail="Usuario Android desconocido; no se inició captura.".into();return result;};
+    let capture=match crate::pcap::capture(path,serial,user,root,progress){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
+    let sys:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
+    let (rules,skipped)=network_rules(&Tools::new(root).trackers());
+    result.network_rules=rules.len();result.skipped_network_rules=skipped;
+    let unattributed=capture.flows.iter().filter(|f|f.package.is_empty()).count();
+    let mut data:BTreeMap<(i32,String,String,u16,String),Destination>=BTreeMap::new();
+    for flow in capture.flows{
+        let k=(flow.uid,flow.package.clone(),flow.ip.clone(),flow.port,flow.protocol.clone());
+        let d=data.entry(k).or_insert_with(||Destination{uid:Some(flow.uid),host_evidence:vec![],scope:scope(&flow.package,&sys,&third),package:flow.package.clone(),ip:flow.ip.clone(),port:flow.port,protocol:flow.protocol.clone(),host:None,trackers:vec![],connections:0,sent:0,received:0,malicious_flag:false});
+        d.connections+=1;d.sent=d.sent.saturating_add(flow.sent);d.received=d.received.saturating_add(flow.received);
+        for h in flow.hosts{
+            if h.kind=="TLS SNI"&&d.host.is_none(){d.host=Some(h.name.clone());}
+            let evidence=format!("{}: {}",h.kind,h.name);
+            if !d.host_evidence.contains(&evidence){d.host_evidence.push(evidence);}
+            for (name,rule) in &rules{if rule.is_match(&h.name)&&!d.trackers.contains(name){d.trackers.push(name.clone());}}
+        }
+        result.connections+=1;
+    }
+    result.destinations=data.into_values().collect();result.invalid_rows=capture.skipped;
+    result.status=if result.destinations.iter().any(|d|!d.trackers.is_empty()){"finding"}else if result.connections==0||capture.skipped>0||unattributed>0||capture.capped||rules.is_empty(){"unknown"}else{"info"};
+    result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
+    result
+}
+pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,progress:&dyn Fn(String))->ScanReport{
     let started=Instant::now();let tools=Tools::new(root);
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let mut packages=Vec::new();let engines=tools.metadata();
     let mut names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
-    let total=names.len();let network=network_csv(network,&system,&third,&tools.trackers());
+    let total=names.len();
     let enabled:Vec<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
     if enabled.is_empty(){return ScanReport{packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
     let installers=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
     for (n,p) in names.drain(..).enumerate(){
         if started.elapsed()>Duration::from_secs(1800){break;}
-        progress(format!("APK {}/{}: {}",n+1,total,p));
+        progress(format!("Paquete {}/{}: {} · localizando APK",n+1,total,p));
         let mut item=PackageResult{scope:scope(&p,&system,&third),installer:installers.get(&p).cloned(),package:p,origin_hint:"unknown",apks:vec![],error:None};
         let paths=shell(adb_path,serial,&["pm","path","--user",user,&item.package]).and_then(|s|parse_paths(&s));
         match (paths,tempfile::Builder::new().prefix("windozetrust-").tempdir()){
             (Ok(paths),Ok(tmp))=>{
                 item.origin_hint=origin_hint(&paths,item.scope);
                 let mut remaining=MAX_PACKAGE;
+                let splits=paths.len();
                 for (i,remote) in paths.into_iter().enumerate(){
+                    progress(format!("Paquete {}/{}: {} · APK {}/{} · copiando y verificando",n+1,total,item.package,i+1,splits));
                     let local=tmp.path().join(format!("{i}.apk"));
                     let mut record=ApkResult{remote_path:remote,sha256:None,bytes:None,error:None,engines:vec![]};
                     if started.elapsed()>Duration::from_secs(1800){record.error=Some("Límite global de duración alcanzado".into());}
                     else{match acquire(adb_path,serial,&record.remote_path,&local,remaining){
                         Ok((size,h))=>{remaining-=size;record.bytes=Some(size);record.sha256=Some(h);
                             for name in ENGINES{
+                                progress(format!("Paquete {}/{}: {} · APK {}/{} · {}",n+1,total,item.package,i+1,splits,name));
                                 record.engines.push(if !enabled.contains(&name){missing(name,"Motor no validado en esta ejecución.")}
                                 else if started.elapsed()>Duration::from_secs(1800){missing(name,"Límite global de duración alcanzado.")}
                                 else{tools.scan(name,&local,tmp.path())});
+                                if let Some(result)=record.engines.last(){progress(format!("Paquete {}/{}: {} · APK {}/{} · {}: {}",n+1,total,item.package,i+1,splits,name,result.status));}
                             }
                         },
                         Err(e)=>record.error=Some(e),
@@ -270,6 +301,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         }
         packages.push(item);
     }
+    progress(format!("Análisis APK finalizado: {}/{} paquetes recorridos",packages.len(),total));
     ScanReport{unprocessed:total-packages.len(),packages,engines,network,elapsed_seconds:started.elapsed().as_secs()}
 }
 #[cfg(test)]

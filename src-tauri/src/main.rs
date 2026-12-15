@@ -2,6 +2,7 @@
 mod adb;
 mod audit;
 mod privacy;
+mod pcap;
 mod updates;
 mod update_progress;
 mod export;
@@ -24,10 +25,10 @@ async fn list_devices(adb_path: String) -> Result<Vec<Device>, String> {
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, network_csv: String) -> Result<Report, String> {
+async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, capture_network: bool) -> Result<Report, String> {
     let lock_root=managed_root(&app)?;
     let root=lock_root.to_string_lossy().into_owned();
-    tauri::async_runtime::spawn_blocking(move || {let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, &network_csv, &|msg|{let _=app.emit("audit-progress",msg);})})
+    tauri::async_runtime::spawn_blocking(move || {let _guard=updates::lock(&lock_root)?;audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);})})
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
