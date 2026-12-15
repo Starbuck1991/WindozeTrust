@@ -1,0 +1,6 @@
+{
+  "tag": "quark-test-apks",
+  "samples": 14,
+  "reason": "Diagnose timeouts from physical-device audit",
+  "attempt": 1
+}
