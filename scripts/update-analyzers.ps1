@@ -145,7 +145,8 @@ $state.Remove('clam_db')
 $state.previous.Remove('clam_db')
 # The Python engine versions are unchanged; adopt the new profile without
 # recreating the existing environments or invalidating their cache identities.
-if ($state.profile -eq $Profile.Replace('_python','_clamav-1.5.5_python') -and $state.engine_dir) {
+$legacyProfile=$Profile.Replace('_python','_clamav-1.5.5_python')
+if ($legacyProfile -ne $Profile -and $state.profile -eq $legacyProfile -and $state.engine_dir) {
     $oldActive=Full $state.engine_dir
     if (@('quark/Scripts/quark.exe','exodus/Scripts/python.exe','apkid/Scripts/apkid.exe' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $oldActive $_) -PathType Leaf) }).Count -eq 0) {
         $state.profile=$Profile

@@ -106,3 +106,22 @@ jobs:
           ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile production-fixture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw) -ne $before) { throw 'Startup throttle failed' }
+
+          # Reuse an existing installation with the actual old profile. Migration
+          # must happen once, preserving the engine slot and throttling downloads.
+          $profile='quark-26.10.1_androguard-4.1.4_apkid-3.1.0_python-3.11.18'
+          $oldProfile=$profile.Replace('_python','_clamav-1.5.5_python')
+          $state.profile=$oldProfile
+          $state.sources.engines.revision=$oldProfile
+          $state | Add-Member -NotePropertyName clam_db -NotePropertyValue '' -Force
+          $state.sources | Add-Member -NotePropertyName clamav -NotePropertyValue ([pscustomobject]@{last_success=0;last_attempt=0;revision='';error='obsolete'}) -Force
+          $statePath=Join-Path $root 'update-state.json'
+          [IO.File]::WriteAllText($statePath,($state | ConvertTo-Json -Depth 12),(New-Object Text.UTF8Encoding($false)))
+          ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile $profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $migrated=Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
+          if ($migrated.profile -ne $profile -or $migrated.engine_dir -ne $state.engine_dir -or $migrated.last_attempt -ne $state.last_attempt -or $migrated.sources.PSObject.Properties['clamav'] -or $migrated.PSObject.Properties['clam_db']) { throw 'Legacy profile migration failed' }
+          $before=Get-Content -LiteralPath $statePath -Raw
+          ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile $profile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -LiteralPath $statePath -Raw) -ne $before) { throw 'Legacy migration is not idempotent' }
