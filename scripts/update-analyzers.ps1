@@ -12,6 +12,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $Root = [IO.Path]::GetFullPath($Root)
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 $statePath = Join-Path $Root 'update-state.json'
@@ -181,6 +182,13 @@ $active=Full $state.engine_dir
 # The state file is the atomic publication point.
 foreach ($source in @('quark','exodus','clamav','cve')) {
     if ($source -eq 'clamav' -and $SkipClamDatabase) { continue }
+    # Respect CDN rate limiting even on repeated manual clicks. The failure
+    # time is persisted in the state independently of the active database.
+    if ($source -eq 'clamav' -and $state.sources.clamav.error -and
+        $state.sources.clamav.last_attempt -gt ((Now)-86400) -and $state.sources.clamav.last_attempt -le (Now)) {
+        Write-Warning 'ClamAV retry is deferred for 24 hours after a failed update.'
+        continue
+    }
     $state.sources[$source].last_attempt=Now
     $candidate=New-Slot 'data'
     $stage=Full $candidate
@@ -227,7 +235,16 @@ foreach ($source in @('quark','exodus','clamav','cve')) {
                 }
                 $conf=Join-Path $stage 'freshclam.conf'
                 Set-Content -LiteralPath $conf -Value @('DatabaseMirror database.clamav.net','ConnectTimeout 30','ReceiveTimeout 90') -Encoding ascii
-                Invoke-Checked (Join-Path $active 'clamav/freshclam.exe') @("--config-file=$conf","--datadir=$db")
+                # Preserve FreshClam's cooldown metadata even if the staged
+                # candidate fails. Never delete or bypass its retry state.
+                $cooldown=Join-Path $Root 'freshclam.dat'
+                if (Test-Path -LiteralPath $cooldown) { Copy-Item -LiteralPath $cooldown -Destination (Join-Path $db 'freshclam.dat') -Force }
+                try {
+                    Invoke-Checked (Join-Path $active 'clamav/freshclam.exe') @("--config-file=$conf","--datadir=$db")
+                } finally {
+                    $dat=Join-Path $db 'freshclam.dat'
+                    if (Test-Path -LiteralPath $dat) { Copy-Item -LiteralPath $dat -Destination $cooldown -Force }
+                }
                 $probe=Join-Path $stage 'probe.txt'
                 Set-Content -LiteralPath $probe -Value 'WindozeTrust signature database validation' -Encoding ascii
                 Invoke-Checked (Join-Path $active 'clamav/clamscan.exe') @('--database',$db,'--official-db-only=yes','--fail-if-cvd-older-than=7','--no-summary',$probe)
@@ -250,5 +267,18 @@ foreach ($source in @('quark','exodus','clamav','cve')) {
         Save-State $state
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+# Preserve current and previous data snapshots, clean only our old unreferenced GUID directories.
+$keep=@()
+foreach ($path in @($state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file)+@($state.previous.Values)) {
+    if ($path -match '^data/([a-f0-9]{32})/') { $keep+=$Matches[1] }
+}
+$dataRoot=Join-Path $Root 'data'
+if (Test-Path -LiteralPath $dataRoot) {
+    Get-ChildItem -LiteralPath $dataRoot -Directory | Where-Object {
+        $_.Name -match '^[a-f0-9]{32}$' -and $_.Name -notin $keep -and
+        $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-1) -and
+        -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    } | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
 }
 if (@($state.sources.Values | Where-Object { $_.error }).Count -gt 0) { exit 1 }

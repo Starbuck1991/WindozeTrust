@@ -77,3 +77,28 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($out -join ' ') -notmatch ': OK') { throw "Expected clean test result: $out" }
           # This local test signature only validates the executable and exit-code handling.
           # The production scanner still requires official FreshClam data and freshness checks.
+
+  managed-production-feeds:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - name: First-run provisioning and live catalog updates
+        shell: powershell
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'managed-production'
+          ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile production-fixture -Prepare -Force
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $state=Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw | ConvertFrom-Json
+          foreach ($name in @('engines','quark','exodus','clamav','cve')) {
+            $source=$state.sources.$name
+            if ($source.error -or -not $source.last_success) { throw "Source did not update: $name" }
+          }
+          foreach ($rel in @($state.engine_dir,$state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file)) {
+            if (-not $rel -or -not (Test-Path -LiteralPath (Join-Path $root $rel))) { throw "Missing active data: $rel" }
+          }
+          # A normal restart must not download again within 24 hours.
+          $before=Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw
+          ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile production-fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw) -ne $before) { throw 'Startup throttle failed' }
