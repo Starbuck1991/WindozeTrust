@@ -66,7 +66,7 @@ export default function App() {
   const [updating,setUpdating]=useState(false);
   const [autoUpdate,setAutoUpdate]=useState(()=>{try{return localStorage.getItem("windozetrust.autoUpdate")!=="false";}catch{return true;}});
   const [updateError,setUpdateError]=useState("");
-  useEffect(()=>{let mounted=true;setUpdating(true);(async()=>{try{let state=await invoke<UpdateStatus>("update_status");if(mounted)setUpdate(state);if(state.prepared&&state.due&&autoUpdate){state=await invoke<UpdateStatus>("update_analyzers",{force:false,prepare:false});if(mounted)setUpdate(state);}}catch(e){if(mounted)setUpdateError(String(e));}finally{if(mounted)setUpdating(false);}})();return()=>{mounted=false;};},[]);
+  useEffect(()=>{let mounted=true;setUpdating(true);(async()=>{try{let state=await invoke<UpdateStatus>("update_status");if(!mounted)return;setUpdate(state);if(state.prepared&&state.due&&autoUpdate){state=await invoke<UpdateStatus>("update_analyzers",{force:false,prepare:false});if(mounted)setUpdate(state);}}catch(e){if(mounted)setUpdateError(String(e));}finally{if(mounted)setUpdating(false);}})();return()=>{mounted=false;};},[]);
   async function updateNow(){setUpdating(true);setUpdateError("");try{setUpdate(await invoke<UpdateStatus>("update_analyzers",{force:true,prepare:true}));}catch(e){setUpdateError(String(e));}finally{setUpdating(false);}}
   function toggleAuto(value:boolean){setAutoUpdate(value);try{localStorage.setItem("windozetrust.autoUpdate",String(value));}catch{}}
   const [logs,setLogs]=useState<string[]>(["Conecta un dispositivo con depuración USB autorizada."]);

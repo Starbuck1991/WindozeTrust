@@ -59,8 +59,8 @@ fn managed_path(root:&Path,rel:&str)->Option<PathBuf>{
     // absolute paths, traversal, backslashes and symlinks/junctions outside the store.
     if rel.is_empty()||!rel.split('/').all(|s|!s.is_empty()&&s!="."&&s!=".."&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))){return None;}
     if !rel.starts_with("engines/")&&!rel.starts_with("data/"){return None;}
-    let path=root.join(rel).canonicalize().ok()?;
-    if !path.starts_with(root.canonicalize().ok()?){return None;}
+    let path=root.join(rel);
+    if !path.canonicalize().ok()?.starts_with(root.canonicalize().ok()?){return None;}
     Some(path)
 }
 pub fn paths(root:&Path)->Paths{
@@ -70,6 +70,10 @@ pub fn paths(root:&Path)->Paths{
             let missing=root.join("unavailable-managed-data");
             return Paths{engines,rules:managed_path(root,&s.quark_rules).unwrap_or_else(||missing.join("rules")),trackers:managed_path(root,&s.trackers_file).unwrap_or_else(||missing.join("trackers.json")),db:managed_path(root,&s.clam_db).unwrap_or_else(||missing.join("clamav-db"))};
         }
+    }
+    if root.join("update-state.json").exists(){
+        let missing=root.join("unavailable-managed-data");
+        return Paths{engines:missing.clone(),rules:missing.join("rules"),trackers:missing.join("trackers.json"),db:missing.join("clamav-db")};
     }
     Paths{engines:root.to_path_buf(),rules:root.join("quark-rules/rules"),trackers:root.join("trackers.json"),db:root.join("clamav-db")}
 }
