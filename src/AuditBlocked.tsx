@@ -17,7 +17,7 @@ export function AuditBlocked({blocker,onClose,onRetry,onContinue}:{blocker:Block
       <p className="muted">No se puede obtener un índice de seguridad válido. Los resultados disponibles se conservan; las comprobaciones que puedan haber cambiado se volverán a realizar.</p>
       <button className="primary" onClick={onRetry}>Reintentar</button>
       <button onClick={onClose}>Ver informe parcial</button>
-      <button onClick={onContinue}>Continuar sin exigir un índice</button>
+      {blocker.stage!=="transport"&&<button onClick={onContinue}>Continuar sin exigir un índice</button>}
     </>}
   </dialog>;
 }

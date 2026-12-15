@@ -25,9 +25,21 @@ fn select_audit_device(app:tauri::AppHandle,adb_path:String,serial:String)->Resu
     session.select(&adb_path,&serial);Ok(())
 }
 #[tauri::command]
-fn previous_audit(app:tauri::AppHandle)->Option<serde_json::Value>{
+fn previous_audit(app:tauri::AppHandle,adb_path:String,serial:String)->Option<serde_json::Value>{
     let state=app.state::<SessionControl>();
-    let session=state.0.try_lock().ok()?;session.last_report.clone()
+    let session=state.0.try_lock().ok()?;
+    if !session.matches_device(&adb_path,&serial){return None;}
+    let mut report=session.last_report.clone()?;
+    let object=report.as_object_mut()?;
+    object.insert("historical".into(),serde_json::Value::Bool(true));
+    for domain in ["security","privacy"]{
+        if let Some(assessment)=object.get_mut(domain).and_then(|v|v.as_object_mut()){
+            assessment.insert("score".into(),serde_json::Value::Null);
+            assessment.insert("verdict".into(),serde_json::json!("inconclusive"));
+            assessment.insert("detail".into(),serde_json::json!("Informe histórico de esta sesión; el nuevo intento no se ha completado."));
+        }
+    }
+    Some(report)
 }
 struct AuditGuard(tauri::AppHandle);
 impl Drop for AuditGuard{fn drop(&mut self){if let Ok(mut s)=self.0.state::<AuditControl>().0.lock(){*s=None;}}}

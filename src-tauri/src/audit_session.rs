@@ -9,10 +9,15 @@ pub struct Session {
 }
 impl Session {
     pub fn select(&mut self,path:&str,serial:&str){
-        let key=if serial.is_empty(){None}else{Some((path.to_owned(),serial.to_owned()))};
+        // A temporary disconnect or unauthorized state does not identify a different phone.
+        if serial.is_empty(){return;}
+        let key=Some((path.to_owned(),serial.to_owned()));
         if self.device!=key{
             *self=Self{device:key,..Self::default()};
         }
+    }
+    pub fn matches_device(&self,path:&str,serial:&str)->bool{
+        !serial.is_empty()&&self.device.as_ref().is_some_and(|(p,s)|p==path&&s==serial)
     }
     pub fn network(&self,key:&str)->Option<NetworkResult>{
         let (old,at,value)=self.network.as_ref()?;
@@ -38,7 +43,9 @@ mod tests{
         let mut n=crate::privacy::empty_network("fixture");n.status="info";n.connections=1;
         s.save_network("key".into(),&n);
         s.last_report=Some(serde_json::json!({"test":true}));
+        s.select("adb","");
         s.select("adb","A");
+        assert!(s.matches_device("adb","A"));assert!(!s.matches_device("adb","B"));
         assert!(s.network("key").is_some());assert!(s.network("different").is_none());
         assert!(s.last_report.is_some());
         s.select("adb","B");assert!(s.network("key").is_none());assert!(s.last_report.is_none());

@@ -439,6 +439,21 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn only_unavailable_mandatory_third_party_results_block(){
+        let cancel=AtomicBool::new(false);
+        let gate=Gate::new(true,&cancel);
+        let mut job=Job{package:0,apk:0,file:PathBuf::new(),sha:"sha".into(),required:true,label:"com.test".into()};
+        check_job(&gate,&job,&result("Quark","finding","fixture",vec![]));
+        check_job(&gate,&job,&missing("Exodus","fixture"));
+        assert!(!gate.stopped());
+        job.required=false;
+        check_job(&gate,&job,&missing("ClamAV","fixture"));
+        assert!(!gate.stopped());
+        job.required=true;
+        check_job(&gate,&job,&missing("ClamAV","fixture"));
+        assert!(gate.stopped());
+        assert_eq!(gate.reason().unwrap().stage,"apk");
+    }
     #[test]fn cache_is_versioned_and_does_not_store_unknown(){
         let t=tempfile::tempdir().unwrap();
         let r=result("Quark","clear","fixture",vec![]);
