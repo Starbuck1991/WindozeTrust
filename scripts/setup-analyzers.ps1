@@ -8,6 +8,7 @@ param(
     [switch]$SkipClamDatabase
 )
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 if (-not $IsWindows -and $env:OS -ne 'Windows_NT') { throw 'Windows required.' }
 $Root = [IO.Path]::GetFullPath($Root)
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
@@ -52,7 +53,7 @@ if (Test-Path -LiteralPath $quark) { Invoke-Checked $quark @('--version') }
 # Retrieve only the public signature database, not device information.
 $trackerTmp = Join-Path $Root 'trackers.json.download'
 try {
-    Invoke-WebRequest -Uri 'https://reports.exodus-privacy.eu.org/api/trackers' -OutFile $trackerTmp -TimeoutSec 60
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://reports.exodus-privacy.eu.org/api/trackers' -OutFile $trackerTmp -TimeoutSec 60
     $db = Get-Content -LiteralPath $trackerTmp -Raw | ConvertFrom-Json
     if (-not $db.trackers -or -not @($db.trackers.PSObject.Properties).Count) { throw 'Invalid tracker database.' }
     Move-Item -LiteralPath $trackerTmp -Destination (Join-Path $Root 'trackers.json') -Force
@@ -69,7 +70,7 @@ if (-not $UpdateOnly) {
         New-Item -ItemType Directory -Force -Path $wheelDir | Out-Null
         $ApkidDexWheel = Join-Path $wheelDir 'yara_python_dex-1.1.0-cp311-cp311-win_amd64.whl'
         if (-not (Test-Path -LiteralPath $ApkidDexWheel)) {
-            Invoke-WebRequest -Uri 'https://files.pythonhosted.org/packages/30/99/ff21bd18287c9f63a9c626a75cedf5f04751ba953b7a6fe394f01a809005/yara_python_dex-1.1.0-cp311-cp311-win_amd64.whl' -OutFile $ApkidDexWheel -TimeoutSec 120
+            Invoke-WebRequest -UseBasicParsing -Uri 'https://files.pythonhosted.org/packages/30/99/ff21bd18287c9f63a9c626a75cedf5f04751ba953b7a6fe394f01a809005/yara_python_dex-1.1.0-cp311-cp311-win_amd64.whl' -OutFile $ApkidDexWheel -TimeoutSec 120
         }
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $ApkidDexWheel).Hash.ToLowerInvariant() -ne '7d7902ba045e9fd1cc6d8693cb377c18f6767b7bc062bc51bbb754cf46dcc365') {
             Remove-Item -LiteralPath $ApkidDexWheel -Force
@@ -86,7 +87,7 @@ if (-not $ClamAVDirectory -and -not $UpdateOnly -and -not (Test-Path -LiteralPat
     $archive = Join-Path $Root 'clamav-1.5.5.win.x64.zip'
     $stage = Join-Path $Root 'clamav-extract'
     try {
-        Invoke-WebRequest -Uri 'https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip' -OutFile $archive -TimeoutSec 180
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip' -OutFile $archive -TimeoutSec 180
         if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4') { throw 'ClamAV archive integrity mismatch.' }
         Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
         $exe = Get-ChildItem -LiteralPath $stage -Filter clamscan.exe -File -Recurse | Select-Object -First 1

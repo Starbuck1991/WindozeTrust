@@ -62,16 +62,16 @@ fn json_file(path:&Path)->Result<Value,String>{
 }
 fn arr<'a>(v:&'a Value,key:&str)->Result<&'a Vec<Value>,String>{v.get(key).and_then(Value::as_array).ok_or(format!("Informe sin campo {key}"))}
 fn short(s:&str)->String{s.chars().take(400).collect()}
-struct Tools { root:PathBuf }
+struct Tools { paths:crate::updates::Paths }
 impl Tools {
-    fn new(root:&str)->Self{Self{root:PathBuf::from(root)}}
-    fn clam(&self)->PathBuf{self.root.join("clamav").join("clamscan.exe")}
-    fn db(&self)->PathBuf{self.root.join("clamav-db")}
-    fn quark(&self)->PathBuf{self.root.join("quark").join("Scripts").join("quark.exe")}
-    fn rules(&self)->PathBuf{self.root.join("quark-rules").join("rules")}
-    fn apkid(&self)->PathBuf{self.root.join("apkid").join("Scripts").join("apkid.exe")}
-    fn python(&self)->PathBuf{self.root.join("exodus").join("Scripts").join("python.exe")}
-    fn trackers(&self)->PathBuf{self.root.join("trackers.json")}
+    fn new(root:&str)->Self{Self{paths:crate::updates::paths(Path::new(root))}}
+    fn clam(&self)->PathBuf{self.paths.engines.join("clamav").join("clamscan.exe")}
+    fn db(&self)->PathBuf{self.paths.db.clone()}
+    fn quark(&self)->PathBuf{self.paths.engines.join("quark").join("Scripts").join("quark.exe")}
+    fn rules(&self)->PathBuf{self.paths.rules.clone()}
+    fn apkid(&self)->PathBuf{self.paths.engines.join("apkid").join("Scripts").join("apkid.exe")}
+    fn python(&self)->PathBuf{self.paths.engines.join("exodus").join("Scripts").join("python.exe")}
+    fn trackers(&self)->PathBuf{self.paths.trackers.clone()}
     fn ready(&self,engine:&str)->bool{match engine{
         "ClamAV"=>self.clam().is_file()&&self.db().is_dir(),
         "Quark"=>self.quark().is_file()&&fs::read_dir(self.rules()).ok().is_some_and(|mut d|d.any(|e|e.ok().is_some_and(|e|e.path().extension().is_some_and(|x|x=="json")))),
