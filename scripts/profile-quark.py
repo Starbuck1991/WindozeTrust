@@ -25,7 +25,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def child(apk, rules, out, backend, optimize):
+def child(apk, rules, out, backend, optimize, memory_optimize):
     log = out / "profile.jsonl"
     with (out / "stacks.log").open("w", encoding="utf-8") as stacks:
         # The Windows native timed stack dumper itself produced access
@@ -53,17 +53,53 @@ def child(apk, rules, out, backend, optimize):
                 spec.loader.exec_module(optimization)
                 optimization.install()
                 emit(log, "experimental_graph_search")
+            if memory_optimize:
+                spec = spec_from_file_location("wt_memory", Path(__file__).with_name("quark-memory-experiment.py"))
+                memory = module_from_spec(spec)
+                spec.loader.exec_module(memory)
+                memory.install()
+                emit(log, "experimental_memory")
             entry = next(iter(importlib.metadata.entry_points(
                 group="console_scripts", name="quark"))).load()
             emit(log, "import_done", quark=importlib.metadata.version("quark-engine"))
             state = {"rule": None, "stats": {}, "depth": {}}
+
+            import psutil
+            this_process = psutil.Process()
+            def memory_stats():
+                info = this_process.memory_info()
+                return {"rss_bytes": info.rss, "kernel_peak_rss_bytes": getattr(info, "peak_wset", info.rss)}
+
+            def graph_digest(backend):
+                h = hashlib.sha256()
+                count = 0
+                def sig(method):
+                    return (method.class_name, method.name, method.descriptor)
+                def feed(value):
+                    h.update(json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode())
+                    h.update(b"\n")
+                for key, method in backend._method_by_sig.items():
+                    feed(("method", key, sig(method), method.cache.external, method.cache.is_android_api))
+                for caller, edges in backend._calls_by_caller.items():
+                    feed(("caller", sig(caller)))
+                    for callee, offset in edges:
+                        feed((sig(callee), offset))
+                        count += 1
+                for callee, callers in backend._callers_by_callee.items():
+                    feed(("callee", sig(callee), sorted(sig(caller) for caller in callers)))
+                for caller, edges in backend._calls_by_caller_sig.items():
+                    feed(("evidence", caller))
+                    for edge in edges:
+                        feed(edge)
+                emit(log, "graph_fingerprint", sha256=h.hexdigest(), methods=len(backend._method_by_sig),
+                     calls=count)
 
             def wrap_phase(cls, name):
                 original = getattr(cls, name)
                 phase = cls.__name__ + "." + name
                 @functools.wraps(original)
                 def wrapped(self, *args, **kwargs):
-                    emit(log, "phase_start", phase=phase)
+                    emit(log, "phase_start", phase=phase, **memory_stats())
                     start = time.perf_counter()
                     try:
                         result = original(self, *args, **kwargs)
@@ -72,7 +108,9 @@ def child(apk, rules, out, backend, optimize):
                              seconds=time.perf_counter()-start)
                         raise
                     emit(log, "phase_done", phase=phase,
-                         seconds=time.perf_counter()-start)
+                         seconds=time.perf_counter()-start, **memory_stats())
+                    if cls.__name__ == "DexTraceImp" and name == "__init__":
+                        graph_digest(self)
                     return result
                 setattr(cls, name, wrapped)
 
@@ -139,14 +177,14 @@ def child(apk, rules, out, backend, optimize):
             expected = sorted(p.name for p in rules.rglob("*.json"))
             if not expected or actual != expected:
                 raise RuntimeError("Quark rule inventory mismatch")
-            emit(log, "complete", rules=len(actual))
+            emit(log, "complete", rules=len(actual), **memory_stats())
             return 0
         finally:
             stop.set()
             sampler.join(timeout=2)
 
 
-def parent(apk, rules, out, timeout, backend, optimize):
+def parent(apk, rules, out, timeout, backend, optimize, memory_optimize):
     import psutil
     out.mkdir(parents=True, exist_ok=False)
     log = out / "profile.jsonl"
@@ -164,6 +202,8 @@ def parent(apk, rules, out, timeout, backend, optimize):
                    str(apk), str(rules), str(out), "--child", "--backend", backend]
         if optimize:
             command.append("--optimize")
+        if memory_optimize:
+            command.append("--memory-optimize")
         process = subprocess.Popen(command, stdout=console, stderr=subprocess.STDOUT)
         try:
             monitored = psutil.Process(process.pid)
@@ -175,13 +215,14 @@ def parent(apk, rules, out, timeout, backend, optimize):
                     break
                 try:
                     cpu = monitored.cpu_times()
+                    info = monitored.memory_info()
                     emit(log, "resource", elapsed=elapsed,
                          cpu_seconds=cpu.user+cpu.system,
-                         rss_bytes=monitored.memory_info().rss)
+                         rss_bytes=info.rss, kernel_peak_rss_bytes=getattr(info, "peak_wset", info.rss))
                 except psutil.Error:
                     pass
                 try:
-                    process.wait(timeout=min(5, max(.01, timeout-elapsed)))
+                    process.wait(timeout=min(.25, max(.01, timeout-elapsed)))
                 except subprocess.TimeoutExpired:
                     pass
             process.wait()
@@ -203,7 +244,8 @@ def parent(apk, rules, out, timeout, backend, optimize):
     if status == "complete" and not any(r["event"] == "complete" for r in rows):
         status = "error"
     summary = {"status": status, "exit_code": process.returncode, "seconds": time.monotonic()-start,
-               "peak_rss_bytes": max((r.get("rss_bytes",0) for r in rows),default=0),
+               "peak_rss_bytes": max((max(r.get("rss_bytes",0), r.get("kernel_peak_rss_bytes",0)) for r in rows),default=0),
+               "sampled_peak_rss_bytes": max((r.get("rss_bytes",0) for r in rows),default=0),
                "rules_completed": len(done), "rules_expected": len(manifest),
                "active_rule_at_stop": active,
                "slowest_rules": sorted(done, key=lambda x: x["seconds"], reverse=True)[:10],
@@ -224,11 +266,14 @@ if __name__ == "__main__":
     parser.add_argument("--timeout", type=int, default=420)
     parser.add_argument("--backend", choices=("dextrace", "androguard"), default="dextrace")
     parser.add_argument("--optimize", action="store_true")
+    parser.add_argument("--memory-optimize", action="store_true")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     apk, rules, out = (p.resolve() for p in (args.apk, args.rules, args.out))
+    if args.memory_optimize and (not args.optimize or args.backend != "dextrace"):
+        parser.error("Memory experiment requires optimized DexTrace")
     if args.child:
-        sys.exit(child(apk, rules, out, args.backend, args.optimize))
+        sys.exit(child(apk, rules, out, args.backend, args.optimize, args.memory_optimize))
     if not apk.is_file() or not rules.is_dir() or args.timeout < 1:
         parser.error("APK, rule directory and positive timeout required")
-    sys.exit(parent(apk, rules, out, args.timeout, args.backend, args.optimize))
+    sys.exit(parent(apk, rules, out, args.timeout, args.backend, args.optimize, args.memory_optimize))

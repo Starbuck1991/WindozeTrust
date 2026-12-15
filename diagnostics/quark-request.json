@@ -3,6 +3,11 @@
   "samples": [
     "DuckDuckGo"
   ],
-  "configurations": 4,
-  "reason": "User requested single sample screening before expanding tests"
+  "quark": "26.10.1",
+  "dextrace": "26.9.1",
+  "configurations": [
+    "graph-optimized baseline",
+    "graph-optimized compact memory"
+  ],
+  "reason": "Measure exact graph-preserving RAM optimization on same APK and runner."
 }

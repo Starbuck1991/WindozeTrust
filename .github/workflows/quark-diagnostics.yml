@@ -1,4 +1,4 @@
-name: Compare Quark versions and backends
+name: Compare Quark memory optimization
 on:
   push:
     branches: [diagnostics/quark-backends]
@@ -9,22 +9,11 @@ permissions:
 jobs:
   discover:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
     outputs:
-      matrix: ${{ steps.samples.outputs.matrix }}
+      url: ${{ steps.samples.outputs.url }}
+      digest: ${{ steps.samples.outputs.digest }}
+      size: ${{ steps.samples.outputs.size }}
     steps:
-      - name: Cancel superseded broad diagnostics only
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for id in 49658683468 49659224968; do
-            status=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" --jq .status) || continue
-            if [ "$status" != "completed" ]; then
-              gh run cancel "$id" --repo "$GITHUB_REPOSITORY" || echo "::warning::Could not cancel superseded run $id"
-            fi
-          done
       - name: Discover owner-uploaded APKs
         id: samples
         env:
@@ -40,39 +29,33 @@ jobs:
           selected = [a for a in selected if a["name"] == "com.duckduckgo.mobile.android.apk"]
           if len(selected) != 1 or selected[0]["digest"] != "sha256:1c473d877336fc64c8614b50ee1b9769646b05b0f612722d417c193a15658eac":
               raise SystemExit("Original DuckDuckGo APK missing or changed")
-          selected = [dict(a, version=v, backend=b, optimize=o) for a in selected for v,b,o in (("26.10.1","dextrace","yes"),("26.10.1","androguard","no"),("26.7.1","androguard","no"),("26.12.1","dextrace","no"))]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write("matrix="+json.dumps({"include": selected})+"\n")
+              for key in ("url", "digest", "size"):
+                  f.write(f"{key}={selected[0][key]}\n")
           PY
   profile:
     needs: discover
     runs-on: windows-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      max-parallel: 4
-      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
       - name: Install only Quark and diagnostics
-        env:
-          QUARK_VERSION: ${{ matrix.version }}
-          OPTIMIZE: ${{ matrix.optimize }}
         shell: pwsh
         run: |
-          if ($env:OPTIMIZE -eq 'yes') { python -m pip install "quark-engine==$env:QUARK_VERSION" dextrace==26.9.1 psutil } else { python -m pip install "quark-engine==$env:QUARK_VERSION" psutil }
+          python -m pip install quark-engine==26.10.1 dextrace==26.9.1 psutil
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip freeze
-          if ($env:OPTIMIZE -eq 'yes') { python scripts/quark-graph-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+          python scripts/quark-graph-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/quark-memory-experiment.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Fetch uploaded APK and fixed Quark rules
         shell: pwsh
         env:
-          APK_URL: ${{ matrix.url }}
-          APK_SHA: ${{ matrix.digest }}
-          APK_SIZE: ${{ matrix.size }}
+          APK_URL: ${{ needs.discover.outputs.url }}
+          APK_SHA: ${{ needs.discover.outputs.digest }}
+          APK_SIZE: ${{ needs.discover.outputs.size }}
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
           New-Item -ItemType Directory -Force $root | Out-Null
@@ -84,37 +67,23 @@ jobs:
           Invoke-WebRequest "https://codeload.github.com/ev-flow/quark-rules/zip/$revision" -OutFile "$root\rules.zip"
           Expand-Archive "$root\rules.zip" -DestinationPath $root
           Write-Host "APK SHA-256: $hash"
-      - name: Diagnose individual APK (maximum 420 seconds)
+      - name: Compare original graph optimization with compact-memory variant
         shell: pwsh
-        env:
-          APK_NAME: ${{ matrix.name }}
-          BACKEND: ${{ matrix.backend }}
-          QUARK_VERSION: ${{ matrix.version }}
-          OPTIMIZE: ${{ matrix.optimize }}
         run: |
           $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
-          Write-Host "Profiling $env:APK_NAME with Quark $env:QUARK_VERSION / $env:BACKEND"
-          $extra = @(); if ($env:OPTIMIZE -eq "yes") { $extra += "--optimize" }
-          python -u scripts/profile-quark.py "$root\sample.apk" "$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules" "$root\result" --timeout 420 --backend $env:BACKEND @extra
-          $status=$LASTEXITCODE
-          if ($status -eq 124) { Write-Warning 'Timed out; see saved partial rule results and stacks' }
-          exit $status
-      - name: Compare common rule results to original baseline
-        if: always()
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SAMPLE_ID: ${{ matrix.id }}
-        run: |
-          $root=Join-Path $env:RUNNER_TEMP 'quark-profile'
-          if (-not (Test-Path "$root\result\profile.jsonl")) { throw 'No profile results' }
-          gh run download 49649723139 --repo $env:GITHUB_REPOSITORY --name "quark-profile-$env:SAMPLE_ID" --dir "$root\baseline"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/compare-quark-profiles.py "$root\baseline" "$root\result"
-          exit $LASTEXITCODE
+          $rules="$root\quark-rules-9dbe0d018555769e906f28a9725742f9f861981d\rules"
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\baseline" --timeout 420 --backend dextrace --optimize
+          $baseline=$LASTEXITCODE
+          python -u scripts/profile-quark.py "$root\sample.apk" $rules "$root\compact" --timeout 420 --backend dextrace --optimize --memory-optimize
+          $compact=$LASTEXITCODE
+          python scripts/compare-quark-memory.py "$root\baseline" "$root\compact"
+          $comparison=$LASTEXITCODE
+          if ($baseline -ne 0 -or $compact -ne 0 -or $comparison -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: quark-profile-${{ matrix.id }}-${{ matrix.version }}-${{ matrix.backend }}
-          path: ${{ runner.temp }}/quark-profile/result/
+          name: quark-memory-duckduckgo
+          path: |
+            ${{ runner.temp }}/quark-profile/baseline/
+            ${{ runner.temp }}/quark-profile/compact/
           if-no-files-found: warn
