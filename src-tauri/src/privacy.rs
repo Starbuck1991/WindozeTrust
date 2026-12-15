@@ -115,6 +115,7 @@ impl Tools {
     fn fingerprint(&self,name:&str)->Option<String>{
         let mut h=Sha256::new();
         h.update(b"WT-cache-v4-validity");
+        if name=="Quark"{h.update(b"rule-inventory-v1");}
         h.update(name.as_bytes());
         // Managed engine slots are immutable; include slot and the actual
         // signature bytes, so a rules change invalidates only its own engine.
@@ -130,12 +131,24 @@ impl Tools {
         Some(format!("{:x}",h.finalize()))
     }
 }
-fn parse_worker(name:&'static str,output:&Path)->Result<EngineResult,String>{
+fn quark_rule_names(dir:&Path)->Result<BTreeSet<String>,String>{
+    let mut names=BTreeSet::new();
+    for entry in fs::read_dir(dir).map_err(|e|e.to_string())?{let entry=entry.map_err(|e|e.to_string())?;if entry.path().extension().is_some_and(|x|x=="json"){
+        let name=entry.file_name().into_string().map_err(|_|"Nombre de regla inválido")?;names.insert(name);
+    }}
+    if names.is_empty(){return Err("Inventario de reglas Quark vacío".into());}Ok(names)
+}
+fn validate_quark_rules(crimes:&[Value],expected:&BTreeSet<String>)->Result<(),String>{
+    let mut actual=BTreeSet::new();
+    for c in crimes{let id=c.get("rule").and_then(Value::as_str).ok_or("Resultado Quark sin regla identificable")?;if !actual.insert(id.to_owned()){return Err(format!("Regla Quark duplicada: {id}"));}}
+    if &actual!=expected{return Err(format!("Cobertura Quark incompleta o distinta del catálogo: {}/{} reglas.",actual.len(),expected.len()));}Ok(())
+}
+fn parse_worker(name:&'static str,output:&Path,expected:Option<&BTreeSet<String>>)->Result<EngineResult,String>{
     let v=json_file(output)?;
     match name{
         "Quark"=>{
             let crimes=arr(&v,"crimes")?;
-            if crimes.is_empty(){return Err("Quark no informó reglas evaluadas; cobertura no demostrada.".into());}
+            validate_quark_rules(crimes,expected.ok_or("Inventario de reglas Quark no disponible")?)?;
             let mut findings=Vec::new();
             for c in crimes{
                 let confidence=c.get("confidence").and_then(Value::as_str).ok_or("Confianza Quark no reconocida")?;
@@ -177,6 +190,7 @@ fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
     use std::io::Write;
     if let Ok(mut f)=tempfile::NamedTempFile::new_in(dir){if f.write_all(&data).is_ok(){let _=f.persist(&p);}}
 }
+#[derive(Clone)]
 struct Job{package:usize,apk:usize,file:PathBuf,sha:String,size:u64,required:bool,label:String,cached:Vec<EngineResult>}
 fn job_cache(root:&Path,job:&Job,name:&'static str,rev:Option<&str>)->Option<EngineResult>{job.cached.iter().find(|r|r.engine==name).cloned().or_else(||read_cache(root,name,rev,&job.sha))}
 fn mandatory_engine(name:&str)->bool{matches!(name,"ClamAV"|"Quark")}
@@ -187,6 +201,7 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
     let mut outcomes=Vec::new();
     let config=match name{"Quark"=>tools.rules(),"Exodus"=>tools.trackers(),_=>work.to_path_buf()};
     let exe=tools.python_for(name);
+    let expected=if name=="Quark"{quark_rule_names(&config).ok()}else{None};
     let mut consecutive_failures=0u8;
     for (local_n,j) in jobs.iter().enumerate(){
         let n=offset+local_n;
@@ -200,7 +215,7 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
         if worker.is_none(){*worker=crate::scan_worker::Worker::new(&exe,script,name,&config,helper).ok();}
         let mut r=match worker.as_mut(){
             Some(w)=>match w.scan(&j.file,&output,Duration::from_secs(seconds),cancel){
-                Ok(())=>{consecutive_failures=0;parse_worker(name,&output).unwrap_or_else(|e|missing(name,e))},
+                Ok(())=>{consecutive_failures=0;parse_worker(name,&output,expected.as_ref()).unwrap_or_else(|e|missing(name,e))},
                 Err(e)=>{if e.contains("sin respuesta")||e.contains("Protocolo"){consecutive_failures=consecutive_failures.saturating_add(1);}else{consecutive_failures=0;}*worker=None;missing(name,e)}
             },
             None=>{consecutive_failures=consecutive_failures.saturating_add(1);missing(name,"No se pudo iniciar el trabajador del motor.")}
@@ -263,13 +278,19 @@ fn clam_batch_once(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&st
 fn clam_batch(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,validated:&mut bool,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
     let mut rows=clam_batch_once(tools,jobs,root,work,rev,validated,cancel,progress,done,total,policy::CLAM_MS);
     let retry:Vec<usize>=rows.iter().filter(|(_,r,_)|r.status=="unknown"&&r.evidence.iter().any(|e|policy::retryable_clam_limit(e))).map(|(n,_,_)|*n).collect();
-    for n in retry{
-        if cancel.load(Ordering::Relaxed){break;}
-        let Some(job)=jobs.get(n)else{continue;};
-        progress(format!("Paquetes {done}/{total} · ClamAV: reintento con límite ampliado · {}",job.label));
-        let next=clam_batch_once(tools,std::slice::from_ref(job),root,work,rev,validated,cancel,progress,done,total,policy::CLAM_RETRY_MS);
-        if let Some((_,mut r,cached))=next.into_iter().next(){
+    if !retry.is_empty()&&!cancel.load(Ordering::Relaxed){
+        let candidates:Vec<_>=retry.iter().map(|&n|jobs[n].clone()).collect();
+        progress(format!("Paquetes {done}/{total} · ClamAV: {} APK con límites excedidos; reintento conjunto",candidates.len()));
+        // Load the signatures once for all retry candidates, not once per APK.
+        let next=clam_batch_once(tools,&candidates,root,work,rev,validated,cancel,progress,done,total,policy::CLAM_RETRY_MS);
+        for (index,mut r,cached) in next{
+            let Some(&n)=retry.get(index)else{continue;};
             if let Some(row)=rows.iter_mut().find(|(i,_,_)|*i==n){
+                let had_signature=row.1.evidence.iter().any(|e|e.ends_with(" FOUND")&&!policy::clam_limit(e));
+                if had_signature&&r.status!="finding"{
+                    r.status="unknown";r.detail="Resultado contradictorio entre intentos; se conserva la alerta inicial.".into();
+                    if let Some(rev)=rev{let _=fs::remove_file(cache_path(root,"ClamAV",rev,&jobs[n].sha));}
+                }
                 if r.status=="unknown"{r.evidence.extend(row.1.evidence.iter().cloned());}
                 *row=(n,r,cached);
             }
@@ -397,8 +418,8 @@ pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String
         result.connections+=1;
     }
     result.destinations=data.into_values().collect();result.invalid_rows=capture.skipped;
-    result.status=if result.destinations.iter().any(|d|!d.trackers.is_empty()){"finding"}else if result.connections==0||capture.skipped>0||unattributed>0||capture.capped||rules.is_empty(){"unknown"}else{"info"};
-    result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
+    result.status=if result.connections==0||capture.skipped>0||unattributed>0||capture.capped||rules.is_empty(){"unknown"}else{"info"};
+    result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Coincidencias de expresiones Exodus se conservan como candidatos informativos; una expresión amplia puede abarcar servicios legítimos del mismo proveedor. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
     result
 }
 pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,engines:Vec<EngineResult>,progress:&(dyn Fn(String)+Sync),cancel:&AtomicBool,gate:&Gate<'_>,session:&mut crate::audit_session::Session)->ScanReport{
@@ -505,6 +526,14 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn quark_rule_inventory_must_match_exactly(){
+        let expected=BTreeSet::from(["00001.json".to_owned(),"00002.json".to_owned()]);
+        let one=serde_json::json!({"rule":"00001.json"});
+        let two=serde_json::json!({"rule":"00002.json"});
+        assert!(validate_quark_rules(&[one.clone(),two],&expected).is_ok());
+        assert!(validate_quark_rules(&[one.clone()],&expected).is_err());
+        assert!(validate_quark_rules(&[one.clone(),one],&expected).is_err());
+    }
     #[test]fn installer_whitespace(){
         let m=installer_map("package:com.test  installer=com.android.vending\npackage:com.other installer=null\n");
         assert_eq!(m.get("com.test").map(String::as_str),Some("com.android.vending"));

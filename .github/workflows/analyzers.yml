@@ -2,7 +2,7 @@ name: Analyzer compatibility
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, usability-pending-audit]
     paths:
       - '.github/workflows/analyzers.yml'
       - 'scripts/setup-analyzers.ps1'
@@ -12,6 +12,7 @@ on:
       - 'scripts/update-analyzers.ps1'
       - 'scripts/update-cve.py'
       - 'src-tauri/src/pcap_metadata.py'
+      - 'src-tauri/src/scan_policy.rs'
 permissions:
   contents: read
 jobs:
@@ -88,7 +89,7 @@ jobs:
           # Validate one process analyzing a mixed file list with per-file verdicts.
           $list = "$env:RUNNER_TEMP\clamav-batch.txt"
           [IO.File]::WriteAllLines($list,@($apk,$clean),(New-Object Text.UTF8Encoding($false)))
-          $out = & $exe --database $db --max-scantime=20000 --no-summary --file-list $list
+          $out = & $exe --database $db --max-scantime=120000 --max-files=50000 --max-scansize=1536M --no-summary --file-list $list
           $code = $LASTEXITCODE
           $out | Write-Host
           $infected = @($out | Where-Object { $_ -match 'Test-debug\.apk: WindozeTrust\.TestFixture(?:\.UNOFFICIAL)? FOUND$' })

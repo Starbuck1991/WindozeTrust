@@ -7,7 +7,7 @@ const explanations: Record<string,string> = {
  inventory:"Enumera paquetes del usuario activo, rutas de APK, instalador declarado y, cuando se puede, huellas SHA-256. La ubicación en una partición del sistema es un indicio de preinstalación, no prueba de autoría.",
  permissions:"Examina permisos sensibles concedidos, privilegios y accesos especiales. Tener un permiso no demuestra que se utilice ni que se envíen datos.",
  malware:"Busca firmas conocidas, patrones de comportamiento, ofuscación y rastreadores en APK con ClamAV, Quark, APKiD y Exodus. Las alertas necesitan contexto; no detectar coincidencias no garantiza ausencia de spyware.",
- network:"Automatiza una captura local autorizada de 60 segundos con PCAPdroid. Relaciona UID, destinos IP y nombres DNS/SNI visibles con firmas Exodus. No descifra TLS, no cubre toda la actividad ni sustituye una VPN activa.",
+ network:"Automatiza una captura local autorizada de 60 segundos con PCAPdroid. Relaciona UID, destinos IP y nombres DNS/SNI visibles con coincidencias informativas de firmas Exodus; un dominio coincidente puede corresponder a un servicio legítimo. No descifra TLS, no cubre toda la actividad ni sustituye una VPN activa.",
  boot:"Estado de Verified Boot declarado por Android: green indica arranque verificado con la raíz de confianza original; otros estados requieren revisión. No es una atestación independiente.",
  lock:"Comprueba si Android declara bloqueado el gestor de arranque. Un gestor desbloqueado permite modificar el sistema con mayor facilidad.",
  verity:"Consulta el modo declarado de verificación de particiones. La aplicación no verifica directamente los bloques de almacenamiento.",
@@ -37,7 +37,7 @@ const explanations: Record<string,string> = {
  encryption:"Comprueba el estado y tipo de cifrado declarado de los datos. No verifica el almacenamiento físico.",
  unknown_sources:"Identifica aplicaciones con autorización explícita de AppOps para instalar APK. No cubre todos los instaladores privilegiados.",
  screen_lock:"Identifica el tipo de credencial del usuario activo sin solicitar ni examinar su PIN, patrón o contraseña.",
- cve:"Contrasta la versión y el parche declarado con avisos públicos. La aplicabilidad de una vulnerabilidad necesita confirmación; no se explota el dispositivo.",
+ cve:"Contrasta la versión y el parche declarado con avisos públicos, agrupa CVE únicos y distingue variantes. Penaliza provisionalmente la máxima gravedad candidata de rama base; no confirma aplicabilidad.",
 };
 export function TestHelp({id, fallback, label}: {id:string;fallback?:string;label:string}) {
  const tooltipId=useId();

@@ -9,7 +9,7 @@ pub struct Observation { id: &'static str, label: &'static str, value: Option<St
 #[serde(rename_all="snake_case")]
 enum Status { Pass, Warning, Info, Unknown }
 #[derive(Serialize)]
-struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String> }
+struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String>, #[serde(skip_serializing_if="Option::is_none")] penalty_points:Option<u8> }
 #[derive(Serialize)]
 struct DomainAssessment { score: Option<u8>, verdict: &'static str, coverage: Option<u8>, categories: Vec<CategoryScore>, detail:String }
 #[derive(Serialize)]
@@ -43,7 +43,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve"|"root"|"configuration") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
+    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve"|"root"|"configuration") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence,penalty_points:None}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])
@@ -286,7 +286,7 @@ fn security_score(checks:&[Check])->DomainAssessment{
     for &(id,weight,items) in SECURITY_CATEGORIES{
         let mut earned=0.0;let mut covered=0.0;
         for &(test,points) in items{
-            match lookup(test){Status::Pass=>{earned+=f64::from(points);covered+=f64::from(points);},Status::Warning=>covered+=f64::from(points),_=>{}}
+            match lookup(test){Status::Pass=>{earned+=f64::from(points);covered+=f64::from(points);},Status::Warning=>{covered+=f64::from(points);if let Some(penalty)=checks.iter().find(|c|c.domain=="security"&&c.id==test).and_then(|c|c.penalty_points){earned+=f64::from(points.saturating_sub(penalty));}},_=>{}}
         }
         categories.push(CategoryScore{id,weight,earned,covered});
     }
@@ -300,6 +300,46 @@ fn security_score(checks:&[Check])->DomainAssessment{
         "Índice no emitido: cobertura inferior al 80 % o comprobaciones críticas no concluyentes.".into()
     }else{"Índice provisional de evidencias observadas; no es una probabilidad de seguridad. Las pruebas desconocidas no suman puntos.".into()}}
 }
+#[derive(Default)]
+struct CveCandidate {base:bool,penalty:u8,details:BTreeSet<String>}
+fn cve_penalty(severity:&str,kev:bool)->u8{
+    // Provisional policy, not a probability or confirmed exploitability.
+    if kev{return 20;}
+    match severity.to_ascii_lowercase().as_str(){
+        "critical"=>16,"high"=>12,"moderate"|"medium"=>8,"low"=>4,_=>12
+    }
+}
+fn cve_candidates(entries:&[serde_json::Value],version:&str,patch:NaiveDate,nvd:Option<&serde_json::Map<String,serde_json::Value>>)->(usize,usize,BTreeMap<String,CveCandidate>){
+    let major=version.split('.').next().unwrap_or(version);
+    let mut exact=0usize;let mut variants=0usize;let mut findings:BTreeMap<String,CveCandidate>=BTreeMap::new();
+    for row in entries{
+        let Some(branch)=row.get("branch").and_then(|v|v.as_str())else{continue;};
+        let same=branch==version||version.strip_suffix(".0")==Some(branch);
+        let variant=!same&&(branch==major||branch.starts_with(&format!("{major}-"))||branch.starts_with(&format!("{major}.")));
+        if !same&&!variant{continue;}
+        let Some(fixed)=row.get("fixed").and_then(|v|v.as_str()).and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{continue;};
+        if same{exact+=1;}else{variants+=1;}
+        if fixed<=patch{continue;}
+        let id=row.get("id").and_then(|v|v.as_str()).unwrap_or("?");
+        let sev=row.get("severity").and_then(|v|v.as_str()).unwrap_or("Unknown");
+        let component=row.get("component").and_then(|v|v.as_str()).unwrap_or("");
+        let kev=row.get("kev").and_then(|v|v.as_bool())==Some(true);
+        let mut ids=row.get("cves").and_then(|v|v.as_array()).map(|v|v.iter().filter_map(|x|x.as_str()).filter(|s|s.starts_with("CVE-")).collect::<BTreeSet<_>>()).unwrap_or_default();
+        if ids.is_empty(){ids.insert(id);}
+        for cve in ids{
+            let candidate=findings.entry(cve.to_owned()).or_default();
+            candidate.base|=same;
+            if same{candidate.penalty=candidate.penalty.max(cve_penalty(sev,kev));}
+            candidate.details.insert(format!("{id} · {sev} · {component} · rama {branch} · parche {fixed}{}{}",if kev{" · CISA KEV"}else{""},if same{""}else{" · variante sin confirmar"}));
+            if let Some(metric)=nvd.and_then(|m|m.get(cve)).and_then(|v|v.get("metric")){
+                if let (Some(v),Some(s),Some(source))=(metric.get("version").and_then(|v|v.as_str()),metric.get("score").and_then(|v|v.as_f64()),metric.get("source").and_then(|v|v.as_str())){
+                    candidate.details.insert(format!("NVD: CVSS {v} {s} ({source})"));
+                }
+            }
+        }
+    }
+    (exact,variants,findings)
+}
 fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let Some(version)=version.filter(|s|!s.is_empty()&&s.chars().all(|c|c.is_ascii_digit()||c=='.'))else{return unknown("cve","cve","Vulnerabilidades conocidas","Versión Android no reconocida.");};
     let Some(patch)=patch_level.and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{return unknown("cve","cve","Vulnerabilidades conocidas","Parche declarado no válido.");};
@@ -312,31 +352,22 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let nvd=crate::updates::nvd_path(std::path::Path::new(root)).and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=64*1024*1024).and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
     let nvd_entries=nvd.as_ref().and_then(|v|v.get("entries")).and_then(|v|v.as_object());
     let nvd_age=nvd.as_ref().and_then(|v|v.get("retrieved_at")).and_then(|v|v.as_str()).and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d|now.signed_duration_since(d.with_timezone(&Utc)).num_days());
-    let major=version.split('.').next().unwrap_or(version);
-    let mut exact=0usize;let mut variants=0usize;let mut findings=BTreeSet::new();
-    for row in entries{
-        let Some(branch)=row.get("branch").and_then(|v|v.as_str())else{continue;};
-        let same=branch==version||branch==major;
-        let variant=branch.starts_with(&format!("{major}-"));
-        if !same&&!variant{continue;}
-        if same{exact+=1;}else{variants+=1;}
-        let Some(fixed)=row.get("fixed").and_then(|v|v.as_str()).and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{continue;};
-        if fixed<=patch{continue;}
-        let id=row.get("id").and_then(|v|v.as_str()).unwrap_or("?");
-        let cves=row.get("cves").and_then(|v|v.as_array()).map(|v|v.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-        let sev=row.get("severity").and_then(|v|v.as_str()).unwrap_or("Unknown");
-        let component=row.get("component").and_then(|v|v.as_str()).unwrap_or("");
-        let metrics=row.get("cves").and_then(|v|v.as_array()).map(|ids|ids.iter().filter_map(|id|{
-            let id=id.as_str()?;let record=nvd_entries?.get(id)?;let metric=record.get("metric")?;
-            Some(format!("{id}: CVSS {} {} ({})",metric.get("version")?.as_str()?,metric.get("score")?.as_f64()?,metric.get("source")?.as_str()?))
-        }).collect::<Vec<_>>().join("; ")).unwrap_or_default();
-        findings.insert(format!("{id} {cves} · {sev} · {component} · rama {branch} · parche {fixed}{}{}",if row.get("kev").and_then(|v|v.as_bool())==Some(true){" · CISA KEV"}else{""},if variant{" · variante sin confirmar"}else{""})+if metrics.is_empty(){""}else{" · "}+&metrics);
-    }
-    let status=if !findings.is_empty(){Status::Warning}else if exact>0&&!stale&&patch<=now.date_naive()&&variants==0{Status::Pass}else{Status::Unknown};
-    let detail=format!("{} avisos candidatos; {} registros de rama base, {} de variantes. Catálogo {}. Se comparan fechas y ramas Android, no se verifica código, revisiones QPR, hardware ni correcciones adicionales del fabricante. No es una lista exhaustiva.",findings.len(),exact,variants,if stale{"desactualizado o fecha no válida"}else{"consultado recientemente"});
-    let mut evidence:Vec<_>=findings.into_iter().collect();evidence.push(format!("Fuente: {}",data.get("sources").unwrap_or(&serde_json::Value::Null)));
-    let detail=format!("{detail} NVD: {} (solo enriquecimiento; no determina aplicabilidad).",if nvd_entries.is_none(){"no disponible"}else if nvd_age.is_some_and(|age|(0..=7).contains(&age)){"catálogo local disponible"}else{"catálogo local desactualizado o fecha no válida"});
-    check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence)
+    let (exact,variants,findings)=cve_candidates(entries,version,patch,nvd_entries);
+    let base=findings.values().filter(|v|v.base).count();
+    let variant_only=findings.len()-base;
+    let penalty=findings.values().filter(|v|v.base).map(|v|v.penalty).max().unwrap_or(0);
+    // Stale or missing base data cannot produce a valid score, even if it
+    // contains prior warnings. Variant-only candidates are not counted as base.
+    let status=if stale||patch>now.date_naive()||exact==0{Status::Unknown}
+        else if base>0{Status::Warning}
+        else if variant_only>0{Status::Unknown}
+        else{Status::Pass};
+    let mut evidence:Vec<_>=findings.into_iter().map(|(id,c)|format!("{id} · {} | {}",if c.base{"rama base candidata"}else{"solo variantes sin confirmar"},c.details.into_iter().collect::<Vec<_>>().join(" | "))).collect();
+    evidence.push(format!("Fuente: {}",data.get("sources").unwrap_or(&serde_json::Value::Null)));
+    let detail=format!("{} CVE/avisos únicos: {base} candidatos en rama base y {variant_only} solo en variantes; {exact} registros de rama base, {variants} de variantes. Catálogo {}. Penalización provisional por máxima gravedad candidata de rama base: {penalty}/20 (baja 4, moderada 8, alta 12, crítica 16, KEV 20); no acumulativa ni prueba de aplicabilidad. No verifica código, revisiones QPR, hardware ni correcciones adicionales del fabricante. NVD: {} (solo enriquecimiento).",base+variant_only,if stale{"desactualizado o fecha no válida"}else{"consultado recientemente"},if nvd_entries.is_none(){"no disponible"}else if nvd_age.is_some_and(|age|(0..=7).contains(&age)){"catálogo local disponible"}else{"catálogo local desactualizado o fecha no válida"});
+    let mut result=check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence);
+    if status==Status::Warning{result.penalty_points=Some(penalty);}
+    result
 }
 pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool)->Result<Report,String>{
     let gate=Gate::new(!partial_mode,cancel);
@@ -427,7 +458,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
         match shell(path,serial,&["dpm","list-owners"]){
             Ok(s) if s=="0 owners:"||s=="0 owners"=>checks.push(check("owners","permissions","Propietarios de administración",Status::Info,"Android no declara propietarios de dispositivo o perfil.",vec![])),
             Ok(s) if s.lines().next().is_some_and(|l|l.split_whitespace().next().is_some_and(|n|n.parse::<u32>().is_ok())&&l.contains("owner"))=>checks.push(check("owners","permissions","Propietarios de administración",Status::Info,"Propietarios declarados; no enumera todos los administradores activos.",s.lines().map(str::to_owned).collect())),
-            Ok(_)=>checks.push(unknown("owners","permissions","Propietarios de administración","Comando no compatible o formato no reconocido.")),
+            Ok(raw)=>checks.push(check("owners","permissions","Propietarios de administración",Status::Unknown,"Comando no compatible o formato no reconocido; se conserva la respuesta para diagnóstico.",raw.lines().take(20).map(|l|l.chars().take(400).collect::<String>()).collect())),
             Err(e)=>checks.push(unknown("owners","permissions","Propietarios de administración",e)),
         }
         if let (Some(a),Some(b))=(&system_packages,&third_party_packages){
@@ -498,6 +529,21 @@ mod tests{
         let check=malware_check(&analysis,Some(&["a".into(),"b".into()]));
         assert_eq!(check.status,Status::Unknown);assert!(!check.evidence.is_empty());
     }
+    #[test]fn deduplicate_cves_by_identifier_and_distinguish_variants(){
+        let patch=NaiveDate::from_ymd_opt(2026,11,5).unwrap();
+        let data=serde_json::json!([
+            {"id":"ASB-1","cves":["CVE-2026-1234"],"branch":"17","fixed":"2026-12-01","severity":"High","component":"a"},
+            {"id":"ASB-1","cves":["CVE-2026-1234"],"branch":"17","fixed":"2026-12-01","severity":"High","component":"b"},
+            {"id":"ASB-1","cves":["CVE-2026-1234"],"branch":"17-qpr2","fixed":"2026-12-01","severity":"Critical"},
+            {"id":"ASB-2","cves":["CVE-2026-1235"],"branch":"17-qpr2","fixed":"2026-12-01","severity":"Critical","kev":true}
+        ]);
+        let (_,_,findings)=cve_candidates(data.as_array().unwrap(),"17",patch,None);
+        assert_eq!(findings.len(),2);
+        assert!(findings["CVE-2026-1234"].base);
+        assert_eq!(findings["CVE-2026-1234"].penalty,12);
+        assert!(!findings["CVE-2026-1235"].base);
+        assert_eq!(findings["CVE-2026-1235"].penalty,0);
+    }
     #[test]fn score_missing_never_passes(){
         let a=security_score(&[]);assert_eq!(a.score,None);assert_eq!(a.coverage,Some(0));
         assert_eq!(a.verdict,"inconclusive");
@@ -508,6 +554,7 @@ mod tests{
         let a=security_score(&checks);assert_eq!(a.score,Some(100));assert_eq!(a.coverage,Some(100));
         checks[0].status=Status::Warning;let a=security_score(&checks);assert_eq!(a.score,Some(70));assert_eq!(a.verdict,"inconclusive");
         checks[0].status=Status::Unknown;assert_eq!(security_score(&checks).score,None);
+        checks[0].status=Status::Pass;checks[1].status=Status::Warning;checks[1].penalty_points=Some(12);assert_eq!(security_score(&checks).score,Some(88));
     }
     #[test]fn patch_dates(){
         let today=NaiveDate::from_ymd_opt(2026,12,15).unwrap();
