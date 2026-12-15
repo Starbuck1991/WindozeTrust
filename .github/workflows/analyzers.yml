@@ -21,7 +21,7 @@ jobs:
       - name: Prepare isolated analyzers
         shell: pwsh
         run: |
-          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -Python (Get-Command python).Source
+          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -Python (Get-Command python).Source -SkipClamDatabase
       - name: Scan a pinned public Androguard test APK (never execute)
         shell: pwsh
         run: |
@@ -41,3 +41,30 @@ jobs:
           foreach ($field in @('trackers','permissions','certificate_sha256')) {
             if (-not $report.PSObject.Properties[$field]) { throw "Missing $field" }
           }
+      - name: Validate APKiD against the same APK
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\windozetrust-analyzers"
+          $apk = "$env:RUNNER_TEMP\Test-debug.apk"
+          $output = & "$root\apkid\Scripts\apkid.exe" -j $apk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = ($output -join [Environment]::NewLine) | ConvertFrom-Json
+          if (-not $report.PSObject.Properties['files']) { throw 'Missing APKiD report' }
+      - name: Validate ClamAV Windows binary and detection exit codes
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP\windozetrust-analyzers"
+          $apk = "$env:RUNNER_TEMP\Test-debug.apk"
+          $db = "$env:RUNNER_TEMP\fixture.hdb"
+          $digest = (Get-FileHash -Algorithm MD5 -LiteralPath $apk).Hash.ToLowerInvariant()
+          $size = (Get-Item -LiteralPath $apk).Length
+          Set-Content -LiteralPath $db -Value "$($digest):$($size):WindozeTrust.TestFixture" -Encoding ascii
+          $exe = "$root\clamav\clamscan.exe"
+          $out = & $exe --database $db --no-summary $apk
+          if ($LASTEXITCODE -ne 1 -or ($out -join ' ') -notmatch 'FOUND') { throw "Expected fixture match: $out" }
+          $clean = "$env:RUNNER_TEMP\benign.txt"
+          Set-Content -LiteralPath $clean -Value 'A benign test input' -Encoding ascii
+          $out = & $exe --database $db --no-summary $clean
+          if ($LASTEXITCODE -ne 0 -or ($out -join ' ') -notmatch ': OK') { throw "Expected clean test result: $out" }
+          # This local test signature only validates the executable and exit-code handling.
+          # The production scanner still requires official FreshClam data and freshness checks.

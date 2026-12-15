@@ -86,7 +86,7 @@ impl Tools {
                 "ClamAV"=>run_engine(&self.clam(),&["--version"],15),
                 "Quark"=>run_engine(&self.quark(),&["--version"],15),
                 "APKiD"=>run_engine(&self.apkid(),&["--help"],15),
-                _=>run_engine(&self.python(),&["-I","-c","from importlib.metadata import version; print(version('exodus-core')); print(version('androguard'))"],15),
+                _=>run_engine(&self.python(),&["-I","-c","from importlib.metadata import version; print('Exodus public signatures / Androguard '+version('androguard'))"],15),
             };
             match version{
                 Ok((0,out,_))=>{let mut evidence=vec![short(out.trim())];
