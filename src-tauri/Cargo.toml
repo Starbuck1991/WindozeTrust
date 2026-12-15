@@ -18,3 +18,4 @@ csv = "1"
 regex = "1"
 url = "2"
 fs2 = "0.4"
+arboard = { version = "3", default-features = false }
