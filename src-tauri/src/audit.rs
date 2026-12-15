@@ -10,6 +10,8 @@ pub struct Report {
     third_party_packages: Option<Vec<String>>,
     inventory_errors: Vec<String>,
     score: Option<u8>,
+    // Inventory alone cannot produce a passed or compromised verdict.
+    verdict: &'static str,
 }
 fn observe(path: &str, serial: &str, id: &'static str, label: &'static str, cmd: &[&str]) -> Observation {
     let mut args=vec!["-s",serial,"shell"]; args.extend_from_slice(cmd);
@@ -42,5 +44,5 @@ pub fn run(path: &str, serial: &str) -> Result<Report,String> {
     let mut inventory_errors=Vec::new();
     let system_packages=packages(path,serial,"-s").map_err(|e|inventory_errors.push(format!("Sistema: {e}"))).ok();
     let third_party_packages=packages(path,serial,"-3").map_err(|e|inventory_errors.push(format!("Terceros: {e}"))).ok();
-    Ok(Report{methodology:"inventory-v0.1",observations,system_packages,third_party_packages,inventory_errors,score:None})
+    Ok(Report{methodology:"inventory-v0.1",observations,system_packages,third_party_packages,inventory_errors,score:None,verdict:"inconclusive"})
 }

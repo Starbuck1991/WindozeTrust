@@ -4,7 +4,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { ShieldCheck, Smartphone, RefreshCw, Terminal, ScanSearch, Database, Network, LockKeyhole, Calendar, FileJson } from "lucide-react";
 type Device = { serial: string; state: string; model: string };
 type Observation = { id: string; label: string; value: string | null; error: string | null };
-type Report = { methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[]; score: number | null };
+type Verdict = "inconclusive" | "passed" | "compromised";
+type Report = { verdict: Verdict; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[]; score: number | null };
 const modules = [
   { icon: ScanSearch, name: "Malware y spyware", description: "Firmas locales y análisis estático", ready: false },
   { icon: Database, name: "Aplicaciones preinstaladas", description: "Inventario ADB; análisis APK pendiente", ready: true },
@@ -12,6 +13,14 @@ const modules = [
   { icon: LockKeyhole, name: "Permisos e integridad", description: "Propiedades de arranque y SELinux; permisos pendientes", ready: true },
   { icon: Calendar, name: "Parches de seguridad", description: "Fecha declarada por el dispositivo", ready: true },
 ];
+function TrustShield({ verdict }: { verdict: Verdict }) {
+  const label = verdict === "passed" ? "Pruebas superadas" : verdict === "compromised" ? "Compromiso detectado" : "Sin veredicto";
+  return <svg className={"trust-shield verdict-"+verdict} width="76" height="76" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={label}>
+    <title>{label}</title>
+    <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.68-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.35-2.8a1 1 0 0 1 1.3 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/>
+    {verdict === "passed" ? <path d="m9 12 2 2 4-4"/> : verdict === "compromised" ? <path d="m9.5 9.5 5 5m0-5-5 5"/> : <><path d="M9.8 9.6a2.3 2.3 0 1 1 3.7 1.8c-1 .65-1.5 1.15-1.5 2.3"/><path d="M12 16.7h.01" strokeWidth="1.8"/></>}
+  </svg>;
+}
 export default function App() {
   const [adbPath,setAdbPath]=useState("");
   const [devices,setDevices]=useState<Device[]>([]);
@@ -48,7 +57,7 @@ export default function App() {
       {devices.map(d=><button key={d.serial} className={"device "+(selected===d.serial?"chosen":"")} disabled={busy||d.state!=="device"} onClick={()=>{setSelected(d.serial);setReport(null)}}><Smartphone size={18}/><span>{d.model||d.serial}<small>{d.state}</small></span></button>)}
       <p className="muted">Si aparece unauthorized, acepta la autorización RSA en Android.</p></aside>
       <main>
-        <section className="panel overview"><div><p className="eyebrow">ÍNDICE DE CONFIANZA</p><div className="score">—<span>/100</span></div><p className="muted">No evaluado. El inventario inicial no certifica la seguridad.</p></div><ShieldCheck size={76} strokeWidth={1}/></section>
+        <section className="panel overview"><div><p className="eyebrow">ÍNDICE DE CONFIANZA</p><div className="score">{report?.score ?? "—"}<span>/100</span></div></div><TrustShield verdict={report?.verdict ?? "inconclusive"}/></section>
         <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2></div>{modules.map(m=><div className="module" key={m.name}><m.icon size={21}/><div><strong>{m.name}</strong><p>{m.description}</p></div><span className={m.ready?"status":"muted status"}>{m.ready?"Parcial":"Pendiente"}</span></div>)}<button className="primary" disabled={busy||!selected} onClick={scan}><ScanSearch size={17}/>{busy?"Procesando…":"Ejecutar pruebas"}</button></section>
         {report&&<section className="panel"><div className="section-title"><h2>Resultados observados</h2><button onClick={exportReport}><FileJson size={15}/> JSON</button></div>{report.observations.map(o=><div className="observation" key={o.id}><span>{o.label}</span><strong>{o.value??"No disponible"}</strong>{o.error&&<small>{o.error}</small>}</div>)}<p>Paquetes del sistema: {report.system_packages?.length??"No disponible"} · Paquetes de terceros: {report.third_party_packages?.length??"No disponible"}</p>{report.inventory_errors.map(e=><p className="muted" key={e}>{e}</p>)}<details><summary>Ver inventario de paquetes</summary><pre>{[...(report.system_packages??[]),...(report.third_party_packages??[])].join("\n")}</pre></details></section>}
         <section className="panel"><h2><Terminal size={16}/> Registro de operaciones</h2><pre className="log">{logs.join("\n")}</pre></section>

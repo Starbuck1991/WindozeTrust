@@ -43,3 +43,11 @@
 .mode-picker button[aria-pressed="true"] { color:var(--on-accent); background:var(--accent); }
 button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text); outline-offset:3px; }
 @media(prefers-reduced-motion:reduce) { :root, .panel, button, input { transition:none; } .theme-swatch:hover:not(:disabled) { transform:none; } }
+
+/* Security verdict colors are independent of the selected visual theme. */
+.overview > svg.trust-shield { flex-shrink: 0; }
+.overview > svg.verdict-inconclusive { color: var(--muted); }
+.overview > svg.verdict-passed { color: #4ade80; }
+.overview > svg.verdict-compromised { color: #f87171; }
+:root[data-mode="light"] .overview > svg.verdict-passed { color: #15803d; }
+:root[data-mode="light"] .overview > svg.verdict-compromised { color: #b91c1c; }
