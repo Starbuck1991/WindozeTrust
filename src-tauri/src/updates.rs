@@ -23,7 +23,6 @@ pub struct State {
     pub engine_dir:String,
     pub quark_rules:String,
     pub trackers_file:String,
-    pub clam_db:String,
     pub last_attempt:i64,
     #[serde(default)] pub cve_file:String,
     #[serde(default)] pub nvd_file:String,
@@ -41,7 +40,6 @@ pub struct Paths {
     pub engines:PathBuf,
     pub rules:PathBuf,
     pub trackers:PathBuf,
-    pub db:PathBuf,
 }
 pub fn lock(root:&Path)->Result<File,String>{
     fs::create_dir_all(root).map_err(|e|e.to_string())?;
@@ -73,14 +71,14 @@ pub fn paths(root:&Path)->Paths{
         if let Some(engines)=managed_path(root,&s.engine_dir){
             // Missing managed data must remain missing, never silently use legacy signatures.
             let missing=root.join("unavailable-managed-data");
-            return Paths{engines,rules:managed_path(root,&s.quark_rules).unwrap_or_else(||missing.join("rules")),trackers:managed_path(root,&s.trackers_file).unwrap_or_else(||missing.join("trackers.json")),db:managed_path(root,&s.clam_db).unwrap_or_else(||missing.join("clamav-db"))};
+            return Paths{engines,rules:managed_path(root,&s.quark_rules).unwrap_or_else(||missing.join("rules")),trackers:managed_path(root,&s.trackers_file).unwrap_or_else(||missing.join("trackers.json"))};
         }
     }
     if root.join("update-state.json").exists(){
         let missing=root.join("unavailable-managed-data");
-        return Paths{engines:missing.clone(),rules:missing.join("rules"),trackers:missing.join("trackers.json"),db:missing.join("clamav-db")};
+        return Paths{engines:missing.clone(),rules:missing.join("rules"),trackers:missing.join("trackers.json")};
     }
-    Paths{engines:root.to_path_buf(),rules:root.join("quark-rules/rules"),trackers:root.join("trackers.json"),db:root.join("clamav-db")}
+    Paths{engines:root.to_path_buf(),rules:root.join("quark-rules/rules"),trackers:root.join("trackers.json")}
 }
 fn due(last:i64,now:i64)->bool{last<=0||last>now||now.saturating_sub(last)>=86400}
 pub fn status(root:&Path)->UpdateStatus{

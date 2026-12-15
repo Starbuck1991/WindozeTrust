@@ -22,5 +22,3 @@ arboard = { version = "3", default-features = false }
 
 tauri-plugin-window-state = "=2.5.1"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }

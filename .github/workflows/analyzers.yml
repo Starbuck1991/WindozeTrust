@@ -13,7 +13,6 @@ on:
       - 'scripts/update-cve.py'
       - 'src-tauri/src/pcap_metadata.py'
       - 'src-tauri/src/scan_policy.rs'
-      - 'src-tauri/src/clam_resident.rs'
       - 'src-tauri/src/privacy.rs'
 permissions:
   contents: read
@@ -39,7 +38,7 @@ jobs:
       - name: Prepare isolated analyzers
         shell: pwsh
         run: |
-          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -SkipClamDatabase
+          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers"
       - name: Scan a pinned public Androguard test APK (never execute)
         shell: pwsh
         run: |
@@ -80,52 +79,6 @@ jobs:
           $expected = @(Get-ChildItem -LiteralPath "$root\quark-rules\rules" -Filter *.json | ForEach-Object Name | Sort-Object)
           $actual = @($report.crimes | ForEach-Object rule | Sort-Object)
           if ($expected.Count -ne $actual.Count -or (Compare-Object $expected $actual)) { throw 'Quark rule coverage mismatch' }
-      - name: Validate ClamAV Windows binary and detection exit codes
-        shell: pwsh
-        run: |
-          $root = "$env:RUNNER_TEMP\windozetrust-analyzers"
-          $apk = "$env:RUNNER_TEMP\Test-debug.apk"
-          $db = "$env:RUNNER_TEMP\fixture.hdb"
-          $digest = (Get-FileHash -Algorithm MD5 -LiteralPath $apk).Hash.ToLowerInvariant()
-          $size = (Get-Item -LiteralPath $apk).Length
-          Set-Content -LiteralPath $db -Value "$($digest):$($size):WindozeTrust.TestFixture" -Encoding ascii
-          $exe = "$root\clamav\clamscan.exe"
-          $out = & $exe --database $db --no-summary $apk
-          if ($LASTEXITCODE -ne 1 -or ($out -join ' ') -notmatch 'FOUND') { throw "Expected fixture match: $out" }
-          $clean = "$env:RUNNER_TEMP\benign.txt"
-          Set-Content -LiteralPath $clean -Value 'A benign test input' -Encoding ascii
-          $out = & $exe --database $db --no-summary $clean
-          if ($LASTEXITCODE -ne 0 -or ($out -join ' ') -notmatch ': OK') { throw "Expected clean test result: $out" }
-          # Validate one process analyzing a mixed file list with per-file verdicts.
-          $list = "$env:RUNNER_TEMP\clamav-batch.txt"
-          [IO.File]::WriteAllLines($list,@($apk,$clean),(New-Object Text.UTF8Encoding($false)))
-          $out = & $exe --database $db --max-scantime=120000 --max-files=50000 --max-scansize=1536M --no-summary --file-list $list
-          $code = $LASTEXITCODE
-          $out | Write-Host
-          $infected = @($out | Where-Object { $_ -match 'Test-debug\.apk: WindozeTrust\.TestFixture(?:\.UNOFFICIAL)? FOUND$' })
-          $benign = @($out | Where-Object { $_ -match 'benign\.txt: OK$' })
-          if ($code -ne 1 -or $infected.Count -ne 1 -or $benign.Count -ne 1) { throw "Batch scan failed (exit $code): $out" }
-          Write-Host 'Mixed batch verdicts validated successfully.'
-          # GitHub's pwsh wrapper propagates LASTEXITCODE unless explicitly
-          # handled. Exit 1 above is the expected signature detection result.
-          exit 0
-          # This local test signature only validates the executable and exit-code handling.
-          # The production scanner still requires official FreshClam data and freshness checks.
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Exercise resident ClamAV through actual Rust integration
-        shell: pwsh
-        run: |
-          npm install --no-audit --no-fund
-          npm run icons
-          $env:WT_CLAMD_TEST_ROOT = "$env:RUNNER_TEMP\windozetrust-analyzers"
-          $env:WT_CLAMD_TEST_APK = "$env:RUNNER_TEMP\Test-debug.apk"
-          $env:WT_CLAMD_TEST_MD5 = (Get-FileHash -Algorithm MD5 -LiteralPath $env:WT_CLAMD_TEST_APK).Hash.ToLowerInvariant()
-          cargo test --manifest-path src-tauri/Cargo.toml live_resident_equivalence -- --nocapture
-
   managed-production-feeds:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -138,11 +91,11 @@ jobs:
           ./scripts/update-analyzers.ps1 -Root $root -SetupScript (Resolve-Path ./scripts/setup-analyzers.ps1).Path -CveScript (Resolve-Path ./scripts/update-cve.py).Path -Profile production-fixture -Prepare -Force
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $state=Get-Content -LiteralPath (Join-Path $root 'update-state.json') -Raw | ConvertFrom-Json
-          foreach ($name in @('engines','quark','exodus','clamav','cve','nvd')) {
+          foreach ($name in @('engines','quark','exodus','cve','nvd')) {
             $source=$state.sources.$name
             if ($source.error -or -not $source.last_success) { throw "Source did not update: $name" }
           }
-          foreach ($rel in @($state.engine_dir,$state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file,$state.nvd_file)) {
+          foreach ($rel in @($state.engine_dir,$state.quark_rules,$state.trackers_file,$state.cve_file,$state.nvd_file)) {
             if (-not $rel -or -not (Test-Path -LiteralPath (Join-Path $root $rel))) { throw "Missing active data: $rel" }
           }
           $nvd=Get-Content -LiteralPath (Join-Path $root $state.nvd_file) -Raw | ConvertFrom-Json

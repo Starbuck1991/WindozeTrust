@@ -6,7 +6,6 @@ param(
     [switch]$Force,
     [switch]$Prepare,
     [switch]$SelfTest,
-    [switch]$SkipClamDatabase,
     [string]$CveScript='',
     [string]$Python=''
 )
@@ -16,7 +15,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Root = [IO.Path]::GetFullPath($Root)
 New-Item -ItemType Directory -Force -Path $Root | Out-Null
 $statePath = Join-Path $Root 'update-state.json'
-function Stage([string]$Name,[int]$Done,[string]$Message) { Write-Host "WT_STAGE|$Name|$Done|6|$Message" }
+function Stage([string]$Name,[int]$Done,[string]$Message) { Write-Host "WT_STAGE|$Name|$Done|5|$Message" }
 function Now { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
 function Invoke-Checked {
     param([string]$Exe,[string[]]$Arguments)
@@ -36,7 +35,7 @@ function Save-State {
 }
 function New-Source { @{last_success=0;last_attempt=0;revision='';error=''} }
 function New-State {
-    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';clam_db='';last_attempt=0;previous=@{};cve_file='';nvd_file='';sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);clamav=(New-Source);cve=(New-Source);nvd=(New-Source)}}
+    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';last_attempt=0;previous=@{};cve_file='';nvd_file='';sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);cve=(New-Source);nvd=(New-Source)}}
 }
 # PowerShell 5.1 lacks ConvertFrom-Json -AsHashtable.
 function Convert-Map($value) {
@@ -53,7 +52,7 @@ function New-Slot([string]$Kind) {
 }
 function Full([string]$Relative) {
     if (-not $Relative) { throw 'No active local data' }
-    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|clamav-db|cve\.json|nvd\.json))?$' -and
+    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|cve\.json|nvd\.json))?$' -and
         $Relative -notmatch '^engines/[a-f0-9]{32}/quark-rules/rules$') { throw 'Invalid managed relative path' }
     return (Join-Path $Root $Relative)
 }
@@ -140,6 +139,10 @@ if (-not $state.sources.cve) { $state.sources.cve=New-Source }
 if (-not $state.ContainsKey('cve_file')) { $state.cve_file='' }
 if (-not $state.ContainsKey('nvd_file')) { $state.nvd_file='' }
 if (-not $state.sources.nvd) { $state.sources.nvd=New-Source }
+# Remove obsolete source state; retain prior engine slot to preserve compatible caches.
+$state.sources.Remove('clamav')
+$state.Remove('clam_db')
+$state.previous.Remove('clam_db')
 if (-not $Force -and $state.last_attempt -gt ((Now)-86400) -and $state.last_attempt -le (Now)) { Write-Output 'Already checked within 24 hours'; exit 0 }
 if (-not $state.engine_dir -and -not $Prepare) { Write-Output 'Initial preparation requires explicit action'; exit 0 }
 $state.last_attempt=Now
@@ -153,10 +156,10 @@ if ($state.profile -ne $Profile -or -not $state.engine_dir) {
     try {
         $target=Full $slot
         # The bundled setup script contains the exact CI-tested version pins.
-        & $SetupScript -Root $target -Python $Python -SkipClamDatabase
+        & $SetupScript -Root $target -Python $Python
         $null=Validate-Rules (Join-Path $target 'quark-rules/rules')
         Validate-Trackers (Join-Path $target 'trackers.json')
-        foreach ($file in @('quark/Scripts/quark.exe','exodus/Scripts/python.exe','apkid/Scripts/apkid.exe','clamav/clamscan.exe','clamav/freshclam.exe')) {
+        foreach ($file in @('quark/Scripts/quark.exe','exodus/Scripts/python.exe','apkid/Scripts/apkid.exe')) {
             if (-not (Test-Path -LiteralPath (Join-Path $target $file) -PathType Leaf)) { throw "Engine missing: $file" }
         }
         $next=Clone-State $state
@@ -186,21 +189,13 @@ $active=Full $state.engine_dir
 # Each catalog is updated independently. No updater writes into the active catalog.
 # The state file is the atomic publication point.
 $done=1
-foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
+foreach ($source in @('quark','exodus','cve','nvd')) {
     Stage $source $done "Checking $source"
     $done++
-    if ($source -eq 'clamav' -and $SkipClamDatabase) { continue }
-    # Respect CDN rate limiting even on repeated manual clicks. The failure
-    # time is persisted in the state independently of the active database.
-    if ($source -eq 'clamav' -and $state.sources.clamav.error -and
-        $state.sources.clamav.last_attempt -gt ((Now)-86400) -and $state.sources.clamav.last_attempt -le (Now)) {
-        Write-Warning 'ClamAV retry is deferred for 24 hours after a failed update.'
-        continue
-    }
     $state.sources[$source].last_attempt=Now
     $candidate=New-Slot 'data'
     $stage=Full $candidate
-    $oldKey=@{quark='quark_rules';exodus='trackers_file';clamav='clam_db';cve='cve_file';nvd='nvd_file'}[$source]
+    $oldKey=@{quark='quark_rules';exodus='trackers_file';cve='cve_file';nvd='nvd_file'}[$source]
     $old=$state[$oldKey]
     try {
         switch ($source) {
@@ -248,32 +243,6 @@ foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
                 $revision=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
                 $new="$candidate/cve.json"
             }
-            'clamav' {
-                $db=Join-Path $stage 'clamav-db'
-                New-Item -ItemType Directory -Force -Path $db | Out-Null
-                if ($old -and (Test-Path -LiteralPath (Full $old))) {
-                    Get-ChildItem -LiteralPath (Full $old) -File | Copy-Item -Destination $db
-                }
-                $conf=Join-Path $stage 'freshclam.conf'
-                Set-Content -LiteralPath $conf -Value @('DatabaseMirror database.clamav.net','ConnectTimeout 30','ReceiveTimeout 90') -Encoding ascii
-                # Preserve FreshClam's cooldown metadata even if the staged
-                # candidate fails. Never delete or bypass its retry state.
-                $cooldown=Join-Path $Root 'freshclam.dat'
-                if (Test-Path -LiteralPath $cooldown) { Copy-Item -LiteralPath $cooldown -Destination (Join-Path $db 'freshclam.dat') -Force }
-                try {
-                    Invoke-Checked (Join-Path $active 'clamav/freshclam.exe') @("--config-file=$conf","--datadir=$db")
-                } finally {
-                    $dat=Join-Path $db 'freshclam.dat'
-                    if (Test-Path -LiteralPath $dat) { Copy-Item -LiteralPath $dat -Destination $cooldown -Force }
-                }
-                $probe=Join-Path $stage 'probe.txt'
-                Set-Content -LiteralPath $probe -Value 'WindozeTrust signature database validation' -Encoding ascii
-                Invoke-Checked (Join-Path $active 'clamav/clamscan.exe') @('--database',$db,'--official-db-only=yes','--fail-if-cvd-older-than=7','--no-summary',$probe)
-                Remove-Item -LiteralPath $probe -Force
-                $revision=(& (Join-Path $active 'clamav/clamscan.exe') --database $db --version) -join ' '
-                if ($LASTEXITCODE -ne 0) { throw 'ClamAV database version query failed' }
-                $new="$candidate/clamav-db"
-            }
         }
         $next=Clone-State $state
         $next.previous[$oldKey]=$old
@@ -289,10 +258,10 @@ foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
-Stage 'cleanup' 6 'Finalizing local snapshots'
+Stage 'cleanup' 5 'Finalizing local snapshots'
 # Preserve current and previous data snapshots, clean only our old unreferenced GUID directories.
 $keep=@()
-foreach ($path in @($state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file,$state.nvd_file)+@($state.previous.Values)) {
+foreach ($path in @($state.quark_rules,$state.trackers_file,$state.cve_file,$state.nvd_file)+@($state.previous.Values)) {
     if ($path -match '^data/([a-f0-9]{32})/') { $keep+=$Matches[1] }
 }
 $dataRoot=Join-Path $Root 'data'

@@ -2,10 +2,8 @@
 param(
     [string]$Root = (Join-Path $env:LOCALAPPDATA 'com.doctorwindoze.windozetrust\analyzers'),
     [string]$Python = '',
-    [string]$ClamAVDirectory = '',
     [string]$ApkidDexWheel = '',
-    [switch]$UpdateOnly,
-    [switch]$SkipClamDatabase
+    [switch]$UpdateOnly
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -127,43 +125,4 @@ if (-not $UpdateOnly) {
     Ensure-Environment 'apkid' @($wheel,'apkid==3.1.0')
     Invoke-Checked (Join-Path $Root 'apkid\Scripts\apkid.exe') @('--help')
 }
-# Fetch the pinned official portable ZIP unless an operator supplies a verified copy.
-# The pinned release digest is published in the Cisco-Talos GitHub release API.
-if (-not $ClamAVDirectory -and -not $UpdateOnly -and -not (Test-Path -LiteralPath (Join-Path $Root 'clamav\clamscan.exe'))) {
-    $archive = Join-Path $Root 'clamav-1.5.5.win.x64.zip'
-    $stage = Join-Path $Root 'clamav-extract'
-    try {
-        Detail 'Downloading ClamAV'
-        Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/Cisco-Talos/clamav/releases/download/clamav-1.5.5/clamav-1.5.5.win.x64.zip' -OutFile $archive -TimeoutSec 180
-        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -ne '90169f5e551010bfbd0208b50d9b2fa8988ef396cccbd46b0cc8cae03e22a4a4') { throw 'ClamAV archive integrity mismatch.' }
-        Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
-        $exe = Get-ChildItem -LiteralPath $stage -Filter clamscan.exe -File -Recurse | Select-Object -First 1
-        if (-not $exe) { throw 'ClamAV executable not found.' }
-        $dest = Join-Path $Root 'clamav'
-        New-Item -ItemType Directory -Force -Path $dest | Out-Null
-        Get-ChildItem -LiteralPath $exe.Directory.FullName -Force | Copy-Item -Destination $dest -Recurse -Force
-    } finally {
-        if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-    }
-}
-# Accept an official ZIP already extracted and verified by the operator.
-$clam = Join-Path $Root 'clamav'
-if ($ClamAVDirectory -and -not $UpdateOnly) {
-    $src = (Resolve-Path -LiteralPath $ClamAVDirectory).Path
-    if (-not (Test-Path -LiteralPath (Join-Path $src 'clamscan.exe')) -or
-        -not (Test-Path -LiteralPath (Join-Path $src 'freshclam.exe'))) { throw 'Invalid ClamAV directory.' }
-    if ($src -ne $clam) {
-        New-Item -ItemType Directory -Force -Path $clam | Out-Null
-        Get-ChildItem -LiteralPath $src -Force | Copy-Item -Destination $clam -Recurse -Force
-    }
-}
-if (Test-Path -LiteralPath (Join-Path $clam 'freshclam.exe')) {
-    $dbDir = Join-Path $Root 'clamav-db'
-    New-Item -ItemType Directory -Force -Path $dbDir | Out-Null
-    $conf = Join-Path $Root 'freshclam.conf'
-    Set-Content -LiteralPath $conf -Value 'DatabaseMirror database.clamav.net' -Encoding ascii
-    Invoke-Checked (Join-Path $clam 'clamscan.exe') @('--version')
-    if (-not $SkipClamDatabase) { Invoke-Checked (Join-Path $clam 'freshclam.exe') @("--config-file=$conf","--datadir=$dbDir") }
-} else { Write-Warning 'ClamAV not installed: provide the official Windows ZIP directory.' }
 Write-Host "Analyzer directory: $Root"

@@ -9,7 +9,7 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,BufReader},path::{Path,P
 const MAX_APK:u64=512*1024*1024;
 const MAX_PACKAGE:u64=1024*1024*1024;
 const MAX_JSON:u64=16*1024*1024;
-const ENGINES:[&str;4]=["ClamAV","Quark","APKiD","Exodus"];
+const ENGINES:[&str;3]=["Quark","APKiD","Exodus"];
 
 #[derive(Serialize,Clone)]
 pub struct EngineResult { pub elapsed_ms:Option<u64>, pub engine:&'static str, pub status:&'static str, pub detail:String, pub evidence:Vec<String> }
@@ -69,16 +69,12 @@ fn short(s:&str)->String{s.chars().take(400).collect()}
 struct Tools { paths:crate::updates::Paths }
 impl Tools {
     fn new(root:&str)->Self{Self{paths:crate::updates::paths(Path::new(root))}}
-    fn clamd(&self)->PathBuf{self.paths.engines.join("clamav/clamd.exe")}
-    fn clam(&self)->PathBuf{self.paths.engines.join("clamav").join("clamscan.exe")}
-    fn db(&self)->PathBuf{self.paths.db.clone()}
     fn quark(&self)->PathBuf{self.paths.engines.join("quark").join("Scripts").join("quark.exe")}
     fn rules(&self)->PathBuf{self.paths.rules.clone()}
     fn apkid(&self)->PathBuf{self.paths.engines.join("apkid").join("Scripts").join("apkid.exe")}
     fn python(&self)->PathBuf{self.paths.engines.join("exodus").join("Scripts").join("python.exe")}
     fn trackers(&self)->PathBuf{self.paths.trackers.clone()}
     fn ready(&self,engine:&str)->bool{match engine{
-        "ClamAV"=>self.clam().is_file()&&self.db().is_dir(),
         "Quark"=>self.quark().is_file()&&fs::read_dir(self.rules()).ok().is_some_and(|mut d|d.any(|e|e.ok().is_some_and(|e|e.path().extension().is_some_and(|x|x=="json")))),
         "APKiD"=>self.apkid().is_file(),
         "Exodus"=>self.python().is_file()&&self.trackers().is_file(),
@@ -88,7 +84,6 @@ impl Tools {
         ENGINES.iter().map(|&name|{
             if !self.ready(name){return missing(name,"Motor o datos locales no disponibles. Consulte la preparación de analizadores.");}
             let version=match name{
-                "ClamAV"=>run_engine(&self.clam(),&["--version"],15),
                 "Quark"=>run_engine(&self.quark(),&["--version"],15),
                 "APKiD"=>run_engine(&self.apkid(),&["--help"],15),
                 _=>run_engine(&self.python(),&["-I","-c","from importlib.metadata import version; print('Exodus public signatures / Androguard '+version('androguard'))"],15),
@@ -117,14 +112,12 @@ impl Tools {
         let mut h=Sha256::new();
         if matches!(name,"APKiD"|"Exodus"){h.update(b"WT-cache-v3");}else{h.update(b"WT-cache-v4-validity");}
         if name=="Quark"{h.update(b"rule-inventory-v1");}
-        if name=="ClamAV"{h.update(b"resident-policy-v1");if self.clamd().is_file(){h.update(hash(&self.clamd()).ok()?.as_bytes());}}
         h.update(name.as_bytes());
         // Managed engine slots are immutable; include slot and the actual
         // signature bytes, so a rules change invalidates only its own engine.
         h.update(self.paths.engines.to_string_lossy().as_bytes());
         h.update(include_bytes!("analyzer_worker.py"));
         match name{
-            "ClamAV"=>{h.update(hash(&self.clam()).ok()?.as_bytes());let mut paths=fs::read_dir(self.db()).ok()?.filter_map(|e|e.ok().map(|e|e.path())).filter(|p|p.extension().and_then(|x|x.to_str()).is_some_and(|x|matches!(x,"cvd"|"cld"|"cud"))).collect::<Vec<_>>();paths.sort();if paths.is_empty(){return None;}for p in paths{h.update(p.file_name()?.to_string_lossy().as_bytes());h.update(hash(&p).ok()?.as_bytes());}},
             "Quark"=>{let mut paths=fs::read_dir(self.rules()).ok()?.filter_map(|e|e.ok().map(|e|e.path())).filter(|p|p.extension().is_some_and(|x|x=="json")).collect::<Vec<_>>();paths.sort();if paths.is_empty(){return None;}for p in paths{h.update(p.file_name()?.to_string_lossy().as_bytes());h.update(hash(&p).ok()?.as_bytes());}},
             "APKiD"=>{h.update(hash(&self.apkid()).ok()?.as_bytes());},
             "Exodus"=>{h.update(hash(&self.trackers()).ok()?.as_bytes());h.update(include_bytes!("exodus_local.py"));},
@@ -196,11 +189,8 @@ fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
 struct Job{package:usize,apk:usize,file:PathBuf,sha:String,size:u64,required:bool,label:String,cached:Vec<EngineResult>}
 fn apk_label(package:&str,remote:&str)->String{format!("{package} · {}",remote.rsplit('/').next().unwrap_or(remote))}
 fn job_cache(root:&Path,job:&Job,name:&'static str,rev:Option<&str>)->Option<EngineResult>{job.cached.iter().find(|r|r.engine==name).cloned().or_else(||read_cache(root,name,rev,&job.sha))}
-fn mandatory_engine(name:&str)->bool{matches!(name,"ClamAV"|"Quark")}
-fn valid_malware_result(r:&EngineResult)->bool{policy::mandatory_result(r.engine,r.status)}
-fn check_job(gate:&Gate<'_>,job:&Job,r:&EngineResult){if job.required&&mandatory_engine(r.engine)&&!valid_malware_result(r){gate.block("apk",format!("{} · {}",job.label,r.engine),format!("{} No se puede completar la comprobación obligatoria de malware. Corrige el problema y reintenta.",r.detail));}}
 type Outcomes=Vec<(usize,EngineResult,bool)>;
-fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path,script:&Path,helper:&Path,rev:Option<&str>,worker:&mut Option<crate::scan_worker::Worker>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize,offset:usize,gate:&Gate<'_>)->Outcomes{
+fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path,script:&Path,helper:&Path,rev:Option<&str>,worker:&mut Option<crate::scan_worker::Worker>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize,offset:usize,_gate:&Gate<'_>)->Outcomes{
     let mut outcomes=Vec::new();
     let config=match name{"Quark"=>tools.rules(),"Exodus"=>tools.trackers(),_=>work.to_path_buf()};
     let exe=tools.python_for(name);
@@ -209,10 +199,10 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
     for (local_n,j) in jobs.iter().enumerate(){
         let n=offset+local_n;
         if cancel.load(Ordering::Relaxed){break;}
-        if let Some(r)=job_cache(root,j,name,rev){check_job(gate,j,&r);outcomes.push((n,r,true));continue;}
+        if let Some(r)=job_cache(root,j,name,rev){outcomes.push((n,r,true));continue;}
         let seconds=policy::python_seconds(name,j.size);
-        if consecutive_failures>=3{let r=missing(name,"Motor suspendido en este lote tras tres fallos de ejecución consecutivos; se reintentará en el siguiente lote.");check_job(gate,j,&r);outcomes.push((n,r,false));continue;}
-        progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} · {} MiB · límite {} s",local_n+1,jobs.len(),j.size.div_ceil(1024*1024),seconds));
+        if consecutive_failures>=3{let r=missing(name,"Motor suspendido en este lote tras tres fallos de ejecución consecutivos; se reintentará en el siguiente lote.");outcomes.push((n,r,false));continue;}
+        progress(format!("Paquetes {done}/{total} · {name} · {} · {} MiB",j.label,j.size.div_ceil(1024*1024)));
         let started=Instant::now();
         let output=work.join(format!("{name}-{n}.json"));let _=fs::remove_file(&output);
         if worker.is_none(){*worker=crate::scan_worker::Worker::new(&exe,script,name,&config,helper).ok();}
@@ -226,113 +216,10 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
         let _=fs::remove_file(&output);
         r.elapsed_ms=Some(started.elapsed().as_millis() as u64);
         write_cache(root,rev,&j.sha,&r);
-        check_job(gate,j,&r);
+        
         outcomes.push((n,r,false));
     }
     outcomes
-}
-fn clam_batch_once(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,validated:&mut bool,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize,limit:u64)->Outcomes{
-    let mut outcomes=Vec::new();
-    let mut pending=Vec::new();let mut hits=Vec::new();
-    for (n,j) in jobs.iter().enumerate(){
-        if let Some(r)=job_cache(root,j,"ClamAV",rev){hits.push((n,r,true));}else{pending.push(n);}
-    }
-    if pending.is_empty()&&*validated{return hits;}
-    if cancel.load(Ordering::Relaxed){return outcomes;}
-    let probe=work.join("wt-freshness-probe.txt");
-    let list=work.join("clamav-files.txt");
-    let Ok(probe_str)=utf8(&probe)else{return outcomes;};
-    let Ok(list_str)=utf8(&list)else{return outcomes;};
-    let Ok(exe)=utf8(&tools.clam()).map(str::to_owned)else{return outcomes;};
-    let db=tools.db();let Ok(db_str)=utf8(&db)else{return outcomes;};
-    if fs::write(&probe,b"WindozeTrust benign signature freshness validation").is_err(){return outcomes;}
-    let mut names=vec![probe_str.to_owned()];
-    for &n in &pending{let Ok(f)=utf8(&jobs[n].file)else{return outcomes;};if f.contains('\n')||f.contains('\r'){return outcomes;}names.push(f.to_owned());}
-    if fs::write(&list,names.join("\n")+"\n").is_err(){return outcomes;}
-    progress(format!("Paquetes {done}/{total} · ClamAV: {} APK en un lote, cargando firmas una vez",pending.len()));
-    let limit_arg=format!("--max-scantime={limit}");
-    let files_arg=if limit==policy::CLAM_RETRY_MS{"--max-files=200000"}else{"--max-files=50000"};
-    let deadline=120+(pending.len() as u64)*(limit/1000+15);
-    let response=adb::capture_cancel(&exe,&["--database",db_str,"--official-db-only=yes","--fail-if-cvd-older-than=7","--alert-exceeds-max=yes","--alert-encrypted=yes","--max-filesize=512M","--max-scansize=1536M",files_arg,&limit_arg,"--no-summary","--file-list",list_str],Duration::from_secs(deadline),Some(cancel));
-    let (code,out,err)=match response{Ok(v)=>v,Err(e)=>{for n in pending{outcomes.push((n,missing("ClamAV",e.clone()),false));}for (n,_,_) in hits{outcomes.push((n,missing("ClamAV","No se validó la vigencia de las firmas."),false));}return outcomes;}};
-    // Unique local filenames avoid ambiguous matching across APK paths.
-    let mut lines:BTreeMap<String,Vec<String>>=BTreeMap::new();
-    for line in out.lines(){
-        let Some((path,message))=line.rsplit_once(": ")else{continue;};
-        let name=path.rsplit(['\\','/']).next().unwrap_or(path).to_owned();
-        lines.entry(name).or_default().push(message.to_owned());
-    }
-    let healthy=matches!(code,0|1)&&!err.to_ascii_lowercase().contains("error")&&lines.get("wt-freshness-probe.txt").is_some_and(|v|v.len()==1&&v[0]=="OK");
-    *validated=healthy;
-    for (n,r,_) in hits{outcomes.push(if healthy{(n,r,true)}else{(n,missing("ClamAV","No se validó la vigencia de las firmas."),false)});}
-    for n in pending{
-        let file=jobs[n].file.file_name().and_then(|s|s.to_str()).unwrap_or("");
-        let rows=lines.get(file);
-        let findings:Vec<_>=rows.into_iter().flatten().filter(|s|s.ends_with(" FOUND")).map(|s|short(s)).collect();
-        let r=if !findings.is_empty(){let limited=findings.iter().any(|s|policy::clam_limit(s));result("ClamAV",if limited{"unknown"}else{"finding"},if limited{"Análisis incompleto por límite del motor o contenido cifrado; no es una detección de malware."}else{"Coincidencia con firma del motor; requiere revisión."},findings)}
-            else if healthy&&rows.is_some_and(|v|v.len()==1&&v[0]=="OK"){result("ClamAV","clear","Sin coincidencias en las firmas oficiales disponibles.",vec![])}
-            else{missing("ClamAV",format!("Sin resultado verificable (código {code}): {}",short(&err)))};
-        if healthy{write_cache(root,rev,&jobs[n].sha,&r);}
-        outcomes.push((n,r,false));
-    }
-    outcomes
-}
-
-fn resident_batch(daemon:&mut crate::clam_resident::Daemon,jobs:&[Job],root:&Path,rev:Option<&str>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize,gate:&Gate<'_>)->Outcomes{
-    let mut rows=Vec::new();let mut pending=Vec::new();
-    if !daemon.alive(){return rows;}
-    for (n,j) in jobs.iter().enumerate(){
-        if let Some(r)=job_cache(root,j,"ClamAV",rev){rows.push((n,r,true));}else{pending.push(n);}
-    }
-    let addr=daemon.address();
-    for group in pending.chunks(crate::clam_resident::workers()){
-        if cancel.load(Ordering::Relaxed){break;}
-        let group_rows=std::thread::scope(|s|{
-            let threads:Vec<_>=group.iter().map(|&n|s.spawn(move||{
-                let j=&jobs[n];let started=Instant::now();
-                progress(format!("Paquetes {done}/{total} · ClamAV · {}",j.label));
-                let mut r=match crate::clam_resident::scan_at(addr,&j.file,cancel){
-                    Ok(msg) if msg=="OK"=>result("ClamAV","clear","Sin coincidencias en las firmas oficiales disponibles.",vec![]),
-                    Ok(msg) if policy::clam_limit(&msg)=>result("ClamAV","unknown","Análisis incompleto por límite del motor o contenido cifrado.",vec![msg]),
-                    Ok(msg)=>result("ClamAV","finding","Coincidencia con firma del motor; requiere revisión.",vec![msg]),
-                    Err(e)=>missing("ClamAV",e),
-                };
-                r.elapsed_ms=Some(started.elapsed().as_millis() as u64);
-                (n,r,false)
-            })).collect();
-            threads.into_iter().filter_map(|t|t.join().ok()).collect::<Outcomes>()
-        });
-        if !daemon.alive(){break;}
-        for (n,r,cached) in group_rows{
-            write_cache(root,rev,&jobs[n].sha,&r);
-            if r.status=="unknown"&&!r.evidence.is_empty(){check_job(gate,&jobs[n],&r);}
-            rows.push((n,r,cached));
-        }
-    }
-    rows
-}
-fn clam_batch(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,validated:&mut bool,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
-    let mut rows=clam_batch_once(tools,jobs,root,work,rev,validated,cancel,progress,done,total,policy::CLAM_MS);
-    let retry:Vec<usize>=rows.iter().filter(|(_,r,_)|r.status=="unknown"&&r.evidence.iter().any(|e|policy::retryable_clam_limit(e))).map(|(n,_,_)|*n).collect();
-    if !retry.is_empty()&&!cancel.load(Ordering::Relaxed){
-        let candidates:Vec<_>=retry.iter().map(|&n|jobs[n].clone()).collect();
-        progress(format!("Paquetes {done}/{total} · ClamAV: {} APK con límites excedidos; reintento conjunto",candidates.len()));
-        // Load the signatures once for all retry candidates, not once per APK.
-        let next=clam_batch_once(tools,&candidates,root,work,rev,validated,cancel,progress,done,total,policy::CLAM_RETRY_MS);
-        for (index,mut r,cached) in next{
-            let Some(&n)=retry.get(index)else{continue;};
-            if let Some(row)=rows.iter_mut().find(|(i,_,_)|*i==n){
-                let had_signature=row.1.evidence.iter().any(|e|e.ends_with(" FOUND")&&!policy::clam_limit(e));
-                if had_signature&&r.status!="finding"{
-                    r.status="unknown";r.detail="Resultado contradictorio entre intentos; se conserva la alerta inicial.".into();
-                    if let Some(rev)=rev{let _=fs::remove_file(cache_path(root,"ClamAV",rev,&jobs[n].sha));}
-                }
-                if r.status=="unknown"{r.evidence.extend(row.1.evidence.iter().cloned());}
-                *row=(n,r,cached);
-            }
-        }
-    }
-    rows
 }
 fn acquire(adb_path:&str,serial:&str,remote:&str,local:&Path,remaining:u64,cancel:&AtomicBool)->Result<(u64,String),String>{
     let size=shell(adb_path,serial,&["stat","-c","%s",remote])?.parse::<u64>().map_err(|_|"Tamaño remoto no verificable")?;
@@ -499,11 +386,11 @@ fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTr
                                 Err(e)=>{record.error=Some(e);let _=fs::remove_file(&file);}
                             }
                         }
-                        if item.scope=="third_party"{if let Some(error)=record.error.as_ref(){gate.block("apk",format!("{} · adquisición del APK",item.package),format!("{}: {error}",record.remote_path));}}
+                        
                     item.apks.push(record);
                     }
                 },
-                Err(e)=>{if item.scope=="third_party"{gate.block("apk",format!("{} · inventario APK",item.package),e.clone());}item.error=Some(e)}
+                Err(e)=>{item.error=Some(e)}
             }
             packages.push(item);cursor+=1;
         }
@@ -513,7 +400,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let started=Instant::now();let tools=Tools::new(root);let root=Path::new(root);
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let mut packages=Vec::new();let mut cache_hits=0;let mut transfers_reused=0;let mut engine_times_ms:BTreeMap<String,u64>=BTreeMap::new();
-    let names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
+    let names:Vec<_>=system.iter().chain(third.iter().filter(|p|!system.contains(*p))).cloned().collect();
     let total=names.len();
     let enabled:BTreeSet<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
     if enabled.is_empty(){return ScanReport{engine_times_ms,cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
@@ -525,8 +412,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     progress(format!("Paquetes 0/{total} · verificando versiones y firmas para la caché"));
     let revs:BTreeMap<_,_>=ENGINES.iter().map(|&name|(name,if enabled.contains(name){tools.fingerprint(name)}else{None})).collect();
     let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
-    let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;let mut clam_validated=false;
-    let mut resident=if enabled.contains("ClamAV")&&!gate.stopped(){progress("ClamAV: cargando firmas una vez para la auditoría".into());match crate::clam_resident::Daemon::start(&tools.clamd(),&tools.db(),work.path(),cancel){Ok(d)=>Some(d),Err(e)=>{progress(format!("ClamAV: modo por lotes alternativo · {e}"));None}}}else{None};
+    let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;
     let parallel_quark=std::thread::available_parallelism().map(|n|n.get()>=8).unwrap_or(false);
     let mut batch=prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,0,progress);
     loop{
@@ -537,8 +423,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         let base=packages.len();
         for j in &mut jobs{j.package+=base;}
         packages.append(&mut records);
-        // Only prefetch the next batch from the same scope. Do not start
-        // acquiring system APKs before mandatory third-party tests succeed.
+        // Prefetch only one bounded batch from the same scope.
         let prefetch=cursor<total&&!gate.stopped()&&scope(&names[cursor],&system,&third)==scope(&names[first],&system,&third);
         let next_batch=std::thread::scope(|pipeline|{
             let pending=if prefetch{Some(pipeline.spawn(||prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,cursor,&|msg|progress(format!("Paquetes {first}/{total} · {msg}")))))}else{None};
@@ -550,22 +435,6 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
             if entry.len()==1{unique.push(job);}else{if job.required{if let Some(first)=unique.iter_mut().find(|j|j.sha==job.sha){first.required=true;}}let _=fs::remove_file(job.file);}
         }
         let jobs=unique;
-        // Separate heavy signature and DEX analyses to reduce resource contention.
-        let t=Instant::now();
-        let clam=if enabled.contains("ClamAV"){
-            if let Some(d)=resident.as_mut(){
-                let rows=resident_batch(d,&jobs,root,rev("ClamAV"),cancel,progress,first,total,gate);
-                if !gate.stopped()&&(!d.alive()||rows.len()!=jobs.len()||rows.iter().any(|(_,r,_)|r.status=="unknown"&&r.evidence.is_empty())){
-                    resident=None;progress("ClamAV: recuperación mediante escáner por lotes".into());
-                    // Never downgrade or discard an already verified signature.
-                    let mut fallback=clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total);
-                    for (n,r,cached) in rows{if r.status!="unknown"{if let Some(row)=fallback.iter_mut().find(|(i,_,_)|*i==n){*row=(n,r,cached);}else{fallback.push((n,r,cached));}}}
-                    fallback
-                }else{rows}
-            }else{clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}
-        }else{vec![]};
-        *engine_times_ms.entry("ClamAV".into()).or_default()+=t.elapsed().as_millis() as u64;
-        for (n,r,_) in &clam{if let Some(job)=jobs.get(*n){check_job(gate,job,r);}}
         let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
         let t=Instant::now();
         let [q,q2]=std::thread::scope(|s|{
@@ -576,11 +445,11 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         *engine_times_ms.entry("Quark".into()).or_default()+=t.elapsed().as_millis() as u64;
         let a=if !gate.stopped()&&worker_ready&&enabled.contains("APKiD"){let t=Instant::now();let rows=python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total,0,gate);*engine_times_ms.entry("APKiD".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
         let e=if !gate.stopped()&&worker_ready&&enabled.contains("Exodus"){let t=Instant::now();let rows=python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total,0,gate);*engine_times_ms.entry("Exodus".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
-        let outcomes=[clam,q,q2,a,e];
+        let outcomes=[q,q2,a,e];
         for rows in outcomes{for (n,r,cached) in rows{if let Some(job)=jobs.get(n){if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{packages[pi].apks[ai].engines.push(r.clone());if cached{cache_hits+=1;}}}}}}
         for job in &jobs{
             if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{let apk=&mut packages[pi].apks[ai];
-                for name in ENGINES{if !apk.engines.iter().any(|r|r.engine==name){let r=missing(name,if cancel.load(Ordering::Relaxed){"Operación interrumpida"}else{"Motor no disponible o sin resultado"});check_job(gate,job,&r);apk.engines.push(r);}}
+                for name in ENGINES{if !apk.engines.iter().any(|r|r.engine==name){let r=missing(name,if cancel.load(Ordering::Relaxed){"Operación interrumpida"}else{"Motor no disponible o sin resultado"});apk.engines.push(r);}}
             }}
             let _=fs::remove_file(&job.file);
         }
@@ -636,21 +505,6 @@ mod tests{
         assert!(remote_digest(&format!("{sha}  /other.apk"),"/base.apk").is_none());
         assert!(remote_digest(&format!("{sha}  /base.apk\nunexpected"),"/base.apk").is_none());
         assert!(remote_digest("error /base.apk","/base.apk").is_none());
-    }
-    #[test]fn only_unavailable_mandatory_third_party_results_block(){
-        let cancel=AtomicBool::new(false);
-        let gate=Gate::new(true,&cancel);
-        let mut job=Job{package:0,apk:0,file:PathBuf::new(),sha:"sha".into(),size:1,required:true,label:"com.test".into(),cached:vec![]};
-        check_job(&gate,&job,&result("Quark","info","fixture",vec![]));
-        check_job(&gate,&job,&missing("Exodus","fixture"));
-        assert!(!gate.stopped());
-        job.required=false;
-        check_job(&gate,&job,&missing("ClamAV","fixture"));
-        assert!(!gate.stopped());
-        job.required=true;
-        check_job(&gate,&job,&missing("ClamAV","fixture"));
-        assert!(gate.stopped());
-        assert_eq!(gate.reason().unwrap().stage,"apk");
     }
     #[test]fn preserve_compatible_cache_directories(){
         assert_eq!(cache_path(Path::new("root"),"APKiD","rev","sha"),Path::new("root").join("scan-cache-v3/APKiD/rev/sha.json"));
