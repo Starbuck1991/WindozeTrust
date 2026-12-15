@@ -8,6 +8,9 @@ import pathlib
 import sys
 import tempfile
 import urllib.request
+import urllib.parse
+import time
+import re
 import zipfile
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com/Android/all.zip"
@@ -59,6 +62,58 @@ def records(v, kev):
                            "severity":extra.get("severity","Unknown"),"component":package.get("name",""),
                            "kev":any(c in kev for c in aliases)})
     return result
+NVD="https://services.nvd.nist.gov/rest/json/cves/2.0"
+def nvd_metric(cve):
+    for key in ("cvssMetricV40","cvssMetricV31","cvssMetricV30","cvssMetricV2"):
+        metrics=cve.get("metrics",{}).get(key,[])
+        # Prefer NVD/NIST assessment; otherwise retain explicit source.
+        metrics=sorted(metrics,key=lambda m:(m.get("source")!="nvd@nist.gov",m.get("type")!="Primary"))
+        for metric in metrics:
+            data=metric.get("cvssData",{})
+            score=data.get("baseScore")
+            if isinstance(score,(int,float)) and not isinstance(score,bool) and 0<=score<=10:
+                return {"score":score,"severity":data.get("baseSeverity",metric.get("baseSeverity","")),
+                        "version":data.get("version",""),"source":metric.get("source","")}
+    return None
+
+def update_nvd(out):
+    index=0
+    results={}
+    expected=None
+    fetched=0
+    while True:
+        params=urllib.parse.urlencode({"virtualMatchString":"cpe:2.3:o:google:android","resultsPerPage":2000,"startIndex":index})
+        req=urllib.request.Request(NVD+"?"+params,headers={"User-Agent":"WindozeTrust/0.1"})
+        with urllib.request.urlopen(req,timeout=120) as response:
+            payload=response.read(64*1024*1024+1)
+        if len(payload)>64*1024*1024:
+            raise ValueError("NVD page too large")
+        page=json.loads(payload)
+        total=page["totalResults"]
+        rows=page["vulnerabilities"]
+        if expected is None:
+            expected=total
+        if total!=expected or page["startIndex"]!=index or not rows or not 100<=total<=100000:
+            raise ValueError("NVD pagination changed or incomplete")
+        for item in rows:
+            cve=item["cve"]
+            id=cve["id"]
+            if not re.fullmatch(r"CVE-\d{4}-\d{4,}",id):
+                raise ValueError("Invalid NVD ID")
+            if id in results:
+                raise ValueError("Duplicate NVD ID")
+            results[id]={"metric":nvd_metric(cve),"status":cve.get("vulnStatus","")}
+        fetched+=len(rows)
+        if fetched==expected:
+            break
+        if fetched>expected:
+            raise ValueError("NVD page overflow")
+        index=fetched
+        time.sleep(6.5)
+    result={"schema":1,"retrieved_at":dt.datetime.now(dt.timezone.utc).isoformat(),
+            "source":NVD,"scope":"Google Android CPE query; enrichment only","entries":results}
+    pathlib.Path(out).write_text(json.dumps(result,separators=(",",":")),encoding="utf-8")
+
 def main(out):
     with tempfile.TemporaryDirectory() as tmp:
         tmp=pathlib.Path(tmp)
@@ -94,6 +149,10 @@ if __name__=="__main__":
         assert records(fixture,{"CVE-2026-1234"})[0]["kev"]
         fixture["affected"][0]["ranges"][0]["events"][0]["introduced"]="16:2026-01-01"
         assert not records(fixture,set())
+        assert nvd_metric({"metrics":{"cvssMetricV31":[{"source":"nvd@nist.gov","cvssData":{"baseScore":8.8,"version":"3.1","baseSeverity":"HIGH"}}]}})["score"]==8.8
+        assert nvd_metric({}) is None
         print("CVE importer fixtures passed")
+    elif len(sys.argv)==3 and sys.argv[1]=="--nvd":
+        update_nvd(sys.argv[2])
     else:
         main(sys.argv[1])

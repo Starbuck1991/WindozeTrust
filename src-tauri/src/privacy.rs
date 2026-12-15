@@ -234,7 +234,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let started=Instant::now();let tools=Tools::new(root);
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let mut packages=Vec::new();let engines=tools.metadata();
-    let mut names:Vec<_>=system.iter().chain(third.iter().filter(|p|!system.contains(*p))).cloned().collect();
+    let mut names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
     let total=names.len();let network=network_csv(network,&system,&third,&tools.trackers());
     let enabled:Vec<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
     if enabled.is_empty(){return ScanReport{packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}

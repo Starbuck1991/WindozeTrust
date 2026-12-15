@@ -47,3 +47,5 @@ The desktop application has an Updates panel. Initial preparation is explicit an
 
 ## Report and contextual help
 JSON exports the entire report in one click using the native clipboard and a unique UTF-8 file in Downloads (Documents if Downloads cannot be resolved). Both operations are attempted independently; the UI and operation log show their results and file path. Help icons explain every module and observed check. Android vulnerability candidates are derived from public OSV data (Android records, CC BY 4.0, Google/OSV) and CISA KEV, not a proof of exploitable firmware. No device metadata is sent to these feeds. The initial provisioning downloads a pinned application-private CPython 3.11.18 build, eliminating manual Python/Git installation. Quark rules are obtained as a revision-addressed official repository ZIP.
+
+Security v0.5 adds read-only root indicators, encryption, unknown-install AppOps, screen credential type, independent NVD CVSS enrichment and a provisional weighted security score with coverage and mandatory checks. Privacy score remains withheld. All new behavior requires physical-device validation.

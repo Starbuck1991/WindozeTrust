@@ -35,7 +35,7 @@ function Save-State {
 }
 function New-Source { @{last_success=0;last_attempt=0;revision='';error=''} }
 function New-State {
-    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';clam_db='';last_attempt=0;previous=@{};cve_file='';sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);clamav=(New-Source);cve=(New-Source)}}
+    @{schema=1;profile='';engine_dir='';quark_rules='';trackers_file='';clam_db='';last_attempt=0;previous=@{};cve_file='';nvd_file='';sources=@{engines=(New-Source);quark=(New-Source);exodus=(New-Source);clamav=(New-Source);cve=(New-Source);nvd=(New-Source)}}
 }
 # PowerShell 5.1 lacks ConvertFrom-Json -AsHashtable.
 function Convert-Map($value) {
@@ -52,7 +52,7 @@ function New-Slot([string]$Kind) {
 }
 function Full([string]$Relative) {
     if (-not $Relative) { throw 'No active local data' }
-    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|clamav-db|cve\.json))?$' -and
+    if ($Relative -notmatch '^(engines|data)/[a-f0-9]{32}(/(quark-rules|rules|trackers\.json|clamav-db|cve\.json|nvd\.json))?$' -and
         $Relative -notmatch '^engines/[a-f0-9]{32}/quark-rules/rules$') { throw 'Invalid managed relative path' }
     return (Join-Path $Root $Relative)
 }
@@ -137,6 +137,8 @@ if (Test-Path -LiteralPath $statePath) {
 if (-not $state.previous) { $state.previous=@{} }
 if (-not $state.sources.cve) { $state.sources.cve=New-Source }
 if (-not $state.ContainsKey('cve_file')) { $state.cve_file='' }
+if (-not $state.ContainsKey('nvd_file')) { $state.nvd_file='' }
+if (-not $state.sources.nvd) { $state.sources.nvd=New-Source }
 if (-not $Force -and $state.last_attempt -gt ((Now)-86400) -and $state.last_attempt -le (Now)) { Write-Output 'Already checked within 24 hours'; exit 0 }
 if (-not $state.engine_dir -and -not $Prepare) { Write-Output 'Initial preparation requires explicit action'; exit 0 }
 $state.last_attempt=Now
@@ -180,7 +182,7 @@ $active=Full $state.engine_dir
 
 # Each catalog is updated independently. No updater writes into the active catalog.
 # The state file is the atomic publication point.
-foreach ($source in @('quark','exodus','clamav','cve')) {
+foreach ($source in @('quark','exodus','clamav','cve','nvd')) {
     if ($source -eq 'clamav' -and $SkipClamDatabase) { continue }
     # Respect CDN rate limiting even on repeated manual clicks. The failure
     # time is persisted in the state independently of the active database.
@@ -192,7 +194,7 @@ foreach ($source in @('quark','exodus','clamav','cve')) {
     $state.sources[$source].last_attempt=Now
     $candidate=New-Slot 'data'
     $stage=Full $candidate
-    $oldKey=@{quark='quark_rules';exodus='trackers_file';clamav='clam_db';cve='cve_file'}[$source]
+    $oldKey=@{quark='quark_rules';exodus='trackers_file';clamav='clam_db';cve='cve_file';nvd='nvd_file'}[$source]
     $old=$state[$oldKey]
     try {
         switch ($source) {
@@ -217,6 +219,16 @@ foreach ($source in @('quark','exodus','clamav','cve')) {
                 Remove-Item -LiteralPath $validator -Force
                 $revision=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
                 $new="$candidate/trackers.json"
+            }
+            'nvd' {
+                if (-not $CveScript) { throw 'CVE importer missing' }
+                $file=Join-Path $stage 'nvd.json'
+                Invoke-Checked (Join-Path $active 'exodus/Scripts/python.exe') @('-I',$CveScript,'--nvd',$file)
+                if ((Get-Item -LiteralPath $file).Length -gt 67108864) { throw 'NVD catalog too large' }
+                $v=Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($v.schema -ne 1 -or @($v.entries.PSObject.Properties).Count -lt 100) { throw 'NVD catalog validation failed' }
+                $revision=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash.ToLowerInvariant()
+                $new="$candidate/nvd.json"
             }
             'cve' {
                 if (-not $CveScript) { throw 'CVE importer missing' }
@@ -270,7 +282,7 @@ foreach ($source in @('quark','exodus','clamav','cve')) {
 }
 # Preserve current and previous data snapshots, clean only our old unreferenced GUID directories.
 $keep=@()
-foreach ($path in @($state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file)+@($state.previous.Values)) {
+foreach ($path in @($state.quark_rules,$state.trackers_file,$state.clam_db,$state.cve_file,$state.nvd_file)+@($state.previous.Values)) {
     if ($path -match '^data/([a-f0-9]{32})/') { $keep+=$Matches[1] }
 }
 $dataRoot=Join-Path $Root 'data'

@@ -31,6 +31,12 @@ const explanations: Record<string,string> = {
  third_party_local:"Resume coincidencias de ClamAV y Quark en APK de terceros; una alerta no equivale automáticamente a malware confirmado.",
  network_import:"Agrupa conexiones de la captura CSV aportada por aplicación y destino. Las coincidencias de dominio son indicios, no pruebas de exfiltración.",
  user:"Comprueba que se puede identificar el usuario Android activo para atribuir correctamente el inventario.",
+ root:"Comprueba el UID de ADB, binarios su visibles y gestores conocidos sin ejecutar su. No detecta todos los mecanismos de root oculto.",
+ root_indicators:"Busca indicios de privilegios elevados y componentes de gestión de root; no obtiene privilegios ni comprueba rutas inaccesibles.",
+ configuration:"Consulta el cifrado declarado, las autorizaciones AppOps de instalación y la credencial de pantalla. Android puede restringir las respuestas.",
+ encryption:"Comprueba el estado y tipo de cifrado declarado de los datos. No verifica el almacenamiento físico.",
+ unknown_sources:"Identifica aplicaciones con autorización explícita de AppOps para instalar APK. No cubre todos los instaladores privilegiados.",
+ screen_lock:"Identifica el tipo de credencial del usuario activo sin solicitar ni examinar su PIN, patrón o contraseña.",
  cve:"Contrasta la versión y el parche declarado con avisos públicos. La aplicabilidad de una vulnerabilidad necesita confirmación; no se explota el dispositivo.",
 };
 export function TestHelp({id, fallback, label}: {id:string;fallback?:string;label:string}) {

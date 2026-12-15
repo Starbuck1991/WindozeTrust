@@ -26,6 +26,7 @@ pub struct State {
     pub clam_db:String,
     pub last_attempt:i64,
     #[serde(default)] pub cve_file:String,
+    #[serde(default)] pub nvd_file:String,
     pub sources:BTreeMap<String,Source>,
 }
 #[derive(Serialize)]
@@ -66,6 +67,7 @@ fn managed_path(root:&Path,rel:&str)->Option<PathBuf>{
     Some(path)
 }
 pub fn cve_path(root:&Path)->Option<PathBuf>{let s=read(root).ok()?;managed_path(root,&s.cve_file)}
+pub fn nvd_path(root:&Path)->Option<PathBuf>{let s=read(root).ok()?;managed_path(root,&s.nvd_file)}
 pub fn paths(root:&Path)->Paths{
     if let Ok(s)=read(root){
         if let Some(engines)=managed_path(root,&s.engine_dir){

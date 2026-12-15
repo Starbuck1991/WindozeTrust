@@ -11,9 +11,11 @@ enum Status { Pass, Warning, Info, Unknown }
 #[derive(Serialize)]
 struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String> }
 #[derive(Serialize)]
-struct DomainAssessment { score: Option<u8>, verdict: &'static str }
+struct DomainAssessment { score: Option<u8>, verdict: &'static str, coverage: Option<u8>, categories: Vec<CategoryScore>, detail:String }
+#[derive(Serialize)]
+struct CategoryScore { id: &'static str, weight:u8, earned:f64, covered:f64 }
 impl DomainAssessment {
-    fn inconclusive() -> Self { Self { score: None, verdict: "inconclusive" } }
+    fn inconclusive() -> Self { Self { score: None, verdict: "inconclusive", coverage:None,categories:vec![],detail:"Metodología pendiente de validación.".into() } }
 }
 #[derive(Serialize)]
 pub struct Report {
@@ -39,7 +41,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
+    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve"|"root"|"configuration") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])
@@ -149,6 +151,140 @@ fn permission_checks(path:&str,serial:&str,user:&str,known:&BTreeSet<String>)->V
             format!("{} aplicaciones con indicador PRIVILEGED declarado; bloques {}/{}. No implica malware.",data.privileged.len(),data.packages.len(),known.len()),data.privileged.into_iter().collect()),
     ]
 }
+fn root_check(path:&str,serial:&str,known:Option<&BTreeSet<String>>)->Check{
+    let uid=shell(path,serial,&["id","-u"]);
+    // Only read metadata. Never execute su, request root, or access app data.
+    let probe=shell(path,serial,&["sh","-c","'if command -v su >/dev/null 2>&1; then echo SU_ON_PATH; else echo NO_SU_ON_PATH; fi; for p in /system/bin/su /system/xbin/su /sbin/su /vendor/bin/su /debug_ramdisk/su; do if [ -e \"$p\" ]; then echo \"$p\"; fi; done; echo PROBE_END'"]);
+    let mut evidence=Vec::new();
+    if let Ok(ref value)=uid {evidence.push(format!("UID ADB: {value}"));}
+    let uid_num=uid.ok().and_then(|v|v.parse::<u32>().ok());
+    let mut found=uid_num==Some(0);
+    let mut complete=false;
+    if let Ok(ref value)=probe{
+        let lines:Vec<_>=value.lines().collect();
+        complete=lines.last()==Some(&"PROBE_END")&&matches!(lines.first(),Some(&"SU_ON_PATH")|Some(&"NO_SU_ON_PATH"));
+        for line in lines{if line=="SU_ON_PATH"||line.starts_with('/') {found=true;evidence.push(line.into());}}
+    }
+    if let Some(known)=known{
+        for name in ["com.topjohnwu.magisk","eu.chainfire.supersu","com.noshufou.android.su","me.weishu.kernelsu","me.bmax.apatch"]{
+            if known.contains(name){found=true;evidence.push(format!("Gestor de root conocido: {name}"));}
+        }
+    }
+    let status=if found{Status::Warning}else if complete&&uid_num==Some(2000)&&known.is_some(){Status::Pass}else{Status::Unknown};
+    check("root_indicators","root","Indicios de root",status,"UID de ADB, rutas visibles de su y paquetes de gestión conocidos. No ejecuta su. Root oculto, espacios de montaje privados y rutas inaccesibles pueden pasar inadvertidos.",evidence)
+}
+fn encryption_check(obs:&[Observation])->Check{
+    let state=get(obs,"crypto_state");let kind=get(obs,"crypto_type");
+    let status=match (state,kind){
+        (Some("encrypted"),Some("file"|"block"))=>Status::Pass,
+        (Some("unencrypted"|"unsupported"),_)=>Status::Warning,
+        _=>Status::Unknown,
+    };
+    check("encryption","configuration","Cifrado del almacenamiento",status,"Propiedades declaradas de cifrado de datos; no comprueba físicamente el almacenamiento ni el cifrado de tarjetas extraíbles.",vec![format!("ro.crypto.state: {}",state.unwrap_or("sin dato")),format!("ro.crypto.type: {}",kind.unwrap_or("sin dato"))])
+}
+fn parse_appops(raw:&str)->Option<Vec<String>>{
+    if raw=="No operations."||raw=="No operations"{return Some(vec![]);}
+    // Empty/unsupported responses are not proof that no app is authorized.
+    let mut names=BTreeSet::new();
+    for line in raw.lines().map(str::trim).filter(|l|!l.is_empty()){
+        if !line.contains('.')||!line.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'.'||c==b'_'){return None;}
+        names.insert(line.to_owned());
+    }
+    if names.is_empty(){None}else{Some(names.into_iter().collect())}
+}
+fn sources_check(path:&str,serial:&str,user:&str,sdk:Option<&str>)->Check{
+    let sdk=sdk.and_then(|s|s.parse::<u32>().ok());
+    if sdk.is_some_and(|s|s<26){
+        return match shell(path,serial,&["settings","--user",user,"get","secure","install_non_market_apps"]){
+            Ok(v) if v=="0"||v=="1"=>check("unknown_sources","configuration","Instalación desde fuentes desconocidas",if v=="1"{Status::Warning}else{Status::Pass},"Ajuste global anterior a Android 8.",vec![v]),
+            _=>unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas","Ajuste antiguo no disponible.")
+        };
+    }
+    match shell(path,serial,&["cmd","appops","query-op","--user",user,"REQUEST_INSTALL_PACKAGES","allow"]){
+        Ok(raw)=>match parse_appops(&raw){
+            Some(names)=>check("unknown_sources","configuration","Instalación desde fuentes desconocidas",if names.is_empty(){Status::Pass}else{Status::Warning},"AppOps explícitamente permitidas para el usuario activo. No demuestra instalaciones maliciosas; no cubre todos los instaladores privilegiados ni políticas OEM.",names),
+            None=>unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas","Respuesta de AppOps vacía o no reconocida."),
+        },
+        Err(e)=>unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas",e),
+    }
+}
+fn credential(raw:&str,user:&str)->Option<String>{
+    let mut in_user_state=false;let mut selected=false;
+    for line in raw.lines().map(str::trim){
+        if line=="User State:"{in_user_state=true;selected=false;continue;}
+        if !in_user_state{continue;}
+        if line=="Keys in namespace:"||line=="Storage:"{break;}
+        if let Some(id)=line.strip_prefix("User "){
+            selected=id.trim_end_matches(':')==user;continue;
+        }
+        if selected{
+            if let Some(value)=line.strip_prefix("CredentialType:"){
+                let value=value.trim().to_ascii_uppercase();
+                if matches!(value.as_str(),"NONE"|"PIN"|"PATTERN"|"PASSWORD"|"PASSWORD_OR_PIN"){return Some(value);}
+                return None;
+            }
+        }
+    }
+    None
+}
+fn screen_check(path:&str,serial:&str,user:&str)->Check{
+    match shell(path,serial,&["dumpsys","lock_settings"]).ok().and_then(|raw|credential(&raw,user)){
+        Some(v)=>check("screen_lock","configuration","Bloqueo de pantalla",if v=="NONE"{Status::Warning}else{Status::Pass},"Tipo de credencial declarado del usuario activo. No solicita, lee ni comprueba el PIN, patrón o contraseña; no evalúa su robustez.",vec![v]),
+        None=>unknown("screen_lock","configuration","Bloqueo de pantalla","Android no expone un tipo de credencial reconocido; no se infiere que el bloqueo esté desactivado."),
+    }
+}
+fn malware_check(analysis:&privacy::ScanReport,third:Option<&[String]>)->Check{
+    let Some(third)=third else{return unknown("third_party_local","external_malware","Análisis local de aplicaciones de terceros","Inventario de terceros no disponible.");};
+    let mut findings=Vec::new();let mut complete=0usize;
+    for name in third{
+        let Some(p)=analysis.packages.iter().find(|p|&p.package==name&&p.scope=="third_party")else{continue;};
+        let mut ok=p.error.is_none()&&!p.apks.is_empty();
+        for a in &p.apks{
+            if a.error.is_some()||a.sha256.is_none(){ok=false;}
+            for engine in ["ClamAV","Quark"]{
+                match a.engines.iter().find(|e|e.engine==engine){
+                    Some(e) if e.status=="clear"=>{},
+                    Some(e) if e.status=="finding"=>{findings.push(format!("{name} · {engine} · {} · {}",e.detail,e.evidence.join(" | ")));},
+                    _=>ok=false,
+                }
+            }
+        }
+        if ok{complete+=1;}
+    }
+    let status=if !findings.is_empty(){Status::Warning}else if complete==third.len(){Status::Pass}else{Status::Unknown};
+    check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",status,format!("{complete}/{} paquetes con todos los APK y resultados de ambos motores. Las coincidencias requieren revisión y no confirman compromiso. La clasificación Android no prueba que la app se instalara después de la compra.",third.len()),findings)
+}
+fn security_score(checks:&[Check])->DomainAssessment{
+    // Provisional policy: 100 points, unknown tests earn zero and lower coverage.
+    // Warning means evidence of a risk, not proof of compromise.
+    const CATEGORIES:&[(&str,u8,&[(&str,u8)])]=&[
+        ("malware",30,&[("third_party_local",30)]),
+        ("cve",20,&[("cve",20)]),
+        ("integrity",20,&[("boot",5),("lock",4),("verity",2),("selinux",4),("debug",2),("secure",1),("build_type",1),("tags",1)]),
+        ("patch",15,&[("patch_age",15)]),
+        ("root",10,&[("root_indicators",10)]),
+        ("configuration",5,&[("encryption",2),("unknown_sources",1),("screen_lock",2)]),
+    ];
+    let lookup=|id:&str| checks.iter().find(|c|c.domain=="security"&&c.id==id).map(|c|c.status).unwrap_or(Status::Unknown);
+    let mut categories=Vec::new();
+    for &(id,weight,items) in CATEGORIES{
+        let mut earned=0.0;let mut covered=0.0;
+        for &(test,points) in items{
+            match lookup(test){Status::Pass=>{earned+=f64::from(points);covered+=f64::from(points);},Status::Warning=>covered+=f64::from(points),_=>{}}
+        }
+        categories.push(CategoryScore{id,weight,earned,covered});
+    }
+    let covered=categories.iter().map(|c|c.covered).sum::<f64>() as u8;
+    let earned=categories.iter().map(|c|c.earned).sum::<f64>() as u8;
+    let critical=["third_party_local","cve","boot","lock","selinux","root_indicators"];
+    let missing=critical.iter().any(|id|!matches!(lookup(id),Status::Pass|Status::Warning));
+    let warnings=checks.iter().any(|c|c.domain=="security"&&c.status==Status::Warning);
+    let score=if covered>=80&&!missing{Some(earned)}else{None};
+    let verdict=if score==Some(100)&&covered==100&&!warnings{"passed"}else{"inconclusive"};
+    DomainAssessment{score,verdict,coverage:Some(covered),categories,detail:if score.is_none(){
+        "Índice no emitido: cobertura inferior al 80 % o comprobaciones críticas no concluyentes.".into()
+    }else{"Índice provisional de evidencias observadas; no es una probabilidad de seguridad. Las pruebas desconocidas no suman puntos.".into()}}
+}
 fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let Some(version)=version.filter(|s|!s.is_empty()&&s.chars().all(|c|c.is_ascii_digit()||c=='.'))else{return unknown("cve","cve","Vulnerabilidades conocidas","Versión Android no reconocida.");};
     let Some(patch)=patch_level.and_then(|s|NaiveDate::parse_from_str(s,"%Y-%m-%d").ok())else{return unknown("cve","cve","Vulnerabilidades conocidas","Parche declarado no válido.");};
@@ -158,6 +294,8 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     let Some(entries)=data.get("entries").and_then(serde_json::Value::as_array)else{return unknown("cve","cve","Vulnerabilidades conocidas","Base local sin entradas.");};
     let now=Utc::now();let retrieved=data.get("retrieved_at").and_then(|v|v.as_str()).and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok());
     let stale=retrieved.map_or(true,|d|{let age=now.signed_duration_since(d.with_timezone(&Utc)).num_days();age>7||age<0});
+    let nvd=crate::updates::nvd_path(std::path::Path::new(root)).and_then(|p|std::fs::read(p).ok()).filter(|b|b.len()<=64*1024*1024).and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
+    let nvd_entries=nvd.as_ref().and_then(|v|v.get("entries")).and_then(|v|v.as_object());
     let major=version.split('.').next().unwrap_or(version);
     let mut exact=0usize;let mut variants=0usize;let mut findings=BTreeSet::new();
     for row in entries{
@@ -172,11 +310,16 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
         let cves=row.get("cves").and_then(|v|v.as_array()).map(|v|v.iter().filter_map(|x|x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default();
         let sev=row.get("severity").and_then(|v|v.as_str()).unwrap_or("Unknown");
         let component=row.get("component").and_then(|v|v.as_str()).unwrap_or("");
-        findings.insert(format!("{id} {cves} · {sev} · {component} · rama {branch} · parche {fixed}{}{}",if row.get("kev").and_then(|v|v.as_bool())==Some(true){" · CISA KEV"}else{""},if variant{" · variante sin confirmar"}else{""}));
+        let metrics=row.get("cves").and_then(|v|v.as_array()).map(|ids|ids.iter().filter_map(|id|{
+            let id=id.as_str()?;let record=nvd_entries?.get(id)?;let metric=record.get("metric")?;
+            Some(format!("{id}: CVSS {} {} ({})",metric.get("version")?.as_str()?,metric.get("score")?.as_f64()?,metric.get("source")?.as_str()?))
+        }).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+        findings.insert(format!("{id} {cves} · {sev} · {component} · rama {branch} · parche {fixed}{}{}",if row.get("kev").and_then(|v|v.as_bool())==Some(true){" · CISA KEV"}else{""},if variant{" · variante sin confirmar"}else{""})+if metrics.is_empty(){""}else{" · "}+&metrics);
     }
-    let status=if !findings.is_empty(){Status::Warning}else{Status::Unknown};
+    let status=if !findings.is_empty(){Status::Warning}else if exact>0&&!stale&&patch<=now.date_naive()&&variants==0{Status::Pass}else{Status::Unknown};
     let detail=format!("{} avisos candidatos; {} registros de rama base, {} de variantes. Catálogo {}. Se comparan fechas y ramas Android, no se verifica código, revisiones QPR, hardware ni correcciones adicionales del fabricante. No es una lista exhaustiva.",findings.len(),exact,variants,if stale{"desactualizado o fecha no válida"}else{"consultado recientemente"});
     let mut evidence:Vec<_>=findings.into_iter().collect();evidence.push(format!("Fuente: {}",data.get("sources").unwrap_or(&serde_json::Value::Null)));
+    let detail=format!("{detail} NVD: {} (solo enriquecimiento; no determina aplicabilidad).",if nvd_entries.is_some(){"catálogo local disponible"}else{"no disponible"});
     check("cve","cve","Vulnerabilidades conocidas",status,detail,evidence)
 }
 pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(String))->Result<Report,String>{
@@ -194,6 +337,9 @@ pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(St
         ("secure","ADB seguro","ro.adb.secure"),
         ("build_type","Tipo de compilación","ro.build.type"),
         ("tags","Etiquetas de compilación","ro.build.tags"),
+        ("sdk","Nivel de API","ro.build.version.sdk"),
+        ("crypto_state","Estado de cifrado","ro.crypto.state"),
+        ("crypto_type","Tipo de cifrado","ro.crypto.type"),
     ];
     let mut observations:Vec<_>=properties.iter().map(|(id,label,key)|observe(path,serial,id,label,&["getprop",key])).collect();
     observations.push(observe(path,serial,"selinux","SELinux",&["getenforce"]));
@@ -209,10 +355,13 @@ pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(St
         patch(get(&observations,"patch"),Utc::now().date_naive()),
     ];
     checks.push(cve_check(analyzers,get(&observations,"android"),get(&observations,"patch")));
+    checks.push(encryption_check(&observations));
     let mut inventory_errors=Vec::new();
     let user=shell(path,serial,&["am","get-current-user"]).ok().filter(|s|s.parse::<u32>().is_ok());
     let mut system_packages=None;let mut third_party_packages=None;
     if let Some(user)=user.as_deref(){
+        checks.push(sources_check(path,serial,user,get(&observations,"sdk")));
+        checks.push(screen_check(path,serial,user));
         system_packages=packages(path,serial,user,"-s").map_err(|e|inventory_errors.push(format!("Sistema: {e}"))).ok();
         third_party_packages=packages(path,serial,user,"-3").map_err(|e|inventory_errors.push(format!("Terceros: {e}"))).ok();
         for (key,title,review) in [
@@ -242,17 +391,43 @@ pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(St
             None=>unknown(id,"inventory",title,"Inventario no disponible."),
         });
     }
+    let known=match (&system_packages,&third_party_packages){(Some(a),Some(b))=>Some(a.iter().chain(b).cloned().collect::<BTreeSet<_>>()),_=>None};
+    checks.push(root_check(path,serial,known.as_ref()));
+    if user.is_none(){checks.push(unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas","Usuario activo desconocido."));checks.push(unknown("screen_lock","configuration","Bloqueo de pantalla","Usuario activo desconocido."));}
     let analysis=privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,network,progress);
     let engine_findings=analysis.packages.iter().filter(|p|p.scope=="system").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
     checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
-    let external=analysis.packages.iter().filter(|p|p.scope=="third_party").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding"&&(e.engine=="ClamAV"||e.engine=="Quark")).map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
-    checks.push(check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",if external.is_empty(){Status::Unknown}else{Status::Warning},"Resultados por paquete en el informe. La marca de terceros no demuestra que la instalación sea posterior a la compra.",external));
+    checks.push(malware_check(&analysis,third_party_packages.as_deref()));
     checks.push(check("network_import","network","Conexiones PCAPdroid",if analysis.network.status=="finding"{Status::Warning}else if analysis.network.status=="info"{Status::Info}else{Status::Unknown},analysis.network.detail.clone(),vec![]));
-    Ok(Report{methodology:"local-privacy-v0.4",observations,system_packages,third_party_packages,inventory_errors,checks,security:DomainAssessment::inconclusive(),privacy:DomainAssessment::inconclusive(),analysis})
+    let security=security_score(&checks);
+    Ok(Report{methodology:"security-evidence-v0.5",observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy:DomainAssessment::inconclusive(),analysis})
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn credential_is_user_scoped(){
+        let data="User State:\n User 0\n CredentialType: NONE\n User 10\n CredentialType: PIN\nKeys in namespace:\n";
+        assert_eq!(credential(data,"0").as_deref(),Some("NONE"));
+        assert_eq!(credential(data,"10").as_deref(),Some("PIN"));
+        assert_eq!(credential(data,"11"),None);
+    }
+    #[test]fn appops_requires_recognized_output(){
+        assert_eq!(parse_appops("No operations."),Some(vec![]));
+        assert_eq!(parse_appops("com.test.app").unwrap(),vec!["com.test.app"]);
+        assert!(parse_appops("").is_none());
+        assert!(parse_appops("Error: unknown operation").is_none());
+    }
+    #[test]fn score_missing_never_passes(){
+        let a=security_score(&[]);assert_eq!(a.score,None);assert_eq!(a.coverage,Some(0));
+        assert_eq!(a.verdict,"inconclusive");
+    }
+    #[test]fn score_complete_and_warning(){
+        let ids=[("third_party_local","external_malware"),("cve","cve"),("boot","integrity"),("lock","integrity"),("verity","integrity"),("selinux","integrity"),("debug","integrity"),("secure","integrity"),("build_type","integrity"),("tags","integrity"),("patch_age","patch"),("root_indicators","root"),("encryption","configuration"),("unknown_sources","configuration"),("screen_lock","configuration")];
+        let mut checks:Vec<_>=ids.iter().map(|&(id,module)|check(id,module,id,Status::Pass,"fixture",vec![])).collect();
+        let a=security_score(&checks);assert_eq!(a.score,Some(100));assert_eq!(a.coverage,Some(100));
+        checks[0].status=Status::Warning;let a=security_score(&checks);assert_eq!(a.score,Some(70));assert_eq!(a.verdict,"inconclusive");
+        checks[0].status=Status::Unknown;assert_eq!(security_score(&checks).score,None);
+    }
     #[test]fn patch_dates(){
         let today=NaiveDate::from_ymd_opt(2026,12,15).unwrap();
         assert_eq!(patch(Some("2026-12-01"),today).status,Status::Pass);
