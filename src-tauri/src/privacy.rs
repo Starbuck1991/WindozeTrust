@@ -1,5 +1,6 @@
 use crate::adb;
-use serde::Serialize;
+use serde::{Serialize,Deserialize};
+use std::sync::atomic::{AtomicBool,Ordering};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,BufReader},path::{Path,PathBuf},time::{Duration,Instant},net::IpAddr};
@@ -9,7 +10,7 @@ const MAX_PACKAGE:u64=1024*1024*1024;
 const MAX_JSON:u64=16*1024*1024;
 const ENGINES:[&str;4]=["ClamAV","Quark","APKiD","Exodus"];
 
-#[derive(Serialize)]
+#[derive(Serialize,Clone)]
 pub struct EngineResult { pub engine:&'static str, pub status:&'static str, pub detail:String, pub evidence:Vec<String> }
 #[derive(Serialize)]
 pub struct ApkResult { pub remote_path:String,pub sha256:Option<String>,pub bytes:Option<u64>,pub error:Option<String>,pub engines:Vec<EngineResult> }
@@ -20,7 +21,7 @@ pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connect
 #[derive(Serialize)]
 pub struct Destination { pub uid:Option<i32>,pub host_evidence:Vec<String>,pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
 #[derive(Serialize)]
-pub struct ScanReport { pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
+pub struct ScanReport { pub cancelled:bool,pub cache_hits:usize,pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
 fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{engine,status,detail:detail.into(),evidence}}
 fn missing(engine:&'static str,detail:impl Into<String>)->EngineResult{result(engine,"unknown",detail,vec![])}
 fn utf8(p:&Path)->Result<&str,String>{p.to_str().ok_or("Ruta local no válida".into())}
@@ -105,66 +106,149 @@ impl Tools {
             }
         }).collect()
     }
-    fn scan(&self,name:&'static str,apk:&Path,work:&Path)->EngineResult{
-        if !self.ready(name){return missing(name,"Motor o base de reglas no disponible.");}
-        match self.scan_inner(name,apk,work){
-            Ok(r)=>r,Err(e)=>missing(name,short(&e)),
-        }
+    fn python_for(&self,name:&str)->PathBuf{
+        match name{"Quark"=>self.paths.engines.join("quark/Scripts/python.exe"),"APKiD"=>self.paths.engines.join("apkid/Scripts/python.exe"),_=>self.python()}
     }
-    fn scan_inner(&self,name:&'static str,apk:&Path,work:&Path)->Result<EngineResult,String>{
-        let file=utf8(apk)?;
+    fn fingerprint(&self,name:&str)->Option<String>{
+        let mut h=Sha256::new();
+        h.update(b"WT-cache-v3");
+        h.update(name.as_bytes());
+        // Managed engine slots are immutable; include slot and the actual
+        // signature bytes, so a rules change invalidates only its own engine.
+        h.update(self.paths.engines.to_string_lossy().as_bytes());
+        h.update(include_bytes!("analyzer_worker.py"));
         match name{
-            "ClamAV"=>{
-                let db=self.db();let (code,out,err)=run_engine(&self.clam(),&["--database",utf8(&db)?,"--official-db-only=yes","--fail-if-cvd-older-than=7","--alert-exceeds-max=yes","--alert-encrypted=yes","--max-filesize=512M","--max-scansize=1024M","--no-summary",file],180)?;
-                let findings:Vec<_>=out.lines().filter(|s|s.ends_with(" FOUND")).map(short).collect();
-                if code==1&&!findings.is_empty(){let limited=findings.iter().any(|s|s.contains("Heuristics.Limits")||s.contains("Heuristics.Encrypted"));return Ok(result(name,if limited{"unknown"}else{"finding"},"Coincidencia de firma o alerta del motor; confirmar su naturaleza.",findings));}
-                if code==0&&out.lines().any(|s|s.ends_with(": OK"))&&!err.to_ascii_lowercase().contains("error"){
-                    return Ok(result(name,"clear","Sin coincidencias en las firmas oficiales disponibles.",vec![]));
-                }
-                Err(format!("ClamAV código {code}: {} {}",short(&out),short(&err)))
-            }
-            "Quark"=>{
-                let output=work.join("quark.json");let _=fs::remove_file(&output);
-                let rules=self.rules();let (code,_,err)=run_engine(&self.quark(),&["-a",file,"-r",utf8(&rules)?,"-o",utf8(&output)?],180)?;
-                if code!=0{return Err(format!("Quark código {code}: {err}"));}
-                let v=json_file(&output)?;let crimes=arr(&v,"crimes")?;
-                if crimes.is_empty(){return Err("Quark no informó reglas evaluadas; cobertura no demostrada.".into());}
-                let mut findings=Vec::new();for c in crimes{
-                    let confidence=c.get("confidence").and_then(Value::as_str).ok_or("Confianza Quark no reconocida")?;
-                    if confidence=="100%"||confidence=="80%"{findings.push(short(&format!("{} · {} · {}",confidence,c.get("rule").and_then(Value::as_str).unwrap_or("?"),c.get("crime").and_then(Value::as_str).unwrap_or("?"))));}
-                }
-                Ok(result(name,if findings.is_empty(){"clear"}else{"finding"},format!("{} reglas informadas; coincidencias de 80–100 % de confianza: {}. La confianza de Quark no es probabilidad de malware.",crimes.len(),findings.len()),findings))
-            }
-            "APKiD"=>{
-                let (code,out,err)=run_engine(&self.apkid(),&["-j",file],120)?;if code!=0{return Err(format!("APKiD código {code}: {err}"));}
-                let v:Value=serde_json::from_str(&out).map_err(|e|e.to_string())?;
-                let rows=arr(&v,"files")?;let mut evidence=Vec::new();
-                for f in rows{if let Some(matches)=f.get("matches").and_then(Value::as_object){for (kind,values) in matches{
-                    evidence.push(short(&format!("{} · {}: {}",f.get("filename").and_then(Value::as_str).unwrap_or("APK"),kind,values)));
-                }}}
-                Ok(result(name,"info","Indicadores de compilación, empaquetado y ofuscación; no son veredicto de malware.",evidence))
-            }
-            "Exodus"=>{
-                let script=work.join("exodus_local.py");fs::write(&script,include_str!("exodus_local.py")).map_err(|e|e.to_string())?;
-                let output=work.join("exodus.json");let _=fs::remove_file(&output);
-                let trackers=self.trackers();
-                let (code,_,err)=run_engine(&self.python(),&["-I",utf8(&script)?,file,utf8(&trackers)?,utf8(&output)?],120)?;
-                if code!=0{return Err(format!("Exodus código {code}: {err}"));}
-                let v=json_file(&output)?;let trackers=arr(&v,"trackers")?;
-                let mut evidence=Vec::new();for t in trackers{evidence.push(short(&format!("Rastreador {} · {}",t.get("id").unwrap_or(&Value::Null),t.get("name").and_then(Value::as_str).unwrap_or("?"))));}
-                for c in arr(&v,"certificate_sha256")?{if let Some(s)=c.as_str(){evidence.push(format!("Certificado declarado SHA-256: {s}"));}}
-                for p in arr(&v,"permissions")?{if let Some(s)=p.as_str(){evidence.push(format!("Permiso solicitado: {s}"));}}
-                Ok(result(name,if trackers.is_empty(){"info"}else{"finding"},format!("{} firmas de rastreadores coincidentes. Su presencia no prueba que se ejecuten ni que envíen datos. Certificados extraídos, no verificados.",trackers.len()),evidence))
-            }
-            _=>Err("Motor desconocido".into())
+            "ClamAV"=>{h.update(hash(&self.clam()).ok()?.as_bytes());let mut paths=fs::read_dir(self.db()).ok()?.filter_map(|e|e.ok().map(|e|e.path())).filter(|p|p.extension().and_then(|x|x.to_str()).is_some_and(|x|matches!(x,"cvd"|"cld"|"cud"))).collect::<Vec<_>>();paths.sort();if paths.is_empty(){return None;}for p in paths{h.update(p.file_name()?.to_string_lossy().as_bytes());h.update(hash(&p).ok()?.as_bytes());}},
+            "Quark"=>{let mut paths=fs::read_dir(self.rules()).ok()?.filter_map(|e|e.ok().map(|e|e.path())).filter(|p|p.extension().is_some_and(|x|x=="json")).collect::<Vec<_>>();paths.sort();if paths.is_empty(){return None;}for p in paths{h.update(p.file_name()?.to_string_lossy().as_bytes());h.update(hash(&p).ok()?.as_bytes());}},
+            "APKiD"=>{h.update(hash(&self.apkid()).ok()?.as_bytes());},
+            "Exodus"=>{h.update(hash(&self.trackers()).ok()?.as_bytes());h.update(include_bytes!("exodus_local.py"));},
+            _=>return None,
         }
+        Some(format!("{:x}",h.finalize()))
     }
 }
-fn acquire(adb_path:&str,serial:&str,remote:&str,local:&Path,remaining:u64)->Result<(u64,String),String>{
+fn parse_worker(name:&'static str,output:&Path)->Result<EngineResult,String>{
+    let v=json_file(output)?;
+    match name{
+        "Quark"=>{
+            let crimes=arr(&v,"crimes")?;
+            if crimes.is_empty(){return Err("Quark no informó reglas evaluadas; cobertura no demostrada.".into());}
+            let mut findings=Vec::new();
+            for c in crimes{
+                let confidence=c.get("confidence").and_then(Value::as_str).ok_or("Confianza Quark no reconocida")?;
+                if !matches!(confidence,"0%"|"20%"|"40%"|"60%"|"80%"|"100%"){return Err("Confianza Quark no reconocida".into());}
+                if confidence=="100%"||confidence=="80%"{findings.push(short(&format!("{} · {} · {}",confidence,c.get("rule").and_then(Value::as_str).unwrap_or("?"),c.get("crime").and_then(Value::as_str).unwrap_or("?"))));}
+            }
+            Ok(result(name,if findings.is_empty(){"clear"}else{"finding"},format!("{} reglas informadas; coincidencias de 80–100 %: {}. La confianza de Quark no es probabilidad de malware.",crimes.len(),findings.len()),findings))
+        },
+        "APKiD"=>{
+            let mut evidence=Vec::new();
+            for f in arr(&v,"files")?{if let Some(matches)=f.get("matches").and_then(Value::as_object){for (kind,values) in matches{evidence.push(short(&format!("{} · {}: {}",f.get("filename").and_then(Value::as_str).unwrap_or("APK"),kind,values)));}}}
+            Ok(result(name,"info","Indicadores de compilación, empaquetado y ofuscación; no son veredicto de malware.",evidence))
+        },
+        "Exodus"=>{
+            let trackers=arr(&v,"trackers")?;let mut evidence=Vec::new();
+            for t in trackers{evidence.push(short(&format!("Rastreador {} · {}",t.get("id").unwrap_or(&Value::Null),t.get("name").and_then(Value::as_str).unwrap_or("?"))));}
+            for c in arr(&v,"certificate_sha256")?{if let Some(s)=c.as_str(){evidence.push(format!("Certificado declarado SHA-256: {s}"));}}
+            for p in arr(&v,"permissions")?{if let Some(s)=p.as_str(){evidence.push(format!("Permiso solicitado: {s}"));}}
+            Ok(result(name,if trackers.is_empty(){"info"}else{"finding"},format!("{} firmas de rastreadores coincidentes. Su presencia no prueba que se ejecuten ni que envíen datos. Certificados extraídos, no verificados.",trackers.len()),evidence))
+        },
+        _=>Err("Motor desconocido".into())
+    }
+}
+#[derive(Deserialize)]
+struct Cached{status:String,detail:String,evidence:Vec<String>}
+fn cache_path(root:&Path,engine:&str,rev:&str,sha:&str)->PathBuf{root.join("scan-cache-v3").join(engine).join(rev).join(format!("{sha}.json"))}
+fn read_cache(root:&Path,engine:&'static str,rev:Option<&str>,sha:&str)->Option<EngineResult>{
+    let p=cache_path(root,engine,rev?,sha);
+    if fs::metadata(&p).ok()?.len()>1024*1024{return None;}
+    let c:Cached=serde_json::from_slice(&fs::read(p).ok()?).ok()?;
+    let status=match c.status.as_str(){"clear"=>"clear","finding"=>"finding","info"=>"info",_=>return None};
+    Some(result(engine,status,c.detail,c.evidence))
+}
+fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
+    if !matches!(r.status,"clear"|"finding"|"info"){return;}
+    let Some(rev)=rev else{return;};let p=cache_path(root,r.engine,rev,sha);
+    let Some(dir)=p.parent()else{return;};if fs::create_dir_all(dir).is_err(){return;}
+    let Ok(data)=serde_json::to_vec(r)else{return;};if data.len()>1024*1024{return;}
+    use std::io::Write;
+    if let Ok(mut f)=tempfile::NamedTempFile::new_in(dir){if f.write_all(&data).is_ok(){let _=f.persist(&p);}}
+}
+struct Job{package:usize,apk:usize,file:PathBuf,sha:String}
+type Outcomes=Vec<(usize,EngineResult,bool)>;
+fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path,script:&Path,helper:&Path,rev:Option<&str>,worker:&mut Option<crate::scan_worker::Worker>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
+    let mut outcomes=Vec::new();
+    let config=match name{"Quark"=>tools.rules(),"Exodus"=>tools.trackers(),_=>work.to_path_buf()};
+    let exe=tools.python_for(name);
+    let seconds=match name{"Quark"=>30,"APKiD"=>20,_=>20};
+    for (n,j) in jobs.iter().enumerate(){
+        if cancel.load(Ordering::Relaxed){break;}
+        if let Some(r)=read_cache(root,name,rev,&j.sha){outcomes.push((n,r,true));continue;}
+        progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} del lote",n+1,jobs.len()));
+        let output=work.join(format!("{name}-{n}.json"));let _=fs::remove_file(&output);
+        if worker.is_none(){*worker=crate::scan_worker::Worker::new(&exe,script,name,&config,helper).ok();}
+        let r=match worker.as_mut(){
+            Some(w)=>match w.scan(&j.file,&output,Duration::from_secs(seconds),cancel){
+                Ok(())=>parse_worker(name,&output).unwrap_or_else(|e|missing(name,e)),
+                Err(e)=>{*worker=None;missing(name,e)}
+            },
+            None=>missing(name,"No se pudo iniciar el trabajador del motor.")
+        };
+        let _=fs::remove_file(&output);
+        write_cache(root,rev,&j.sha,&r);
+        outcomes.push((n,r,false));
+    }
+    outcomes
+}
+fn clam_batch(tools:&Tools,jobs:&[Job],root:&Path,work:&Path,rev:Option<&str>,validated:&mut bool,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
+    let mut outcomes=Vec::new();
+    let mut pending=Vec::new();let mut hits=Vec::new();
+    for (n,j) in jobs.iter().enumerate(){
+        if let Some(r)=read_cache(root,"ClamAV",rev,&j.sha){hits.push((n,r,true));}else{pending.push(n);}
+    }
+    if pending.is_empty()&&*validated{return hits;}
+    if cancel.load(Ordering::Relaxed){return outcomes;}
+    let probe=work.join("wt-freshness-probe.txt");
+    let list=work.join("clamav-files.txt");
+    let Ok(probe_str)=utf8(&probe)else{return outcomes;};
+    let Ok(list_str)=utf8(&list)else{return outcomes;};
+    let Ok(exe)=utf8(&tools.clam()).map(str::to_owned)else{return outcomes;};
+    let db=tools.db();let Ok(db_str)=utf8(&db)else{return outcomes;};
+    if fs::write(&probe,b"WindozeTrust benign signature freshness validation").is_err(){return outcomes;}
+    let mut names=vec![probe_str.to_owned()];
+    for &n in &pending{let Ok(f)=utf8(&jobs[n].file)else{return outcomes;};if f.contains('\n')||f.contains('\r'){return outcomes;}names.push(f.to_owned());}
+    if fs::write(&list,names.join("\n")+"\n").is_err(){return outcomes;}
+    progress(format!("Paquetes {done}/{total} · ClamAV: {} APK en un lote, cargando firmas una vez",pending.len()));
+    let response=adb::capture_cancel(&exe,&["--database",db_str,"--official-db-only=yes","--fail-if-cvd-older-than=7","--alert-exceeds-max=yes","--alert-encrypted=yes","--max-filesize=512M","--max-scansize=1024M","--max-scantime=20000","--no-summary","--file-list",list_str],Duration::from_secs((30+pending.len() as u64*22).min(600)),Some(cancel));
+    let (code,out,err)=match response{Ok(v)=>v,Err(e)=>{for n in pending{outcomes.push((n,missing("ClamAV",e.clone()),false));}for (n,_,_) in hits{outcomes.push((n,missing("ClamAV","No se validó la vigencia de las firmas."),false));}return outcomes;}};
+    // Unique local filenames avoid ambiguous matching across APK paths.
+    let mut lines:BTreeMap<String,Vec<String>>=BTreeMap::new();
+    for line in out.lines(){
+        let Some((path,message))=line.rsplit_once(": ")else{continue;};
+        let name=path.rsplit(['\\','/']).next().unwrap_or(path).to_owned();
+        lines.entry(name).or_default().push(message.to_owned());
+    }
+    let healthy=matches!(code,0|1)&&!err.to_ascii_lowercase().contains("error")&&lines.get("wt-freshness-probe.txt").is_some_and(|v|v.len()==1&&v[0]=="OK");
+    *validated=healthy;
+    for (n,r,_) in hits{outcomes.push(if healthy{(n,r,true)}else{(n,missing("ClamAV","No se validó la vigencia de las firmas."),false)});}
+    for n in pending{
+        let file=jobs[n].file.file_name().and_then(|s|s.to_str()).unwrap_or("");
+        let rows=lines.get(file);
+        let findings:Vec<_>=rows.into_iter().flatten().filter(|s|s.ends_with(" FOUND")).map(|s|short(s)).collect();
+        let r=if !findings.is_empty(){let limited=findings.iter().any(|s|s.contains("Heuristics.Limits")||s.contains("Heuristics.Encrypted"));result("ClamAV",if limited{"unknown"}else{"finding"},"Coincidencia o alerta del motor; confirmar su naturaleza.",findings)}
+            else if healthy&&rows.is_some_and(|v|v.len()==1&&v[0]=="OK"){result("ClamAV","clear","Sin coincidencias en las firmas oficiales disponibles.",vec![])}
+            else{missing("ClamAV",format!("Sin resultado verificable (código {code}): {}",short(&err)))};
+        if healthy{write_cache(root,rev,&jobs[n].sha,&r);}
+        outcomes.push((n,r,false));
+    }
+    outcomes
+}
+
+fn acquire(adb_path:&str,serial:&str,remote:&str,local:&Path,remaining:u64,cancel:&AtomicBool)->Result<(u64,String),String>{
     let size=shell(adb_path,serial,&["stat","-c","%s",remote])?.parse::<u64>().map_err(|_|"Tamaño remoto no verificable")?;
     if size==0||size>MAX_APK||size>remaining{return Err("Tamaño APK fuera de límites de adquisición".into());}
     let program=if adb_path.is_empty(){"adb"}else{adb_path};
-    let (code,_,err)=adb::capture(program,&["-s",serial,"pull",remote,utf8(local)?],Duration::from_secs(180))?;
+    let (code,_,err)=adb::capture_cancel(program,&["-s",serial,"pull",remote,utf8(local)?],Duration::from_secs(45),Some(cancel))?;
     if code!=0{return Err(format!("ADB pull: {err}"));}
     if fs::metadata(local).map_err(|e|e.to_string())?.len()!=size{return Err("Tamaño del APK cambiado durante la adquisición".into());}
     Ok((size,hash(local)?))
@@ -257,52 +341,69 @@ pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String
     result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
     result
 }
-pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,progress:&dyn Fn(String))->ScanReport{
-    let started=Instant::now();let tools=Tools::new(root);
+pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:NetworkResult,progress:&(dyn Fn(String)+Sync),cancel:&AtomicBool)->ScanReport{
+    let started=Instant::now();let tools=Tools::new(root);let root=Path::new(root);
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
-    let mut packages=Vec::new();let engines=tools.metadata();
-    let mut names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
+    let mut packages=Vec::new();let engines=tools.metadata();let mut cache_hits=0;
+    let names:Vec<_>=third.iter().filter(|p|!system.contains(*p)).chain(system.iter()).cloned().collect();
     let total=names.len();
-    let enabled:Vec<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
-    if enabled.is_empty(){return ScanReport{packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
-    let installers=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
-    for (n,p) in names.drain(..).enumerate(){
-        if started.elapsed()>Duration::from_secs(1800){break;}
-        progress(format!("Paquete {}/{}: {} · localizando APK",n+1,total,p));
-        let mut item=PackageResult{scope:scope(&p,&system,&third),installer:installers.get(&p).cloned(),package:p,origin_hint:"unknown",apks:vec![],error:None};
-        let paths=shell(adb_path,serial,&["pm","path","--user",user,&item.package]).and_then(|s|parse_paths(&s));
-        match (paths,tempfile::Builder::new().prefix("windozetrust-").tempdir()){
-            (Ok(paths),Ok(tmp))=>{
-                item.origin_hint=origin_hint(&paths,item.scope);
-                let mut remaining=MAX_PACKAGE;
-                let splits=paths.len();
-                for (i,remote) in paths.into_iter().enumerate(){
-                    progress(format!("Paquete {}/{}: {} · APK {}/{} · copiando y verificando",n+1,total,item.package,i+1,splits));
-                    let local=tmp.path().join(format!("{i}.apk"));
-                    let mut record=ApkResult{remote_path:remote,sha256:None,bytes:None,error:None,engines:vec![]};
-                    if started.elapsed()>Duration::from_secs(1800){record.error=Some("Límite global de duración alcanzado".into());}
-                    else{match acquire(adb_path,serial,&record.remote_path,&local,remaining){
-                        Ok((size,h))=>{remaining-=size;record.bytes=Some(size);record.sha256=Some(h);
-                            for name in ENGINES{
-                                progress(format!("Paquete {}/{}: {} · APK {}/{} · {}",n+1,total,item.package,i+1,splits,name));
-                                record.engines.push(if !enabled.contains(&name){missing(name,"Motor no validado en esta ejecución.")}
-                                else if started.elapsed()>Duration::from_secs(1800){missing(name,"Límite global de duración alcanzado.")}
-                                else{tools.scan(name,&local,tmp.path())});
-                                if let Some(result)=record.engines.last(){progress(format!("Paquete {}/{}: {} · APK {}/{} · {}: {}",n+1,total,item.package,i+1,splits,name,result.status));}
+    let enabled:BTreeSet<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
+    if enabled.is_empty(){return ScanReport{cancelled:cancel.load(Ordering::Relaxed),cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
+    let installer=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
+    let work=match tempfile::Builder::new().prefix("windozetrust-batch-").tempdir(){Ok(t)=>t,Err(_)=>return ScanReport{cancelled:false,cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total}};
+    let script=work.path().join("analyzer_worker.py");let helper=work.path().join("exodus_local.py");
+    let worker_ready=fs::write(&script,include_str!("analyzer_worker.py")).and_then(|_|fs::write(&helper,include_str!("exodus_local.py"))).is_ok();
+    progress(format!("Paquetes 0/{total} · verificando versiones y firmas para la caché"));
+    let revs:BTreeMap<_,_>=ENGINES.iter().map(|&name|(name,if enabled.contains(name){tools.fingerprint(name)}else{None})).collect();
+    let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
+    let mut quark=None;let mut apkid=None;let mut exodus=None;let mut clam_validated=false;
+    let mut cursor=0;
+    while cursor<total&&!cancel.load(Ordering::Relaxed){
+        let first=cursor;
+        let mut jobs=Vec::new();let mut batch_bytes=0u64;
+        // Bound local staging by APK count, disk use, and package size.
+        while cursor<total&&jobs.len()<48&&cursor-first<48&&batch_bytes<3*1024*1024*1024&&!cancel.load(Ordering::Relaxed){
+            let name=&names[cursor];
+            progress(format!("Paquetes {first}/{total} · preparando {} ({}/{})",name,cursor+1,total));
+            let mut item=PackageResult{package:name.clone(),scope:scope(name,&system,&third),installer:installer.get(name).cloned(),origin_hint:"unknown",apks:vec![],error:None};
+            match shell(adb_path,serial,&["pm","path","--user",user,name]).and_then(|s|parse_paths(&s)){
+                Ok(paths)=>{
+                    item.origin_hint=origin_hint(&paths,item.scope);
+                    let mut remaining=MAX_PACKAGE;
+                    for (i,remote) in paths.into_iter().enumerate(){
+                        let file=work.path().join(format!("wt-{cursor}-{i}.apk"));
+                        let mut record=ApkResult{remote_path:remote,sha256:None,bytes:None,error:None,engines:vec![]};
+                        if cancel.load(Ordering::Relaxed){record.error=Some("Operación cancelada".into());}
+                        else{
+                            match acquire(adb_path,serial,&record.remote_path,&file,remaining,cancel){
+                                Ok((size,sha))=>{remaining-=size;batch_bytes+=size;record.bytes=Some(size);record.sha256=Some(sha.clone());jobs.push(Job{package:packages.len(),apk:item.apks.len(),file,sha});},
+                                Err(e)=>{record.error=Some(e);let _=fs::remove_file(&file);}
                             }
-                        },
-                        Err(e)=>record.error=Some(e),
-                    }}
-                    let _=fs::remove_file(&local);item.apks.push(record);
-                }
-            },
-            (Err(e),_)=>item.error=Some(e),
-            (_,Err(e))=>item.error=Some(e.to_string()),
+                        }
+                        item.apks.push(record);
+                    }
+                },
+                Err(e)=>item.error=Some(e)
+            }
+            packages.push(item);cursor+=1;
         }
-        packages.push(item);
+        let outcomes=std::thread::scope(|s|{
+            let clam=s.spawn(||if enabled.contains("ClamAV"){clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}else{vec![]});
+            let q=s.spawn(||if worker_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs,root,work.path(),&script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total)}else{vec![]});
+            let a=s.spawn(||if worker_ready&&enabled.contains("APKiD"){python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total)}else{vec![]});
+            let e=s.spawn(||if worker_ready&&enabled.contains("Exodus"){python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total)}else{vec![]});
+            [clam.join().unwrap_or_default(),q.join().unwrap_or_default(),a.join().unwrap_or_default(),e.join().unwrap_or_default()]
+        });
+        for rows in outcomes{for (n,r,cached) in rows{if let Some(job)=jobs.get(n){packages[job.package].apks[job.apk].engines.push(r);if cached{cache_hits+=1;}}}}
+        for job in &jobs{
+            let apk=&mut packages[job.package].apks[job.apk];
+            for name in ENGINES{if !apk.engines.iter().any(|r|r.engine==name){apk.engines.push(missing(name,if cancel.load(Ordering::Relaxed){"Operación cancelada"}else{"Motor no disponible o sin resultado"}));}}
+            let _=fs::remove_file(&job.file);
+        }
+        progress(format!("Paquetes {cursor}/{total} · lote recorrido · {cache_hits} resultados reutilizados"));
     }
-    progress(format!("Análisis APK finalizado: {}/{} paquetes recorridos",packages.len(),total));
-    ScanReport{unprocessed:total-packages.len(),packages,engines,network,elapsed_seconds:started.elapsed().as_secs()}
+    let cancelled=cancel.load(Ordering::Relaxed);
+    ScanReport{unprocessed:total-packages.len(),cancelled,cache_hits,packages,engines,network,elapsed_seconds:started.elapsed().as_secs()}
 }
 #[cfg(test)]
 mod tests{

@@ -7,6 +7,8 @@ on:
       - '.github/workflows/analyzers.yml'
       - 'scripts/setup-analyzers.ps1'
       - 'src-tauri/src/exodus_local.py'
+      - 'src-tauri/src/analyzer_worker.py'
+      - 'scripts/test-workers.py'
       - 'scripts/update-analyzers.ps1'
       - 'scripts/update-cve.py'
       - 'src-tauri/src/pcap_metadata.py'
@@ -63,6 +65,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $report = ($output -join [Environment]::NewLine) | ConvertFrom-Json
           if (-not $report.PSObject.Properties['files']) { throw 'Missing APKiD report' }
+      - name: Validate repeated worker requests against standalone results
+        shell: pwsh
+        run: |
+          python scripts/test-workers.py "$env:RUNNER_TEMP\windozetrust-analyzers" "$env:RUNNER_TEMP\Test-debug.apk"
       - name: Validate ClamAV Windows binary and detection exit codes
         shell: pwsh
         run: |

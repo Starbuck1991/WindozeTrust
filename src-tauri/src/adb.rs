@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::{io::Read, process::{Command, Stdio}, thread, time::Duration};
-use wait_timeout::ChildExt;
+use std::{sync::{atomic::{AtomicBool,Ordering},mpsc},time::Instant};
 #[derive(Serialize, Debug, PartialEq)]
 pub struct Device { pub serial: String, pub state: String, pub model: String }
 
@@ -11,6 +11,9 @@ fn read_bounded(r:&mut impl Read)->std::io::Result<Vec<u8>>{
     Ok(data)
 }
 pub fn capture(program: &str, args: &[&str], timeout: Duration) -> Result<(i32,String,String), String> {
+    capture_cancel(program,args,timeout,None)
+}
+pub fn capture_cancel(program:&str,args:&[&str],timeout:Duration,cancel:Option<&AtomicBool>)->Result<(i32,String,String),String>{
     let mut cmd = Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)] {
@@ -20,15 +23,26 @@ pub fn capture(program: &str, args: &[&str], timeout: Duration) -> Result<(i32,S
     let mut child = cmd.spawn().map_err(|e| format!("ADB: {e}. Comprueba la ruta a adb.exe."))?;
     let mut stdout = child.stdout.take().ok_or("ADB stdout no disponible")?;
     let mut stderr = child.stderr.take().ok_or("ADB stderr no disponible")?;
-    let out = thread::spawn(move || read_bounded(&mut stdout));
-    let err = thread::spawn(move || read_bounded(&mut stderr));
-    let status = match child.wait_timeout(timeout) {
-        Ok(Some(s)) => s,
-        Ok(None) => { let _=child.kill(); let _=child.wait(); return Err(format!("Tiempo de espera agotado ({} s)",timeout.as_secs())); }
-        Err(e) => { let _=child.kill(); let _=child.wait(); return Err(e.to_string()); }
+    let (tx,rx)=mpsc::channel();
+    let out_tx=tx.clone();
+    thread::spawn(move||{let _=out_tx.send((true,read_bounded(&mut stdout)));});
+    thread::spawn(move||{let _=tx.send((false,read_bounded(&mut stderr)));});
+    let start=Instant::now();
+    let status=loop{
+        if cancel.is_some_and(|c|c.load(Ordering::Relaxed))||start.elapsed()>=timeout{
+            let _=child.kill();let _=child.wait();
+            return Err(if cancel.is_some_and(|c|c.load(Ordering::Relaxed)){"Operación cancelada".into()}else{format!("Tiempo de espera agotado ({} s)",timeout.as_secs())});
+        }
+        match child.try_wait(){Ok(Some(s))=>break s,Ok(None)=>thread::sleep(Duration::from_millis(80)),Err(e)=>{let _=child.kill();let _=child.wait();return Err(e.to_string());}}
     };
-    let bytes=out.join().map_err(|_| "Error leyendo ADB")?.map_err(|e| e.to_string())?;
-    let errors=err.join().map_err(|_| "Error leyendo ADB")?.map_err(|e| e.to_string())?;
+    // Inherited pipe handles must not turn a bounded process wait into an
+    // unbounded reader-thread join. ADB's server may outlive its client.
+    let mut bytes=Vec::new();let mut errors=Vec::new();
+    for _ in 0..2{
+        let (is_out,data)=rx.recv_timeout(Duration::from_secs(2)).map_err(|_|"Salida del proceso no finalizada")?;
+        let data=data.map_err(|e|e.to_string())?;
+        if is_out{bytes=data;}else{errors=data;}
+    }
     if bytes.len()>16*1024*1024 || errors.len()>16*1024*1024 {return Err("Salida del proceso demasiado grande".into());}
     Ok((status.code().unwrap_or(-1),String::from_utf8_lossy(&bytes).into_owned(),String::from_utf8_lossy(&errors).into_owned()))
 }
