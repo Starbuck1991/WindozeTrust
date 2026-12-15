@@ -535,7 +535,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     if status==Status::Warning{result.penalty_points=Some(penalty);}
     result
 }
-pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,_phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool)->Result<Report,String>{
+pub fn run(path:&str,serial:&str,analyzers:&str,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,session:&mut Session,partial_mode:bool)->Result<Report,String>{
     let gate=Gate::new(!partial_mode,cancel);
     progress("Comprobación inicial de requisitos de seguridad".into());
     if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
@@ -626,7 +626,6 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     }
     // The future dynamic test suite is intentionally NOT run. This development
     // assumption must remain distinct from all real observations.
-    session.clear_network();
     let network=privacy::empty_network("SIMULACIÓN: ninguna captura de red ejecutada. Los puntos dinámicos asumidos figuran por separado en ambos índices.");
     let analysis=if gate.stopped(){privacy::empty_analysis(system,third,engines,network,&gate)}else{
         privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system,third,analyzers,network,engines,progress,cancel,&gate,session)

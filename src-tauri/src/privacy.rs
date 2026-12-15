@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool,Ordering};
 use crate::{audit_gate::Gate,scan_policy as policy};
 use serde_json::Value;
 use sha2::{Digest,Sha256};
-use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,BufReader},path::{Path,PathBuf},time::{Duration,Instant},net::IpAddr};
+use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,BufReader},path::{Path,PathBuf},time::{Duration,Instant}};
 
 const MAX_APK:u64=512*1024*1024;
 const MAX_PACKAGE:u64=1024*1024*1024;
@@ -253,100 +253,19 @@ fn origin_hint(paths:&[String],scope:&str)->&'static str{
     if paths.iter().any(|p|PARTITIONS.iter().any(|prefix|p.starts_with(prefix))){"factory_partition"}
     else if scope=="system"{"system_updated_or_other"}else{"unknown"}
 }
-fn domain_from_info(info:&str)->Option<String>{
-    let s=info.trim();
-    let candidate=if s.starts_with("https://")||s.starts_with("http://"){
-        url::Url::parse(s).ok()?.host_str()?.to_owned()
-    }else{s.to_owned()};
-    let name=candidate.trim_end_matches('.').to_ascii_lowercase();
-    if name.len()>253||name.parse::<IpAddr>().is_ok()||!name.contains('.')||
-        !name.split('.').all(|label|!label.is_empty()&&label.len()<=63&&!label.starts_with('-')&&!label.ends_with('-')&&label.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')){return None;}
-    Some(name)
-}
-fn network_rules(db:&Path)->(Vec<(String,regex::Regex)>,usize){
-    let Ok(v)=json_file(db)else{return (vec![],0)};
-    let Some(t)=v.get("trackers").and_then(Value::as_object)else{return (vec![],0)};
-    let mut rules=Vec::new();let mut skipped=0;
-    for tracker in t.values(){
-        let Some(sig)=tracker.get("network_signature").and_then(Value::as_str)else{continue;};
-        if sig.trim().is_empty(){continue;}
-        let name=short(tracker.get("name").and_then(Value::as_str).unwrap_or("Rastreador desconocido"));
-        match regex::RegexBuilder::new(sig).size_limit(1024*1024).build(){
-            Ok(re)=>rules.push((name,re)),Err(_)=>skipped+=1,
-        }
-    }
-    (rules,skipped)
-}
 fn scope(package:&str,system:&BTreeSet<String>,third:&BTreeSet<String>)->&'static str{
     if system.contains(package){"system"}else if third.contains(package){"third_party"}else{"unknown"}
-}
-pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,trackers:&Path)->NetworkResult{
-    let mut result=NetworkResult{status:"unknown",detail:"Sin captura de red importada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
-    if raw.trim().is_empty(){return result;}
-    if raw.len()>16*1024*1024{result.detail="CSV demasiado grande.".into();return result;}
-    let mut reader=csv::ReaderBuilder::new().flexible(false).from_reader(raw.trim_start_matches('\u{feff}').as_bytes());
-    let headers=match reader.headers(){Ok(h)=>h.clone(),Err(e)=>{result.detail=e.to_string();return result;}};
-    let expected=["IPProto","SrcIP","SrcPort","DstIp","DstPort","UID","App","PackageName","Proto","Status","Info","BytesSent","BytesRcvd","PktsSent","PktsRcvd","FirstSeen","LastSeen"];
-    if !(headers.len()==17||headers.len()==18)||!headers.iter().take(17).eq(expected)||headers.get(17).is_some_and(|x|x!="Malicious"){
-        result.detail="Cabecera PCAPdroid no reconocida; no se interpretan los datos.".into();return result;
-    }
-    let (rules,skipped)=network_rules(trackers);result.network_rules=rules.len();result.skipped_network_rules=skipped;
-    let mut data:BTreeMap<(String,String,u16,String,Option<String>),Destination>=BTreeMap::new();
-    for row in reader.records(){
-        let Ok(r)=row else{result.invalid_rows+=1;continue;};
-        let (Ok(ip),Ok(port),Ok(sent),Ok(received))=(r[3].parse::<IpAddr>(),r[4].parse::<u16>(),r[11].parse::<u64>(),r[12].parse::<u64>())else{result.invalid_rows+=1;continue;};
-        let package=short(&r[7]);let protocol=short(&r[8]);let ip=ip.to_string();
-        let host=domain_from_info(&r[10]);
-        let k=(package.clone(),ip.clone(),port,protocol.clone(),host.clone());
-        let d=data.entry(k).or_insert_with(||{
-            let trackers=host.as_ref().map(|h|rules.iter().filter(|(_,r)|r.is_match(h)).map(|(name,_)|name.clone()).collect()).unwrap_or_default();
-            Destination{uid:None,host_evidence:vec![],scope:scope(&package,system,third),package,ip,port,protocol,host,trackers,connections:0,sent:0,received:0,malicious_flag:false}
-        });
-        d.connections+=1;d.sent=d.sent.saturating_add(sent);d.received=d.received.saturating_add(received);d.malicious_flag|=r.get(17)==Some("yes");result.connections+=1;
-    }
-    result.destinations=data.into_values().collect();
-    result.status=if result.connections==0||result.invalid_rows>0{"unknown"}else if result.destinations.iter().any(|d|d.malicious_flag||!d.trackers.is_empty()){"finding"}else{"info"};
-    result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid y coincidencias de dominios requieren revisión; {} reglas de red Exodus, {} incompatibles.",result.connections,result.invalid_rows,result.network_rules,result.skipped_network_rules);
-    result
 }
 pub fn empty_network(detail:impl Into<String>)->NetworkResult{
     NetworkResult{status:"unknown",detail:detail.into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]}
 }
 pub fn engine_metadata(root:&str)->Vec<EngineResult>{Tools::new(root).metadata()}
-pub fn network_revision(root:&str)->Option<String>{hash(&Tools::new(root).trackers()).ok()}
 pub fn empty_analysis(system:&[String],third:&[String],engines:Vec<EngineResult>,network:NetworkResult,gate:&Gate<'_>)->ScanReport{
     let total=system.iter().chain(third).collect::<BTreeSet<_>>().len();
     ScanReport{engine_times_ms:BTreeMap::new(),cancelled:gate.user_cancelled(),cache_hits:0,transfers_reused:0,packages:vec![],engines,network,elapsed_seconds:0,unprocessed:total}
 }
-pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String),cancel:&AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>))->NetworkResult{
-    let mut result=NetworkResult{status:"unknown",detail:"Captura automática desactivada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
-    if !enabled{return result;}
-    let Some(user)=user else{result.detail="Usuario Android desconocido; no se inició captura.".into();return result;};
-    let capture=match crate::pcap::capture(path,serial,user,root,progress,cancel,phone){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
-    let sys:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
-    let (rules,skipped)=network_rules(&Tools::new(root).trackers());
-    result.network_rules=rules.len();result.skipped_network_rules=skipped;
-    let unattributed=capture.flows.iter().filter(|f|f.package.is_empty()).count();
-    let mut data:BTreeMap<(i32,String,String,u16,String),Destination>=BTreeMap::new();
-    for flow in capture.flows{
-        let k=(flow.uid,flow.package.clone(),flow.ip.clone(),flow.port,flow.protocol.clone());
-        let d=data.entry(k).or_insert_with(||Destination{uid:Some(flow.uid),host_evidence:vec![],scope:scope(&flow.package,&sys,&third),package:flow.package.clone(),ip:flow.ip.clone(),port:flow.port,protocol:flow.protocol.clone(),host:None,trackers:vec![],connections:0,sent:0,received:0,malicious_flag:false});
-        d.connections+=1;d.sent=d.sent.saturating_add(flow.sent);d.received=d.received.saturating_add(flow.received);
-        for h in flow.hosts{
-            if h.kind=="TLS SNI"&&d.host.is_none(){d.host=Some(h.name.clone());}
-            let evidence=format!("{}: {}",h.kind,h.name);
-            if !d.host_evidence.contains(&evidence){d.host_evidence.push(evidence);}
-            for (name,rule) in &rules{if rule.is_match(&h.name)&&!d.trackers.contains(name){d.trackers.push(name.clone());}}
-        }
-        result.connections+=1;
-    }
-    result.destinations=data.into_values().collect();result.invalid_rows=capture.skipped;
-    result.status=if result.connections==0||capture.skipped>0||unattributed>0||capture.capped||rules.is_empty(){"unknown"}else{"info"};
-    result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Coincidencias de expresiones Exodus se conservan como candidatos informativos; una expresión amplia puede abarcar servicios legítimos del mismo proveedor. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
-    result
-}
 struct Prepared{first:usize,next:usize,packages:Vec<PackageResult>,jobs:Vec<Job>,transfers_reused:usize,elapsed_ms:u64}
-fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTreeSet<String>,third:&BTreeSet<String>,installer:&BTreeMap<String,String>,root:&Path,work:&Path,enabled:&BTreeSet<&str>,revs:&BTreeMap<&str,Option<String>>,cancel:&AtomicBool,gate:&Gate<'_>,session:&mut crate::audit_session::Session,mut cursor:usize,progress:&(dyn Fn(String)+Sync))->Prepared{
+fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTreeSet<String>,third:&BTreeSet<String>,installer:&BTreeMap<String,String>,root:&Path,work:&Path,enabled:&BTreeSet<&str>,revs:&BTreeMap<&str,Option<String>>,cancel:&AtomicBool,session:&mut crate::audit_session::Session,mut cursor:usize,progress:&(dyn Fn(String)+Sync))->Prepared{
     let started=Instant::now();let rev=|name:&str|revs.get(name).and_then(|v|v.as_deref());
         let total=names.len();let first=cursor;
         let mut packages=Vec::new();let mut transfers_reused=0;
@@ -414,7 +333,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
     let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;
     let parallel_quark=std::thread::available_parallelism().map(|n|n.get()>=8).unwrap_or(false);
-    let mut batch=prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,0,progress);
+    let mut batch=prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,session,0,progress);
     loop{
         let Prepared{first,next:cursor,packages:mut records,mut jobs,transfers_reused:reused,elapsed_ms}=batch;
         if records.is_empty(){break;}
@@ -426,7 +345,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         // Prefetch only one bounded batch from the same scope.
         let prefetch=cursor<total&&!gate.stopped()&&scope(&names[cursor],&system,&third)==scope(&names[first],&system,&third);
         let next_batch=std::thread::scope(|pipeline|{
-            let pending=if prefetch{Some(pipeline.spawn(||prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,cursor,&|msg|progress(format!("Paquetes {first}/{total} · {msg}")))))}else{None};
+            let pending=if prefetch{Some(pipeline.spawn(||prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,session,cursor,&|msg|progress(format!("Paquetes {first}/{total} · {msg}")))))}else{None};
         let mut aliases:BTreeMap<String,Vec<(usize,usize)>>=BTreeMap::new();
         let mut unique:Vec<Job>=Vec::new();
         for job in jobs.drain(..){
@@ -474,7 +393,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         batch=match next_batch{
             Some(Ok(next))=>next,
             Some(Err(e))=>{gate.block("apk","Adquisición interrumpida",e);break;},
-            None=>prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,gate,session,cursor,progress),
+            None=>prepare_batch(adb_path,serial,user,&names,&system,&third,&installer,root,work.path(),&enabled,&revs,cancel,session,cursor,progress),
         };
     }
     let cancelled=gate.user_cancelled();
@@ -521,10 +440,4 @@ mod tests{
         assert!(read_cache(t.path(),"Quark",Some("rev1"),"missing").is_none());
     }
     #[test]fn paths_are_safe(){assert!(parse_paths("package:/system/app/Test/Test.apk\npackage:/data/app/~~Ab=/com.test-xy/base.apk").is_ok());assert!(parse_paths("package:/data/../bad.apk").is_err());assert!(parse_paths("package:/x;echo.apk").is_err());}
-    #[test]fn csv_scope_and_invalid_rows(){
-        let sys=BTreeSet::from(["com.test".to_owned()]);let third=BTreeSet::new();
-        let input="IPProto,SrcIP,SrcPort,DstIp,DstPort,UID,App,PackageName,Proto,Status,Info,BytesSent,BytesRcvd,PktsSent,PktsRcvd,FirstSeen,LastSeen,Malicious\n6,10.0.0.1,1000,1.2.3.4,443,100,App,com.test,TLS,Closed,host,100,200,1,1,a,b,yes\n";
-        let result=network_csv(input,&sys,&third,Path::new("nonexistent.json"));assert_eq!(result.status,"finding");assert_eq!(result.destinations[0].scope,"system");assert_eq!(result.destinations[0].sent,100);
-        assert_eq!(network_csv("bad",&sys,&third,Path::new("nonexistent.json")).status,"unknown");
-    }
 }

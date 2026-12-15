@@ -73,7 +73,6 @@ export default function App() {
   const [filter,setFilter]=useState("");
   const [progress,setProgress]=useState("");
   useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;listen<string>("audit-progress",e=>{if(!disposed)setProgress(e.payload)}).then(f=>{if(disposed)f();else stop=f;}).catch(()=>{});return()=>{disposed=true;stop?.();}},[]);
-  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;listen<PhoneAction|null>("phone-authorization",e=>{if(!disposed)setPhoneAction(e.payload)}).then(f=>{if(disposed)f();else stop=f;}).catch(()=>{});return()=>{disposed=true;stop?.();};},[]);
   const [devices,setDevices]=useState<Device[]>([]);
   const [selected,setSelected]=useState("");
   const [blocker,setBlocker]=useState<Blocker|null>(null);
@@ -126,7 +125,7 @@ export default function App() {
   async function scan(partialMode=false){
     setBusy(true);setAuditing(true);setCancelling(false);setBlocker(null);setReport(null);setProgress("Inventario y configuración");log("Iniciando pruebas locales…");
     try {
-      const result=await invoke<Report>("audit_device",{adbPath:adbPath.trim(),serial:selected,captureNetwork:false,partialMode});
+      const result=await invoke<Report>("audit_device",{adbPath:adbPath.trim(),serial:selected,partialMode});
       setReport(result);setBlocker(result.blocker);log(result.blocker?`Auditoría interrumpida: ${result.blocker.title}. ${result.blocker.detail}`:result.analysis.cancelled?"Auditoría cancelada; informe parcial.":"Pruebas finalizadas.");
     } catch(e){const detail=String(e);log(detail);setBlocker({domain:"security",stage:"transport",title:"No se pudo completar la auditoría",detail});try{const previous=await invoke<Report|null>("previous_audit",{adbPath:adbPath.trim(),serial:selected});if(previous){setReport(previous);log("Se conserva el informe histórico del intento anterior de esta sesión.");}}catch{}} finally{setBusy(false);setAuditing(false);setCancelling(false);setPhoneAction(null);setProgress("");}
   }
