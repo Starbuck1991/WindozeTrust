@@ -32,7 +32,7 @@ Windows GitHub Actions compiles the desktop application, runs the initial parser
 - No changes to Android settings or installed applications.
 
 ## Roadmap
-See [architecture](docs/ARCHITECTURE.md) and [methodology](docs/METHODOLOGY.md). APK acquisition and local scanning, network capture, verified rule updates, deeper permissions review and scoring are pending. A lack of findings never proves absence of spyware.
+See [architecture](docs/ARCHITECTURE.md), [methodology](docs/METHODOLOGY.md) and the [selected analyzer integration plan](docs/ANALYZERS.md). APK acquisition and local scanning, network capture, verified rule updates, deeper permissions review and scoring are pending. A lack of findings never proves absence of spyware.
 
 ## License
 MIT. Third-party components retain their own licenses. Windows and WebView2 are platform dependencies, not part of this project's source license.

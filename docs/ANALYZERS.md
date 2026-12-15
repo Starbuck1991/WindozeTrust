@@ -1,0 +1,30 @@
+# Decision: reuse existing Android analysis engines
+
+Accepted architecture: WindozeTrust orchestrates established local analyzers; it does not invent a malware heuristic. Rust/Tauri/React remain the application stack. Python is permitted as an application-managed, isolated runtime. No Docker, WSL, permanent service, paid API, APK upload or cloud scanning.
+
+| Engine | Role | Windows integration gate |
+|---|---|---|
+| Quark-Engine | Android behavior rules, confidence and evidence | Private Python runtime, JSON CLI, rule snapshot; validate actual APK scan and dependencies |
+| ClamAV | Known malware signatures | Official portable Windows x64 ZIP, clamscan and freshclam; verify release and signature updates |
+| APKiD | Packer/obfuscator identification | Separate environment if required; upstream Windows instructions require yara-python-dex and a specific YARA version; validate before shipping |
+| Exodus Standalone | Known tracker signatures | Upstream bundles Linux dexdump; evaluate native Android SDK dexdump compatibility or reuse upstream exodus-core with a compatible backend |
+
+Sources:
+- https://quark-engine.readthedocs.io/en/latest/install.html
+- https://pypi.org/project/quark-engine/26.10.1/
+- https://docs.clamav.net/faq/faq-win32.html
+- https://docs.clamav.net/manual/Usage/SignatureManagement.html
+- https://github.com/rednaga/APKiD
+- https://github.com/Exodus-Privacy/exodus-standalone
+- https://github.com/Exodus-Privacy/exodus-core
+
+## Delivery order
+1. Windows compatibility tests independent of the desktop build. Start with Quark and ClamAV. Verify analysis on a benign APK, expected JSON/exit status, malformed-file handling and timeouts. Initial Quark CLI smoke test uses Python 3.11 and a known release 26.10.1; this is a compatibility candidate, not an approved production lock.
+2. Common acquisition: ADB package paths, base and split APKs, streaming SHA-256, local private temporary workspace and explicit unreadable/missing files. Record provenance separately from Android system/third-party flags. No APK execution or upload; clean up temporary files after analysis.
+3. Isolated subprocess adapters with explicit executable paths, no shell interpolation, bounded runtime/output and limited concurrency. ClamAV detection exit status is not a process failure; unsupported input, stale/missing rules, partial scans and malformed reports are not clean results. Record engine versions, rule versions, hashes, timestamps and per-APK findings.
+4. Reuse acquisition and scan results in both audit domains. Quark confidence, APKiD obfuscation and Exodus tracker matches are evidence, not proof of compromise. A credible malware signature requires context; no detection is not a guarantee of safety. Do not double-count overlapping findings. Keep scores null until coverage and scoring criteria have been validated.
+5. Native packaging and update mechanism. Pin transitive dependencies and rule revisions, verify downloads, retain last known-good versions, and document licenses and source availability. Keep GPL/other licensed engines separate; review actual distribution obligations before bundling, including rules and signature data. No automatic installation of unverified executable assets.
+6. CVE pipeline remains a separate task: Android Security Bulletins, NVD and CISA KEV, local cache, applicability uncertainty and vendor backports. No exploitation tests.
+
+## Initial validation
+The optional, independent Windows workflow checks whether Quark can install and launch and fetch its upstream rule set. It does not validate scanning correctness, runtime packaging, or license compatibility, and does not change the main desktop build. No real device data is used. Full end-to-end tests, ClamAV, APKiD and Exodus validation remain outstanding.
