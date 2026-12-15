@@ -1,0 +1,11 @@
+{
+  "samples": [
+    "com.facebook.katana.apk",
+    "com.instagram.android.apk"
+  ],
+  "quark": "26.10.1",
+  "dextrace": "26.9.1",
+  "optimization": "graph+compact memory",
+  "timeout_seconds": 900,
+  "baseline_run": 49649723139
+}
