@@ -11,3 +11,6 @@ Use direct process arguments; never concatenate a host shell command. Explicit d
 - Integrity: system-reported verified boot and SELinux properties are not independent attestation. Assess patch dates and permissions in context.
 - Reporting: versioned evidence, coverage, scoring, HTML/JSON/CSV, reproducible protocol.
 - Distribution: Windows x64, no permanent servers, no paid API. Lock dependencies and verify build assets; code signing optional and not assumed.
+
+## Local privacy pipeline (experimental)
+ADB inventory → per-package temporary APK acquisition → SHA-256 and local subprocess adapters → package evidence and domain-tagged report. PCAPdroid CSV import uses reported package names and connection destinations; hostname-only matching uses the local Exodus tracker signatures, not payload inspection. User-provided capture is not authenticated. No device changes or remote APK submission.

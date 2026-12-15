@@ -212,8 +212,10 @@ pub fn run(path:&str,serial:&str,analyzers:&str,network:&str,progress:&dyn Fn(St
         });
     }
     let analysis=privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system_packages.as_deref().unwrap_or(&[]),third_party_packages.as_deref().unwrap_or(&[]),analyzers,network,progress);
-    let engine_findings=analysis.packages.iter().flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
+    let engine_findings=analysis.packages.iter().filter(|p|p.scope=="system").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
     checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
+    let external=analysis.packages.iter().filter(|p|p.scope=="third_party").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding"&&(e.engine=="ClamAV"||e.engine=="Quark")).map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
+    checks.push(check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",if external.is_empty(){Status::Unknown}else{Status::Warning},"Resultados por paquete en el informe. La marca de terceros no demuestra que la instalación sea posterior a la compra.",external));
     checks.push(check("network_import","network","Conexiones PCAPdroid",if analysis.network.status=="finding"{Status::Warning}else if analysis.network.status=="info"{Status::Info}else{Status::Unknown},analysis.network.detail.clone(),vec![]));
     Ok(Report{methodology:"local-privacy-v0.4",observations,system_packages,third_party_packages,inventory_errors,checks,security:DomainAssessment::inconclusive(),privacy:DomainAssessment::inconclusive(),analysis})
 }

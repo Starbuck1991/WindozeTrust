@@ -14,11 +14,11 @@ pub struct EngineResult { pub engine:&'static str, pub status:&'static str, pub 
 #[derive(Serialize)]
 pub struct ApkResult { pub remote_path:String,pub sha256:Option<String>,pub bytes:Option<u64>,pub error:Option<String>,pub engines:Vec<EngineResult> }
 #[derive(Serialize)]
-pub struct PackageResult { pub package:String,pub scope:&'static str,pub installer:Option<String>,pub apks:Vec<ApkResult>,pub error:Option<String> }
+pub struct PackageResult { pub package:String,pub scope:&'static str,pub installer:Option<String>,pub origin_hint:&'static str,pub apks:Vec<ApkResult>,pub error:Option<String> }
 #[derive(Serialize)]
-pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connections:usize,pub invalid_rows:usize,pub destinations:Vec<Destination> }
+pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connections:usize,pub invalid_rows:usize,pub network_rules:usize,pub skipped_network_rules:usize,pub destinations:Vec<Destination> }
 #[derive(Serialize)]
-pub struct Destination { pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
+pub struct Destination { pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
 #[derive(Serialize)]
 pub struct ScanReport { pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
 fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{engine,status,detail:detail.into(),evidence}}
@@ -169,11 +169,40 @@ fn acquire(adb_path:&str,serial:&str,remote:&str,local:&Path,remaining:u64)->Res
     if fs::metadata(local).map_err(|e|e.to_string())?.len()!=size{return Err("Tamaño del APK cambiado durante la adquisición".into());}
     Ok((size,hash(local)?))
 }
+fn origin_hint(paths:&[String],scope:&str)->&'static str{
+    const PARTITIONS:&[&str]=&["/system/","/system_ext/","/product/","/vendor/","/odm/","/oem/","/apex/"];
+    if paths.iter().any(|p|PARTITIONS.iter().any(|prefix|p.starts_with(prefix))){"factory_partition"}
+    else if scope=="system"{"system_updated_or_other"}else{"unknown"}
+}
+fn domain_from_info(info:&str)->Option<String>{
+    let s=info.trim();
+    let candidate=if s.starts_with("https://")||s.starts_with("http://"){
+        url::Url::parse(s).ok()?.host_str()?.to_owned()
+    }else{s.to_owned()};
+    let name=candidate.trim_end_matches('.').to_ascii_lowercase();
+    if name.len()>253||name.parse::<IpAddr>().is_ok()||!name.contains('.')||
+        !name.split('.').all(|label|!label.is_empty()&&label.len()<=63&&!label.starts_with('-')&&!label.ends_with('-')&&label.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-')){return None;}
+    Some(name)
+}
+fn network_rules(db:&Path)->(Vec<(String,regex::Regex)>,usize){
+    let Ok(v)=json_file(db)else{return (vec![],0)};
+    let Some(t)=v.get("trackers").and_then(Value::as_object)else{return (vec![],0)};
+    let mut rules=Vec::new();let mut skipped=0;
+    for tracker in t.values(){
+        let Some(sig)=tracker.get("network_signature").and_then(Value::as_str)else{continue;};
+        if sig.trim().is_empty(){continue;}
+        let name=short(tracker.get("name").and_then(Value::as_str).unwrap_or("Rastreador desconocido"));
+        match regex::RegexBuilder::new(sig).size_limit(1024*1024).build(){
+            Ok(re)=>rules.push((name,re)),Err(_)=>skipped+=1,
+        }
+    }
+    (rules,skipped)
+}
 fn scope(package:&str,system:&BTreeSet<String>,third:&BTreeSet<String>)->&'static str{
     if system.contains(package){"system"}else if third.contains(package){"third_party"}else{"unknown"}
 }
-pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>)->NetworkResult{
-    let mut result=NetworkResult{status:"unknown",detail:"Sin captura de red importada.".into(),connections:0,invalid_rows:0,destinations:vec![]};
+pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,trackers:&Path)->NetworkResult{
+    let mut result=NetworkResult{status:"unknown",detail:"Sin captura de red importada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
     if raw.trim().is_empty(){return result;}
     if raw.len()>16*1024*1024{result.detail="CSV demasiado grande.".into();return result;}
     let mut reader=csv::ReaderBuilder::new().flexible(false).from_reader(raw.trim_start_matches('\u{feff}').as_bytes());
@@ -182,18 +211,23 @@ pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>)->N
     if !(headers.len()==17||headers.len()==18)||!headers.iter().take(17).eq(expected)||headers.get(17).is_some_and(|x|x!="Malicious"){
         result.detail="Cabecera PCAPdroid no reconocida; no se interpretan los datos.".into();return result;
     }
-    let mut data:BTreeMap<(String,String,u16,String),Destination>=BTreeMap::new();
+    let (rules,skipped)=network_rules(trackers);result.network_rules=rules.len();result.skipped_network_rules=skipped;
+    let mut data:BTreeMap<(String,String,u16,String,Option<String>),Destination>=BTreeMap::new();
     for row in reader.records(){
         let Ok(r)=row else{result.invalid_rows+=1;continue;};
         let (Ok(ip),Ok(port),Ok(sent),Ok(received))=(r[3].parse::<IpAddr>(),r[4].parse::<u16>(),r[11].parse::<u64>(),r[12].parse::<u64>())else{result.invalid_rows+=1;continue;};
         let package=short(&r[7]);let protocol=short(&r[8]);let ip=ip.to_string();
-        let k=(package.clone(),ip.clone(),port,protocol.clone());
-        let d=data.entry(k).or_insert(Destination{scope:scope(&package,system,third),package,ip,port,protocol,connections:0,sent:0,received:0,malicious_flag:false});
+        let host=domain_from_info(&r[10]);
+        let k=(package.clone(),ip.clone(),port,protocol.clone(),host.clone());
+        let d=data.entry(k).or_insert_with(||{
+            let trackers=host.as_ref().map(|h|rules.iter().filter(|(_,r)|r.is_match(h)).map(|(name,_)|name.clone()).collect()).unwrap_or_default();
+            Destination{scope:scope(&package,system,third),package,ip,port,protocol,host,trackers,connections:0,sent:0,received:0,malicious_flag:false}
+        });
         d.connections+=1;d.sent=d.sent.saturating_add(sent);d.received=d.received.saturating_add(received);d.malicious_flag|=r.get(17)==Some("yes");result.connections+=1;
     }
     result.destinations=data.into_values().collect();
-    result.status=if result.connections==0||result.invalid_rows>0{"unknown"}else if result.destinations.iter().any(|d|d.malicious_flag){"finding"}else{"info"};
-    result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid requieren revisión.",result.connections,result.invalid_rows);
+    result.status=if result.connections==0||result.invalid_rows>0{"unknown"}else if result.destinations.iter().any(|d|d.malicious_flag||!d.trackers.is_empty()){"finding"}else{"info"};
+    result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid y coincidencias de dominios requieren revisión; {} reglas de red Exodus, {} incompatibles.",result.connections,result.invalid_rows,result.network_rules,result.skipped_network_rules);
     result
 }
 pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String],root:&str,network:&str,progress:&dyn Fn(String))->ScanReport{
@@ -201,17 +235,18 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     let system:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let mut packages=Vec::new();let engines=tools.metadata();
     let mut names:Vec<_>=system.iter().chain(third.iter().filter(|p|!system.contains(*p))).cloned().collect();
-    let total=names.len();let network=network_csv(network,&system,&third);
+    let total=names.len();let network=network_csv(network,&system,&third,&tools.trackers());
     let enabled:Vec<_>=engines.iter().filter(|r|r.status=="info").map(|r|r.engine).collect();
     if enabled.is_empty(){return ScanReport{packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
     let installers=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
     for (n,p) in names.drain(..).enumerate(){
         if started.elapsed()>Duration::from_secs(1800){break;}
         progress(format!("APK {}/{}: {}",n+1,total,p));
-        let mut item=PackageResult{scope:scope(&p,&system,&third),installer:installers.get(&p).cloned(),package:p,apks:vec![],error:None};
+        let mut item=PackageResult{scope:scope(&p,&system,&third),installer:installers.get(&p).cloned(),package:p,origin_hint:"unknown",apks:vec![],error:None};
         let paths=shell(adb_path,serial,&["pm","path","--user",user,&item.package]).and_then(|s|parse_paths(&s));
         match (paths,tempfile::Builder::new().prefix("windozetrust-").tempdir()){
             (Ok(paths),Ok(tmp))=>{
+                item.origin_hint=origin_hint(&paths,item.scope);
                 let mut remaining=MAX_PACKAGE;
                 for (i,remote) in paths.into_iter().enumerate(){
                     let local=tmp.path().join(format!("{i}.apk"));
@@ -244,7 +279,7 @@ mod tests{
     #[test]fn csv_scope_and_invalid_rows(){
         let sys=BTreeSet::from(["com.test".to_owned()]);let third=BTreeSet::new();
         let input="IPProto,SrcIP,SrcPort,DstIp,DstPort,UID,App,PackageName,Proto,Status,Info,BytesSent,BytesRcvd,PktsSent,PktsRcvd,FirstSeen,LastSeen,Malicious\n6,10.0.0.1,1000,1.2.3.4,443,100,App,com.test,TLS,Closed,host,100,200,1,1,a,b,yes\n";
-        let result=network_csv(input,&sys,&third);assert_eq!(result.status,"finding");assert_eq!(result.destinations[0].scope,"system");assert_eq!(result.destinations[0].sent,100);
-        assert_eq!(network_csv("bad",&sys,&third).status,"unknown");
+        let result=network_csv(input,&sys,&third,Path::new("nonexistent.json"));assert_eq!(result.status,"finding");assert_eq!(result.destinations[0].scope,"system");assert_eq!(result.destinations[0].sent,100);
+        assert_eq!(network_csv("bad",&sys,&third,Path::new("nonexistent.json")).status,"unknown");
     }
 }

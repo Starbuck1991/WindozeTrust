@@ -28,3 +28,8 @@ Sources:
 
 ## Initial validation
 The optional, independent Windows workflow checks whether Quark can install and launch and fetch its upstream rule set. It does not validate scanning correctness, runtime packaging, or license compatibility, and does not change the main desktop build. No real device data is used. Full end-to-end tests, ClamAV, APKiD and Exodus validation remain outstanding.
+
+## Implemented experimental integration
+Run `scripts/setup-analyzers.ps1` to prepare separate local environments and update the public databases. Python 3.11 and Git must already be available; Windows packaging is not yet self-contained. Supply the verified official ClamAV Windows ZIP extraction directory with `-ClamAVDirectory` and, when available, a trusted compatible yara-python-dex wheel with `-ApkidDexWheel`. `-UpdateOnly` refreshes public signatures without reinstalling environments. The script does not silently download arbitrary executables. Dependency versions are candidates, not fully locked; redistribution remains subject to license review.
+
+The native bridge invokes each available analyzer without a host shell. Base/split APKs are acquired into temporary directories, hashed and removed. The Exodus bridge uses upstream exodus-core tracker matching with local Androguard DEX classes and a cached public database, avoiding upstream dexdump and per-APK network requests. APKiD is optional and its Windows dependencies are not validated. PCAPdroid CSV export must be captured with consent and selected in the interface; automatic VPN orchestration is pending. No APK, capture or finding is uploaded. All analyzer results are experimental until fixture and physical-device validation.

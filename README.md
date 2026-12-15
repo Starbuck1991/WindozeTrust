@@ -1,7 +1,7 @@
 # WindozeTrust
 Local, open-source Android security and privacy auditing tool for Doctor Windoze.
 
-**Development status: 0.1.0 scaffold.** This implements basic read-only ADB security checks, not a malware scanner yet. No trust score is calculated. No paid API, telemetry, cloud analysis, Docker, WSL or root is required.
+**Development status: 0.1.0 scaffold.** This implements basic read-only ADB checks and optional local Android APK analyzers. Neither domain receives a numeric score yet. No paid API, telemetry, cloud analysis, Docker, WSL or root is required.
 
 ## Stack
 Rust + Tauri 2 · React 19 · TypeScript · Vite · Tailwind CSS 4 · Lucide.
@@ -23,7 +23,12 @@ For tests: generate icons first (`npm run icons`), then `cargo test --manifest-p
 ## CI
 Windows GitHub Actions compiles the desktop application, runs the initial parser tests and uploads the unsigned NSIS installer and executable as artifacts. The standalone executable requires WebView2 and an external ADB. No published release yet. Dependency lockfiles should be generated and committed after the first validated build; CI currently resolves dependencies.
 
+## Analyzer preparation (experimental)
+Run `scripts/setup-analyzers.ps1` from PowerShell with Python 3.11 and Git available. It prepares isolated Quark and Exodus environments and downloads public signature data. ClamAV requires an official extracted Windows distribution and APKiD a compatible trusted yara-python-dex wheel; pass `-ClamAVDirectory` and `-ApkidDexWheel` respectively. Use `-UpdateOnly` to refresh the rule data without reinstalling Python packages. See [analyzer integration](docs/ANALYZERS.md). No APK or report is uploaded.
+
 ## Implemented
+- Local APK acquisition (base and splits), SHA-256, system/third-party flags, declared installer and partition hints; optional Quark, ClamAV, APKiD and offline Exodus/Androguard adapters, with per-file findings and error reporting.
+- Optional PCAPdroid CSV connection import: destination IP/port, hostname when present, package attribution supplied by the capture and Exodus network-signature matches. No TLS interception or automatic VPN capture.
 - Separate security and manufacturer-software privacy audit sections, with domain-tagged evidence in JSON. Independent score and verdict fields are displayed and exported for each domain; scoring algorithms and individual app attribution remain pending.
 - Five appearance themes (Ultraviolet, Astro, Carbon, Emerald, Bloodmoon) with light, dark and system modes; preferences are stored locally.
 - Detect connected ADB devices, including unauthorized/offline status.
@@ -32,7 +37,7 @@ Windows GitHub Actions compiles the desktop application, runs the initial parser
 - No changes to Android settings or installed applications.
 
 ## Roadmap
-See [architecture](docs/ARCHITECTURE.md), [methodology](docs/METHODOLOGY.md) and the [selected analyzer integration plan](docs/ANALYZERS.md). APK acquisition and local scanning, network capture, verified rule updates, deeper permissions review and scoring are pending. A lack of findings never proves absence of spyware.
+See [architecture](docs/ARCHITECTURE.md), [methodology](docs/METHODOLOGY.md) and the [selected analyzer integration plan](docs/ANALYZERS.md). Native engine packaging, dependency compatibility, real-device validation, automatic consent-based network capture, verified provenance, deeper permissions review and scoring remain pending. A lack of findings never proves absence of spyware.
 
 ## License
 MIT. Third-party components retain their own licenses. Windows and WebView2 are platform dependencies, not part of this project's source license.

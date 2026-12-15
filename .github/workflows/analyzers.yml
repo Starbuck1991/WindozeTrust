@@ -5,26 +5,39 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/analyzers.yml'
+      - 'scripts/setup-analyzers.ps1'
+      - 'src-tauri/src/exodus_local.py'
 permissions:
   contents: read
 jobs:
-  quark-cli:
+  local-analyses:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - name: Install candidate in isolated environment
+      - name: Prepare isolated analyzers
         shell: pwsh
         run: |
-          python -m venv "$env:RUNNER_TEMP\quark-venv"
-          & "$env:RUNNER_TEMP\quark-venv\Scripts\python.exe" -m pip install "quark-engine==26.10.1"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check CLI and retrieve rules
+          ./scripts/setup-analyzers.ps1 -Root "$env:RUNNER_TEMP\windozetrust-analyzers" -Python (Get-Command python).Source
+      - name: Scan a pinned public Androguard test APK (never execute)
         shell: pwsh
         run: |
-          & "$env:RUNNER_TEMP\quark-venv\Scripts\quark.exe" --help
+          $root = "$env:RUNNER_TEMP\windozetrust-analyzers"
+          $apk = "$env:RUNNER_TEMP\Test-debug.apk"
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/androguard/androguard/581f7a3251545a97f66ee92b674dd810ee380a00/tests/data/APK/Test-debug.apk' -OutFile $apk
+          if ((git hash-object $apk) -ne '4d279549b77ffe6c55cf55d5c9f5198123e07b4c') { throw 'Fixture integrity mismatch' }
+          $q = "$env:RUNNER_TEMP\quark.json"
+          & "$root\quark\Scripts\quark.exe" -a $apk -r "$root\quark-rules\rules" -o $q
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$env:RUNNER_TEMP\quark-venv\Scripts\freshquark.exe"
+          $report = Get-Content -LiteralPath $q -Raw | ConvertFrom-Json
+          if (-not $report.PSObject.Properties['crimes']) { throw 'Missing Quark report' }
+          $x = "$env:RUNNER_TEMP\exodus.json"
+          & "$root\exodus\Scripts\python.exe" -I src-tauri/src/exodus_local.py $apk "$root\trackers.json" $x
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $report = Get-Content -LiteralPath $x -Raw | ConvertFrom-Json
+          foreach ($field in @('trackers','permissions','certificate_sha256')) {
+            if (-not $report.PSObject.Properties[$field]) { throw "Missing $field" }
+          }
