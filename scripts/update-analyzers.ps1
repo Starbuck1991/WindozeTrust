@@ -143,6 +143,16 @@ if (-not $state.sources.nvd) { $state.sources.nvd=New-Source }
 $state.sources.Remove('clamav')
 $state.Remove('clam_db')
 $state.previous.Remove('clam_db')
+# The Python engine versions are unchanged; adopt the new profile without
+# recreating the existing environments or invalidating their cache identities.
+if ($state.profile -eq $Profile.Replace('_python','_clamav-1.5.5_python') -and $state.engine_dir) {
+    $oldActive=Full $state.engine_dir
+    if (@('quark/Scripts/quark.exe','exodus/Scripts/python.exe','apkid/Scripts/apkid.exe' | Where-Object { -not (Test-Path -LiteralPath (Join-Path $oldActive $_) -PathType Leaf) }).Count -eq 0) {
+        $state.profile=$Profile
+        $state.sources.engines.revision=$Profile
+        Save-State $state
+    }
+}
 if (-not $Force -and $state.last_attempt -gt ((Now)-86400) -and $state.last_attempt -le (Now)) { Write-Output 'Already checked within 24 hours'; exit 0 }
 if (-not $state.engine_dir -and -not $Prepare) { Write-Output 'Initial preparation requires explicit action'; exit 0 }
 $state.last_attempt=Now

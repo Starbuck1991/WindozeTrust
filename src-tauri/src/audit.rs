@@ -7,16 +7,13 @@ use std::collections::{BTreeMap,BTreeSet};
 pub struct Observation { id: &'static str, label: &'static str, value: Option<String>, error: Option<String> }
 #[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all="snake_case")]
-enum Status { Pass, Warning, Info, Unknown }
+enum Status { Pass, Warning, Info, Unknown, Simulated }
 #[derive(Serialize)]
 struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String>, #[serde(skip_serializing_if="Option::is_none")] penalty_points:Option<u8> }
 #[derive(Serialize)]
-struct DomainAssessment { score: Option<u8>, verdict: &'static str, coverage: Option<u8>, categories: Vec<CategoryScore>, detail:String }
+struct DomainAssessment { score: Option<u8>, verdict: &'static str, coverage: Option<u8>, simulated_points:u8, evaluation_coverage:u8, simulation_complete:bool, categories: Vec<CategoryScore>, detail:String }
 #[derive(Serialize)]
-struct CategoryScore { id: &'static str, weight:u8, earned:f64, covered:f64 }
-impl DomainAssessment {
-    fn inconclusive() -> Self { Self { score: None, verdict: "inconclusive", coverage:None,categories:vec![],detail:"Metodología pendiente de validación.".into() } }
-}
+struct CategoryScore { id: &'static str, weight:u8, earned:f64, covered:f64, simulated:u8 }
 #[derive(Serialize)]
 pub struct Report {
     methodology: &'static str,
@@ -30,6 +27,7 @@ pub struct Report {
     security: DomainAssessment,
     privacy: DomainAssessment,
     analysis: privacy::ScanReport,
+    application_exposure: Vec<AppExposure>,
 }
 fn shell(path:&str,serial:&str,cmd:&[&str])->Result<String,String>{
     let mut args=vec!["-s",serial,"shell"];args.extend_from_slice(cmd);
@@ -43,7 +41,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{domain: if matches!(module,"integrity"|"patch"|"external_malware"|"cve"|"root"|"configuration") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence,penalty_points:None}
+    Check{domain: if matches!(module,"integrity"|"patch"|"cve"|"root"|"configuration"|"isolation"|"administration"|"network_security") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence,penalty_points:None}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])
@@ -91,11 +89,12 @@ fn setting(path:&str,serial:&str,user:&str,key:&'static str,title:&'static str,r
         Err(e)=>unknown(key,"permissions",title,e),
     }
 }
-const SENSITIVE:&[&str]=&["READ_SMS","RECEIVE_SMS","SEND_SMS","READ_CALL_LOG","WRITE_CALL_LOG","READ_CONTACTS","WRITE_CONTACTS","RECORD_AUDIO","CAMERA","ACCESS_FINE_LOCATION","ACCESS_COARSE_LOCATION","ACCESS_BACKGROUND_LOCATION","READ_PHONE_STATE","READ_PHONE_NUMBERS","BODY_SENSORS","READ_MEDIA_IMAGES","READ_MEDIA_VIDEO","READ_MEDIA_AUDIO","READ_EXTERNAL_STORAGE","WRITE_EXTERNAL_STORAGE","READ_CALENDAR","WRITE_CALENDAR","GET_ACCOUNTS","READ_PRIVILEGED_PHONE_STATE","CAPTURE_AUDIO_OUTPUT","CAPTURE_VIDEO_OUTPUT","READ_LOGS","INTERACT_ACROSS_USERS_FULL","INSTALL_PACKAGES","DELETE_PACKAGES","WRITE_SECURE_SETTINGS","MANAGE_USERS","DUMP"];
+const SENSITIVE:&[&str]=&["INTERNET","MANAGE_EXTERNAL_STORAGE","READ_MEDIA_VISUAL_USER_SELECTED","READ_PHONE_STATE","ACCESS_MEDIA_LOCATION","POST_NOTIFICATIONS","RECORD_BACKGROUND_AUDIO","CAPTURE_AUDIO_HOTWORD","READ_SMS","RECEIVE_SMS","SEND_SMS","READ_CALL_LOG","WRITE_CALL_LOG","READ_CONTACTS","WRITE_CONTACTS","RECORD_AUDIO","CAMERA","ACCESS_FINE_LOCATION","ACCESS_COARSE_LOCATION","ACCESS_BACKGROUND_LOCATION","READ_PHONE_STATE","READ_PHONE_NUMBERS","BODY_SENSORS","READ_MEDIA_IMAGES","READ_MEDIA_VIDEO","READ_MEDIA_AUDIO","READ_EXTERNAL_STORAGE","WRITE_EXTERNAL_STORAGE","READ_CALENDAR","WRITE_CALENDAR","GET_ACCOUNTS","READ_PRIVILEGED_PHONE_STATE","CAPTURE_AUDIO_OUTPUT","CAPTURE_VIDEO_OUTPUT","READ_LOGS","INTERACT_ACROSS_USERS_FULL","INSTALL_PACKAGES","DELETE_PACKAGES","WRITE_SECURE_SETTINGS","MANAGE_USERS","DUMP"];
 #[derive(Default)]
 struct PermissionData{
     packages:BTreeSet<String>,user_packages:BTreeSet<String>,
-    privileged:BTreeSet<String>,grants:BTreeMap<String,BTreeSet<String>>,
+    privileged:BTreeSet<String>,privilege_observed:BTreeSet<String>,grants:BTreeMap<String,BTreeSet<String>>,
+    app_ids:BTreeMap<String,u32>,runtime_grants:BTreeMap<String,BTreeSet<String>>,runtime_flags_known:BTreeMap<String,BTreeSet<String>>,fixed_runtime:BTreeMap<String,BTreeSet<String>>,
 }
 fn parse_permissions(raw:&str,user:&str,known:&BTreeSet<String>)->PermissionData{
     let mut data=PermissionData::default();
@@ -119,7 +118,9 @@ fn parse_permissions(raw:&str,user:&str,known:&BTreeSet<String>)->PermissionData
             if selected_user{data.user_packages.insert(p.clone());}
             section=0;continue;
         }
+        if let Some(id)=s.strip_prefix("appId=").or_else(||s.strip_prefix("userId=")).and_then(|v|v.split_whitespace().next()).and_then(|v|v.parse::<u32>().ok()){data.app_ids.insert(p.clone(),id);}
         if s.starts_with("privateFlags=")||s.starts_with("pkgPrivateFlags="){
+            data.privilege_observed.insert(p.clone());
             if s.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_').any(|w|w=="PRIVILEGED"){data.privileged.insert(p.clone());}
         }
         if s=="install permissions:"{section=1;continue;}
@@ -130,28 +131,35 @@ fn parse_permissions(raw:&str,user:&str,known:&BTreeSet<String>)->PermissionData
             if let Some(short)=perm.strip_prefix("android.permission."){
                 if SENSITIVE.contains(&short)&&rest.split(',').any(|part|part.trim()=="granted=true"){
                     data.grants.entry(p.clone()).or_default().insert(short.to_owned());
+                    if section==2{
+                        data.runtime_grants.entry(p.clone()).or_default().insert(short.to_owned());
+                        if let Some(flags)=rest.split_once("flags=[").and_then(|(_,v)|v.split_once(']').map(|x|x.0)){
+                            data.runtime_flags_known.entry(p.clone()).or_default().insert(short.to_owned());
+                            if flags.split(|c:char|!c.is_ascii_alphanumeric()&&c!='_').any(|flag|matches!(flag,"SYSTEM_FIXED"|"POLICY_FIXED")){data.fixed_runtime.entry(p.clone()).or_default().insert(short.to_owned());}
+                        }
+                    }
                 }
             }
         }
     }
     data
 }
-fn permission_checks(path:&str,serial:&str,user:&str,known:&BTreeSet<String>)->Vec<Check>{
+fn permission_checks(path:&str,serial:&str,user:&str,known:&BTreeSet<String>)->(Vec<Check>,Option<PermissionData>){
     let raw=match shell(path,serial,&["dumpsys","package"]){
-        Ok(s)=>s,Err(e)=>return vec![unknown("grants","permissions","Permisos sensibles concedidos",e),unknown("privileged","permissions","Aplicaciones privilegiadas","No disponible.")],
+        Ok(s)=>s,Err(e)=>return (vec![unknown("grants","permissions","Permisos sensibles concedidos",e),unknown("privileged","permissions","Aplicaciones privilegiadas","No disponible.")],None),
     };
     let data=parse_permissions(&raw,user,known);
     if data.packages.is_empty(){
-        return vec![unknown("grants","permissions","Permisos sensibles concedidos","Formato de dumpsys no reconocido."),unknown("privileged","permissions","Aplicaciones privilegiadas","Formato de dumpsys no reconocido.")];
+        return (vec![unknown("grants","permissions","Permisos sensibles concedidos","Formato de dumpsys no reconocido."),unknown("privileged","permissions","Aplicaciones privilegiadas","Formato de dumpsys no reconocido.")],None);
     }
     let complete=data.packages.len()==known.len()&&data.user_packages.len()==known.len();
     let evidence=data.grants.iter().map(|(p,perms)|format!("{p}: {}",perms.iter().cloned().collect::<Vec<_>>().join(", "))).collect();
-    vec![
+    (vec![
         check("grants","permissions","Permisos sensibles concedidos",if complete{Status::Info}else{Status::Unknown},
             format!("{} aplicaciones con permisos seleccionados; bloques del usuario {}/{}. No evalúa AppOps, uso efectivo ni todos los permisos.",data.grants.len(),data.user_packages.len(),known.len()),evidence),
-        check("privileged","permissions","Aplicaciones privilegiadas",if data.packages.len()==known.len(){Status::Info}else{Status::Unknown},
-            format!("{} aplicaciones con indicador PRIVILEGED declarado; bloques {}/{}. No implica malware.",data.privileged.len(),data.packages.len(),known.len()),data.privileged.into_iter().collect()),
-    ]
+        check("privileged","permissions","Aplicaciones privilegiadas",if data.packages.len()==known.len()&&data.privilege_observed.len()==known.len(){Status::Info}else{Status::Unknown},
+            format!("{} aplicaciones con indicador PRIVILEGED declarado; bloques {}/{}. No implica malware.",data.privileged.len(),data.packages.len(),known.len()),data.privileged.iter().cloned().collect()),
+    ],Some(data))
 }
 fn root_check(path:&str,serial:&str,known:Option<&BTreeSet<String>>)->Check{
     let uid=shell(path,serial,&["id","-u"]);
@@ -235,70 +243,228 @@ fn screen_check(path:&str,serial:&str,user:&str)->Check{
         None=>unknown("screen_lock","configuration","Bloqueo de pantalla","Android no expone un tipo de credencial reconocido; no se infiere que el bloqueo esté desactivado."),
     }
 }
-fn malware_check(analysis:&privacy::ScanReport,third:Option<&[String]>)->Check{
-    let Some(third)=third else{return unknown("third_party_local","external_malware","Análisis local de aplicaciones de terceros","Inventario de terceros no disponible.");};
-    let mut findings=Vec::new();let mut complete=0usize;
-    for name in third{
-        let Some(p)=analysis.packages.iter().find(|p|&p.package==name&&p.scope=="third_party")else{continue;};
-        let mut ok=p.error.is_none()&&!p.apks.is_empty();
-        for a in &p.apks{
-            if a.error.is_some()||a.sha256.is_none(){ok=false;}
-            for engine in ["ClamAV","Quark"]{
-                match a.engines.iter().find(|e|e.engine==engine){
-                    Some(e) if crate::scan_policy::mandatory_result(engine,e.status)=>{
-                        if engine=="ClamAV"&&e.status=="finding"{findings.push(format!("{name} · {engine} · {} · {}",e.detail,e.evidence.join(" | ")));}
-                    },
-                    _=>ok=false,
+// Static risk indicators are intentionally narrower than a proof of protection
+// or espionage. Each test earns only its own points, never an unknown's points.
+const SECURITY_CATEGORIES:&[(&str,u8,&[(&str,u8)])]=&[
+    ("cve",20,&[("cve",20)]),
+    ("integrity",20,&[("boot",5),("lock",5),("selinux",5),("production_integrity",5)]),
+    ("isolation",15,&[("shared_identity",5),("elevated_privileges",5),("root_indicators",5)]),
+    ("patch",10,&[("patch_age",5),("update_policy",5)]),
+    ("installation",10,&[("unknown_sources",5),("silent_install",5)]),
+    ("data_protection",10,&[("encryption",5),("screen_lock",5)]),
+    ("dynamic_security",10,&[("dynamic_security",10)]),
+    ("administration",5,&[("debug_exposure",5)]),
+];
+const PRIVACY_CATEGORIES:&[(&str,u8,&[(&str,u8)])]=&[
+    ("permissions",20,&[("camera_mic",5),("communications_data",5),("location_data",5),("files_identifiers",5)]),
+    ("code",15,&[("collection_code",5),("persistence_code",5),("remote_code",5)]),
+    ("special_access",10,&[("accessibility_review",4),("notification_review",3),("keyboard_admin_review",3)]),
+    ("tracking",10,&[("advertising_tracking",5),("telemetry_tracking",5)]),
+    ("user_control",10,&[("permission_control",5),("uninstall_control",5)]),
+    ("dynamic_privacy",35,&[("dynamic_privacy",35)]),
+];
+const SECURITY_CRITICAL:&[&str]=&["cve","boot","lock","selinux","root_indicators"];
+fn measured(status:Status)->bool{matches!(status,Status::Pass|Status::Warning)}
+fn domain_score(checks:&[Check],domain:&str,categories_def:&[(&'static str,u8,&[(&'static str,u8)])],critical:&[&str])->DomainAssessment{
+    let lookup=|id:&str|checks.iter().find(|c|c.domain==domain&&c.id==id);
+    let mut categories=Vec::new();
+    for &(id,weight,items) in categories_def{
+        let mut earned=0.0;let mut covered=0.0;let mut simulated=0;
+        for &(test,points) in items{
+            let Some(c)=lookup(test)else{continue;};
+            match c.status{
+                Status::Pass=>{covered+=f64::from(points);earned+=f64::from(points);},
+                Status::Warning=>{covered+=f64::from(points);earned+=f64::from(points.saturating_sub(c.penalty_points.unwrap_or(points)));},
+                Status::Simulated=>{simulated+=points;earned+=f64::from(points);},
+                _=>{}
+            }
+        }
+        categories.push(CategoryScore{id,weight,earned,covered,simulated});
+    }
+    let covered=categories.iter().map(|c|c.covered).sum::<f64>() as u8;
+    let simulated_points=categories.iter().map(|c|c.simulated).sum::<u8>();
+    let earned=categories.iter().map(|c|c.earned).sum::<f64>() as u8;
+    let evaluation_coverage=covered+simulated_points;
+    let critical_known=critical.iter().all(|id|lookup(id).is_some_and(|c|measured(c.status)));
+    // A numeric development score is useful even with incomplete static data.
+    // Unknown points are unearned, not failed. No simulated audit can pass a real shield.
+    let score=if covered>0{Some(earned)}else{None};
+    let simulation_complete=evaluation_coverage==100&&critical_known;
+    let verdict="inconclusive";
+    let detail=format!("Índice de desarrollo SIMULADO. {covered} puntos de cobertura real, {simulated_points} puntos asumidos, {} puntos sin evaluar. {}. No acredita protección ni ausencia de espionaje. Las pruebas sin datos no suman.",100-evaluation_coverage,if simulation_complete{"Todas las pruebas estáticas ponderadas tienen resultado"}else{"Simulación parcial: faltan pruebas reales o críticas"});
+    DomainAssessment{score,verdict,coverage:Some(covered),simulated_points,evaluation_coverage,simulation_complete,categories,detail}
+}
+fn security_score(checks:&[Check])->DomainAssessment{domain_score(checks,"security",SECURITY_CATEGORIES,SECURITY_CRITICAL)}
+fn privacy_score(checks:&[Check])->DomainAssessment{domain_score(checks,"privacy",PRIVACY_CATEGORIES,&[])}
+fn simulated_checks()->Vec<Check>{
+    vec![
+        check("dynamic_security","network_security","Pruebas dinámicas de protección (simuladas)",Status::Simulated,"10/10 puntos asumidos para desarrollo. No ejecutadas: cumplimiento efectivo de restricciones y protección de datos en tránsito.",vec![]),
+        check("dynamic_privacy","network","Auditoría dinámica de privacidad (simulada)",Status::Simulated,"35/35 puntos asumidos para desarrollo. No se ha realizado captura, no se ha verificado tráfico ni se ha probado ausencia de espionaje.",vec![]),
+    ]
+}
+fn aggregate_check(checks:&[Check],id:&'static str,module:&'static str,title:&'static str,ids:&[&str])->Check{
+    let found:Vec<_>=ids.iter().filter_map(|id|checks.iter().find(|c|c.id==*id)).collect();
+    let status=if found.len()!=ids.len()||found.iter().any(|c|!measured(c.status)){Status::Unknown}else if found.iter().any(|c|c.status==Status::Warning){Status::Warning}else{Status::Pass};
+    check(id,module,title,status,"Agregación de indicadores declarados; no es una atestación independiente.",found.iter().map(|c|format!("{}: {:?} · {}",c.title,c.status,c.evidence.join(", "))).collect())
+}
+fn review_check(id:&'static str,module:&'static str,title:&'static str,complete:bool,evidence:Vec<String>,detail:&str,points:u8)->Check{
+    let status=if !complete{Status::Unknown}else if evidence.is_empty(){Status::Pass}else{Status::Warning};
+    let mut c=check(id,module,title,status,detail,evidence);
+    // Exposure, not proof of wrongdoing: provisional half-credit for a
+    // reviewable, completely observed risk indicator.
+    if status==Status::Warning{c.penalty_points=Some(points.div_ceil(2));}
+    c
+}
+#[derive(Serialize,Default)]
+struct AppExposure{
+    package:String,scope:&'static str,granted:Vec<String>,privileged:Option<bool>,app_id:Option<u32>,
+    fixed_runtime:Vec<String>,behavior:Vec<String>,trackers:Vec<String>,code_complete:bool,trackers_complete:bool,
+    special_access:Vec<String>,
+}
+fn app_complete(p:&privacy::PackageResult,engine:&str)->bool{
+    p.error.is_none()&&!p.apks.is_empty()&&p.apks.iter().all(|a|a.error.is_none()&&a.sha256.is_some()&&a.engines.iter().any(|e|e.engine==engine&&matches!(e.status,"info"|"finding")))
+}
+fn app_exposures(known:&BTreeSet<String>,system:&[String],data:Option<&PermissionData>,analysis:&privacy::ScanReport,checks:&[Check])->Vec<AppExposure>{
+    known.iter().map(|name|{
+        let p=analysis.packages.iter().find(|p|&p.package==name);
+        let mut app=AppExposure{package:name.clone(),scope:if system.contains(name){"system"}else{"third_party"},..AppExposure::default()};
+        if let Some(d)=data{
+            app.granted=d.grants.get(name).into_iter().flatten().cloned().collect();
+            app.privileged=d.privilege_observed.contains(name).then(||d.privileged.contains(name));
+            app.app_id=d.app_ids.get(name).copied();
+            app.fixed_runtime=d.fixed_runtime.get(name).into_iter().flatten().cloned().collect();
+        }
+        if let Some(p)=p{
+            app.code_complete=app_complete(p,"Quark");
+            app.trackers_complete=app_complete(p,"Exodus");
+            let mut behavior=BTreeSet::new();let mut trackers=BTreeSet::new();
+            for e in p.apks.iter().flat_map(|a|a.engines.iter()){
+                if e.engine=="Quark"&&e.status=="info"{behavior.extend(e.evidence.iter().cloned());}
+                if e.engine=="Exodus"&&matches!(e.status,"info"|"finding"){trackers.extend(e.evidence.iter().filter(|v|v.starts_with("Rastreador ")).cloned());}
+            }
+            app.behavior=behavior.into_iter().collect();app.trackers=trackers.into_iter().collect();
+        }
+        for id in ["enabled_accessibility_services","enabled_notification_listeners","enabled_input_methods","default_input_method","always_on_vpn_app","owners"]{
+            if checks.iter().find(|c|c.id==id).is_some_and(|c|c.evidence.iter().any(|e|e==name||e.strip_prefix(name).is_some_and(|s|s.starts_with('/')))){
+                app.special_access.push(id.into());
+            }
+        }
+        app
+    }).collect()
+}
+const MIC_CAMERA:&[&str]=&["RECORD_AUDIO","CAMERA","CAPTURE_AUDIO_OUTPUT","CAPTURE_VIDEO_OUTPUT","CAPTURE_AUDIO_HOTWORD"];
+const COMMUNICATIONS:&[&str]=&["READ_SMS","RECEIVE_SMS","SEND_SMS","READ_CALL_LOG","WRITE_CALL_LOG","READ_CONTACTS","WRITE_CONTACTS","READ_CALENDAR","WRITE_CALENDAR"];
+const LOCATION:&[&str]=&["ACCESS_FINE_LOCATION","ACCESS_COARSE_LOCATION","ACCESS_BACKGROUND_LOCATION"];
+const FILES_IDS:&[&str]=&["READ_MEDIA_IMAGES","READ_MEDIA_VIDEO","READ_MEDIA_AUDIO","READ_MEDIA_VISUAL_USER_SELECTED","READ_EXTERNAL_STORAGE","WRITE_EXTERNAL_STORAGE","MANAGE_EXTERNAL_STORAGE","READ_PHONE_NUMBERS","READ_PHONE_STATE","READ_PRIVILEGED_PHONE_STATE","GET_ACCOUNTS","READ_LOGS","ACCESS_MEDIA_LOCATION"];
+fn has_any(app:&AppExposure,permissions:&[&str])->bool{app.granted.iter().any(|p|permissions.contains(&p.as_str()))}
+fn correlated_permissions(apps:&[AppExposure],group:&[&str])->Vec<String>{
+    // Mere grants to an ordinary application are not scored as abuse.
+    // Report combinations of sensitive access with elevated privilege,
+    // a known tracking library, or an active sensitive special access.
+    apps.iter().filter(|p|has_any(p,group)&&(p.privileged==Some(true)||!p.trackers.is_empty()||!p.special_access.is_empty())).map(|p|{
+        let permissions=p.granted.iter().filter(|v|group.contains(&v.as_str())).cloned().collect::<Vec<_>>().join(", ");
+        format!("{} · {} · {} · privilegiada: {:?} · {} rastreadores · accesos especiales: {}",p.package,p.scope,permissions,p.privileged,p.trackers.len(),p.special_access.join(", "))
+    }).collect()
+}
+fn behavior_group(rule:&str,labels:&BTreeMap<String,BTreeSet<String>>,group:&str)->bool{
+    let mut fields=rule.splitn(3," · ");
+    let confidence=fields.next().unwrap_or("");
+    if !matches!(confidence,"80%"|"100%"){return false;}
+    let id=fields.next().unwrap_or("");
+    let description=fields.next().unwrap_or("").to_ascii_lowercase();
+    let has_label=|names:&[&str]|labels.get(id).is_some_and(|l|names.iter().any(|n|l.contains(*n)));
+    let has=|words:&[&str]|words.iter().any(|w|description.contains(w));
+    match group{
+        "collection_code"=>has_label(&["collection","camera","location","sms","contact","microphone"])||has(&["record audio","call log","contact list","get location","read sms","take picture","device id"]),
+        "persistence_code"=>has_label(&["persistence"])||has(&["boot completed","boot_completed","start foreground service","schedule a job","schedule an alarm","restart service"]),
+        "remote_code"=>has_label(&["command","dynamic loading","dynamic code loading","remote control"])||has(&["execute command","execute shell","dexclassloader","load dex","load a dex","download and execute","remote command"]),
+        _=>false,
+    }
+}
+fn rule_labels(root:&str)->BTreeMap<String,BTreeSet<String>>{
+    let mut result=BTreeMap::new();
+    if let Ok(entries)=std::fs::read_dir(crate::updates::paths(std::path::Path::new(root)).rules){
+        for entry in entries.flatten().filter(|e|e.path().extension().is_some_and(|x|x=="json")){
+            let Ok(name)=entry.file_name().into_string()else{continue;};
+            if let Ok(data)=std::fs::read(entry.path()){
+                if let Ok(rule)=serde_json::from_slice::<serde_json::Value>(&data){
+                    let labels=rule.get("label").and_then(|v|v.as_array()).into_iter().flatten().filter_map(|v|v.as_str()).map(|s|s.to_ascii_lowercase()).collect();
+                    result.insert(name,labels);
                 }
             }
         }
-        if ok{complete+=1;}
     }
-    let status=if complete!=third.len(){Status::Unknown}else if !findings.is_empty(){Status::Warning}else{Status::Pass};
-    check("third_party_local","external_malware","Análisis local de aplicaciones de terceros",status,format!("{complete}/{} paquetes con todos los APK y resultados de ambos motores. Solo las coincidencias de firmas de ClamAV penalizan esta categoría; Quark aporta evidencia de comportamiento, no diagnóstico de malware. Ambos análisis deben estar completos. Una coincidencia no compensa la falta de cobertura de otros APK. La clasificación Android no prueba que la app se instalara después de la compra.",third.len()),findings)
+    result
 }
-const SECURITY_CATEGORIES:&[(&str,u8,&[(&str,u8)])]=&[
-        ("malware",30,&[("third_party_local",30)]),
-        ("cve",20,&[("cve",20)]),
-        ("integrity",20,&[("boot",5),("lock",4),("verity",2),("selinux",4),("debug",2),("secure",1),("build_type",1),("tags",1)]),
-        ("patch",15,&[("patch_age",15)]),
-        ("root",10,&[("root_indicators",10)]),
-        ("configuration",5,&[("encryption",2),("unknown_sources",1),("screen_lock",2)]),
+fn code_catalog_supports(root:&str,labels:&BTreeMap<String,BTreeSet<String>>,group:&str)->bool{
+    // Do not score absence of patterns if no applicable rule exists in the catalogue.
+    let rules=crate::updates::paths(std::path::Path::new(root)).rules;
+    labels.keys().any(|id|{
+        let Some(v)=std::fs::read(rules.join(id)).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())else{return false;};
+        let crime=v.get("crime").and_then(|x|x.as_str()).unwrap_or("");
+        behavior_group(&format!("100% · {id} · {crime}"),labels,group)
+    })
+}
+fn tracking_classes(root:&str)->BTreeMap<String,String>{
+    // Use the catalogue's declared categories, not guessed company names.
+    let path=crate::updates::paths(std::path::Path::new(root)).trackers;
+    let Some(value)=std::fs::read(path).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())else{return BTreeMap::new();};
+    value.get("trackers").and_then(|v|v.as_object()).into_iter().flat_map(|v|v.values()).filter_map(|v|{
+        let id=v.get("id")?.as_u64()?.to_string();
+        let categories=v.get("categories")?.as_array()?;
+        let words=categories.iter().filter_map(|x|x.as_str()).map(|x|x.to_ascii_lowercase()).collect::<Vec<_>>().join(" ");
+        Some((id,words))
+    }).collect()
+}
+fn tracking_group(entry:&str,categories:&BTreeMap<String,String>,advertising:bool)->bool{
+    let Some(id)=entry.strip_prefix("Rastreador ").and_then(|v|v.split_once(" · ").map(|x|x.0))else{return false;};
+    categories.get(id).is_some_and(|s|if advertising{s.contains("advertis")}else{s.contains("analytics")||s.contains("crash")||s.contains("profil")||s.contains("identification")||s.contains("telemetry")})
+}
+fn static_checks(checks:&[Check],known:Option<&BTreeSet<String>>,data:Option<&PermissionData>,analysis:&privacy::ScanReport,apps:&[AppExposure],root:&str)->Vec<Check>{
+    let mut result=vec![
+        aggregate_check(checks,"production_integrity","integrity","Integridad declarada de la compilación",&["verity","build_type","tags"]),
+        aggregate_check(checks,"debug_exposure","administration","Protección de depuración",&["debug","secure"]),
+        unknown("update_policy","patch","Política de actualizaciones","No se puede confirmar el compromiso de soporte del fabricante ni la disponibilidad de OTA sin una fuente independiente por modelo."),
     ];
-const SECURITY_CRITICAL:&[&str]=&["third_party_local","cve","boot","lock","selinux","root_indicators"];
-fn observed(c:&Check)->bool{matches!(c.status,Status::Pass|Status::Warning)}
-fn security_preflight(checks:&[Check])->Option<(String,String)>{
-    // Malware is still pending. Assume the best possible result for that one
-    // test, but never turn another unknown into a pass.
-    let available=|id:&str|id=="third_party_local"||checks.iter().any(|c|c.domain=="security"&&c.id==id&&observed(c));
-    let missing=SECURITY_CRITICAL.iter().filter(|id|!available(id)).map(|id|{
-        checks.iter().find(|c|c.id==*id).map(|c|format!("{}: {}",c.title,c.detail)).unwrap_or_else(||format!("{id}: sin resultado"))
-    }).collect::<Vec<_>>();
-    if !missing.is_empty(){return Some(("Comprobaciones críticas no concluyentes".into(),missing.join("\n")));}
-    let possible:u16=SECURITY_CATEGORIES.iter().flat_map(|(_,_,items)|items.iter()).filter(|(id,_)|available(id)).map(|(_,weight)|u16::from(*weight)).sum();
-    if possible<80{Some(("Cobertura insuficiente".into(),format!("Incluso completando el análisis de malware, la cobertura máxima es del {possible} %. Se exige el 80 %.")))}else{None}
-}
-fn security_score(checks:&[Check])->DomainAssessment{
-    // Provisional policy: 100 points, unknown tests earn zero and lower coverage.
-    // Warning means evidence of a risk, not proof of compromise.
-    let lookup=|id:&str| checks.iter().find(|c|c.domain=="security"&&c.id==id).map(|c|c.status).unwrap_or(Status::Unknown);
-    let mut categories=Vec::new();
-    for &(id,weight,items) in SECURITY_CATEGORIES{
-        let mut earned=0.0;let mut covered=0.0;
-        for &(test,points) in items{
-            match lookup(test){Status::Pass=>{earned+=f64::from(points);covered+=f64::from(points);},Status::Warning=>{covered+=f64::from(points);if let Some(penalty)=checks.iter().find(|c|c.domain=="security"&&c.id==test).and_then(|c|c.penalty_points){earned+=f64::from(points.saturating_sub(penalty));}},_=>{}}
-        }
-        categories.push(CategoryScore{id,weight,earned,covered});
+    let complete=known.is_some_and(|k|!k.is_empty()&&data.is_some_and(|d|d.packages.len()==k.len()&&d.user_packages.len()==k.len()));
+    let privileged_complete=complete&&apps.iter().all(|a|a.privileged.is_some());
+    let code_complete=known.is_some_and(|k|!k.is_empty()&&apps.len()==k.len()&&apps.iter().all(|a|a.code_complete));
+    let trackers_complete=known.is_some_and(|k|!k.is_empty()&&apps.len()==k.len()&&apps.iter().all(|a|a.trackers_complete));
+    let special_ids=["enabled_accessibility_services","enabled_notification_listeners","enabled_input_methods","default_input_method","always_on_vpn_app","owners"];
+    let special_complete=special_ids.iter().all(|id|checks.iter().any(|c|c.id==*id&&c.status!=Status::Unknown));
+    let mut uid_packages:BTreeMap<u32,Vec<&AppExposure>>=BTreeMap::new();
+    for a in apps{if let Some(id)=a.app_id{uid_packages.entry(id).or_default().push(a);}}
+    let shared=uid_packages.iter().filter(|(_,p)|p.len()>1&&p.iter().any(|a|a.scope=="third_party")).map(|(id,p)|format!("UID {id}: {}",p.iter().map(|a|a.package.as_str()).collect::<Vec<_>>().join(", "))).collect();
+    result.push(review_check("shared_identity","isolation","Identidades compartidas de aplicaciones",complete&&apps.iter().all(|a|a.app_id.is_some()),shared,"Comprueba UID declarados compartidos con aplicaciones de terceros. No demuestra el aislamiento efectivo de procesos ni cubre todos los mecanismos IPC.",5));
+    let privileged=apps.iter().filter(|a|a.privileged==Some(true)&&has_any(a,&["WRITE_SECURE_SETTINGS","INTERACT_ACROSS_USERS_FULL","MANAGE_USERS","INSTALL_PACKAGES","DELETE_PACKAGES"])&&(has_any(a,MIC_CAMERA)||has_any(a,COMMUNICATIONS)||!a.trackers.is_empty())).map(|a|format!("{}: {}",a.package,a.granted.join(", "))).collect();
+    result.push(review_check("elevated_privileges","isolation","Combinaciones de privilegios elevados",privileged_complete&&trackers_complete,privileged,"Busca combinaciones de privilegios administrativos y accesos sensibles o rastreadores. Una función legítima puede requerirlos.",5));
+    let installers=apps.iter().filter(|a|has_any(a,&["INSTALL_PACKAGES","DELETE_PACKAGES"])).map(|a|format!("{} · {} · {}",a.package,a.scope,a.granted.join(", "))).collect();
+    result.push(review_check("silent_install","configuration","Capacidad privilegiada de instalar paquetes",complete,installers,"Permisos de instalación o eliminación concedidos; indica superficie de exposición, no una instalación silenciosa demostrada.",5));
+    for (id,title,group) in [("camera_mic","Micrófono y cámara",MIC_CAMERA),("communications_data","Contactos, mensajes y llamadas",COMMUNICATIONS),("location_data","Ubicación",LOCATION),("files_identifiers","Archivos e identificadores",FILES_IDS)]{
+        result.push(review_check(id,"permissions",title,privileged_complete&&trackers_complete&&special_complete,correlated_permissions(apps,group),"Permisos concedidos en combinación con privilegios, rastreadores o accesos especiales. AppOps, accesos históricos y uso real requieren comprobaciones adicionales.",5));
     }
-    let covered=categories.iter().map(|c|c.covered).sum::<f64>() as u8;
-    let earned=categories.iter().map(|c|c.earned).sum::<f64>() as u8;
-    let missing=SECURITY_CRITICAL.iter().any(|id|!matches!(lookup(id),Status::Pass|Status::Warning));
-    let warnings=checks.iter().any(|c|c.domain=="security"&&c.status==Status::Warning);
-    let score=if covered>=80&&!missing{Some(earned)}else{None};
-    let verdict=if score==Some(100)&&covered==100&&!warnings{"passed"}else{"inconclusive"};
-    DomainAssessment{score,verdict,coverage:Some(covered),categories,detail:if score.is_none(){
-        "Índice no emitido: cobertura inferior al 80 % o comprobaciones críticas no concluyentes.".into()
-    }else{"Índice provisional de evidencias observadas; no es una probabilidad de seguridad. Las pruebas desconocidas no suman puntos.".into()}}
+    let labels=rule_labels(root);
+    for (id,title) in [("collection_code","Patrones de recopilación de datos"),("persistence_code","Patrones de persistencia"),("remote_code","Patrones de ejecución y carga dinámica") ]{
+        let evidence=apps.iter().filter(|a|a.privileged==Some(true)||!a.granted.is_empty()||!a.trackers.is_empty()).flat_map(|a|a.behavior.iter().filter(|r|behavior_group(r,&labels,id)).map(move |r|format!("{} · {} · {r}",a.package,a.scope))).collect();
+        result.push(review_check(id,"code",title,code_complete&&complete&&code_catalog_supports(root,&labels,id),evidence,"Coincidencias Quark de 80–100 % en categorías de reglas pertinentes, correlacionadas con accesos declarados. Son capacidades de código, no prueba de ejecución.",5));
+    }
+    for (id,title,ids,points) in [("accessibility_review","Servicios de accesibilidad",&["enabled_accessibility_services"][..],4),("notification_review","Lectores de notificaciones",&["enabled_notification_listeners"][..],3),("keyboard_admin_review","Teclados y administración",&["default_input_method","enabled_input_methods","owners"][..],3)]{
+        let found:Vec<_>=ids.iter().filter_map(|i|checks.iter().find(|c|c.id==*i)).collect();
+        let evidence=apps.iter().filter(|a|a.special_access.iter().any(|v|ids.contains(&v.as_str()))&&(!a.trackers.is_empty()||a.privileged==Some(true)&&has_any(a,COMMUNICATIONS))).map(|a|format!("{} · {} · {} rastreadores",a.package,a.special_access.join(", "),a.trackers.len())).collect();
+        result.push(review_check(id,"permissions",title,found.len()==ids.len()&&found.iter().all(|c|c.status!=Status::Unknown)&&privileged_complete&&trackers_complete,evidence,"Componentes habilitados correlacionados con rastreadores o permisos sensibles privilegiados. La mera presencia de un teclado o servicio no supone abuso.",points));
+    }
+    let tracking=tracking_classes(root);
+    for (id,title,advertising) in [("advertising_tracking","Rastreadores publicitarios",true),("telemetry_tracking","Telemetría y seguimiento",false)]{
+        let categorized=apps.iter().flat_map(|a|a.trackers.iter()).all(|v|v.strip_prefix("Rastreador ").and_then(|s|s.split_once(" · ").map(|x|x.0)).is_some_and(|id|tracking.contains_key(id)));
+        let evidence=apps.iter().flat_map(|a|a.trackers.iter().filter(|t|tracking_group(t,&tracking,advertising)).map(move |t|format!("{} · {} · {t}",a.package,a.scope))).collect();
+        result.push(review_check(id,"tracking",title,trackers_complete&&!tracking.is_empty()&&categorized,evidence,"Presencia estática de bibliotecas según las categorías del catálogo Exodus. No acredita transmisión ni uso efectivo.",5));
+    }
+    let flags_complete=complete&&data.is_some_and(|d|d.runtime_grants.iter().all(|(p,grants)|d.runtime_flags_known.get(p).is_some_and(|f|grants.is_subset(f))));
+    let fixed=apps.iter().filter(|a|!a.fixed_runtime.is_empty()).map(|a|format!("{}: {}",a.package,a.fixed_runtime.join(", "))).collect();
+    result.push(review_check("permission_control","user_control","Restricciones declaradas a la revocación",flags_complete,fixed,"Flags SYSTEM_FIXED y POLICY_FIXED de permisos de ejecución concedidos. No se revocan permisos ni se prueba la revocación efectiva.",5));
+    let factory=analysis.packages.iter().filter(|p|p.origin_hint=="factory_partition").map(|p|p.package.clone()).collect();
+    result.push(review_check("uninstall_control","user_control","Aplicaciones en particiones de fábrica",known.is_some_and(|k|!k.is_empty()&&analysis.packages.len()==k.len()&&analysis.packages.iter().all(|p|p.error.is_none()&&!p.apks.is_empty()&&p.origin_hint!="unknown")),factory,"Identifica APK de particiones de fábrica: su base no se elimina como una aplicación ordinaria. No comprueba si pueden deshabilitarse; no modifica el teléfono.",5));
+    result
 }
 #[derive(Default)]
 struct CveCandidate {base:bool,penalty:u8,details:BTreeSet<String>}
@@ -369,7 +535,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     if status==Status::Warning{result.penalty_points=Some(penalty);}
     result
 }
-pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool)->Result<Report,String>{
+pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,_phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool)->Result<Report,String>{
     let gate=Gate::new(!partial_mode,cancel);
     progress("Comprobación inicial de requisitos de seguridad".into());
     if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
@@ -426,24 +592,15 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
     let known=match (&system_packages,&third_party_packages){(Some(a),Some(b))=>Some(a.iter().chain(b).cloned().collect::<BTreeSet<_>>()),_=>None};
     checks.push(root_check(path,serial,known.as_ref()));
     if user.is_none(){checks.push(unknown("unknown_sources","configuration","Instalación desde fuentes desconocidas","Usuario activo desconocido."));checks.push(unknown("screen_lock","configuration","Bloqueo de pantalla","Usuario activo desconocido."));}
-    if user.is_none()||third_party_packages.is_none(){
-        gate.block("preflight","Inventario de seguridad incompleto",inventory_errors.join("\n"));
-    }
-    if let Some((title,detail))=security_preflight(&checks){gate.block("preflight",title,detail);}
+    // Each index is independent: missing security evidence must not prevent
+    // collecting privacy evidence. Only transport/cancellation can stop the run.
     let system=system_packages.as_deref().unwrap_or(&[]);
     let third=third_party_packages.as_deref().unwrap_or(&[]);
     let engines=if gate.stopped(){vec![]}else{
         progress("Verificando disponibilidad de los motores locales".into());
         privacy::engine_metadata(analyzers)
     };
-    if !third.is_empty(){
-        for name in ["ClamAV","Quark"]{
-            if !engines.iter().any(|e|e.engine==name&&e.status=="info"){
-                let detail=engines.iter().find(|e|e.engine==name).map(|e|e.detail.clone()).unwrap_or_else(||"Motor no disponible.".into());
-                gate.block("preflight",format!("Motor obligatorio: {name}"),detail);
-            }
-        }
-    }
+    let mut permission_data=None;
     // Configuration/permissions are live observations, not trusted cache hits.
     if !gate.stopped(){
         if let Some(user)=user.as_deref(){
@@ -463,43 +620,31 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
         }
         if let (Some(a),Some(b))=(&system_packages,&third_party_packages){
             let known:BTreeSet<_>=a.iter().chain(b).cloned().collect();
-            checks.extend(permission_checks(path,serial,user,&known));
+            let (permission_results,data)=permission_checks(path,serial,user,&known);checks.extend(permission_results);permission_data=data;
         }else{checks.push(unknown("grants","permissions","Permisos sensibles concedidos","Inventario incompleto."));}
         }
     }
-    let network=if gate.stopped(){
-        privacy::empty_network("Captura no realizada: auditoría interrumpida antes del análisis de red.")
-    }else if !capture_network{
-        session.clear_network();
-        privacy::empty_network("Captura automática desactivada.")
-    }else{
-        // Reuse a historical sample only within the same device/session,
-        // same boot/user/inventory and unchanged tracker signatures.
-        let key=match (user.as_deref(),get(&observations,"fingerprint"),privacy::network_revision(analyzers),shell(path,serial,&["cat","/proc/sys/kernel/random/boot_id"]).ok()){
-            (Some(user),Some(fingerprint),Some(rev),Some(boot)) if !boot.is_empty()&&system_packages.is_some()&&third_party_packages.is_some()=>serde_json::to_string(&(serial,user,fingerprint,boot,system,third,rev)).ok(),
-            _=>None,
-        };
-        if let Some(cached)=key.as_deref().and_then(|k|session.network(k)){
-            progress("Recuperando muestra de red de esta sesión".into());cached
-        }else{
-            session.clear_network();
-            let captured=privacy::automatic_network(path,serial,user.as_deref(),system,third,analyzers,true,progress,cancel,phone);
-            if let Some(key)=key{session.save_network(key,&captured);}
-            captured
-        }
-    };
+    // The future dynamic test suite is intentionally NOT run. This development
+    // assumption must remain distinct from all real observations.
+    session.clear_network();
+    let network=privacy::empty_network("SIMULACIÓN: ninguna captura de red ejecutada. Los puntos dinámicos asumidos figuran por separado en ambos índices.");
     let analysis=if gate.stopped(){privacy::empty_analysis(system,third,engines,network,&gate)}else{
         privacy::scan(path,serial,user.as_deref().unwrap_or("0"),system,third,analyzers,network,engines,progress,cancel,&gate,session)
     };
-    let engine_findings=analysis.packages.iter().filter(|p|p.scope=="system").flat_map(|p|p.apks.iter().flat_map(move |a|a.engines.iter().filter(|e|e.status=="finding").map(move |e|format!("{} · {} · {}",p.package,e.engine,e.detail)))).collect::<Vec<_>>();
-    checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
-    checks.push(malware_check(&analysis,third_party_packages.as_deref()));
-    checks.push(check("network_import","network","Conexiones PCAPdroid",if analysis.network.status=="finding"{Status::Warning}else if analysis.network.status=="info"{Status::Info}else{Status::Unknown},analysis.network.detail.clone(),vec![]));
+    let empty_known=BTreeSet::new();
+    let application_exposure=app_exposures(known.as_ref().unwrap_or(&empty_known),system,permission_data.as_ref(),&analysis,&checks);
+    let static_results=static_checks(&checks,known.as_ref(),permission_data.as_ref(),&analysis,&application_exposure,analyzers);
+    checks.extend(static_results);
+    checks.extend(simulated_checks());
     let blocker=gate.reason();
     let mut security=security_score(&checks);
-    if let Some(reason)=&blocker{security.score=None;security.verdict="inconclusive";security.detail=format!("Auditoría interrumpida: {}. {}",reason.title,reason.detail);}else if analysis.cancelled{security.score=None;security.verdict="inconclusive";security.detail="Auditoría cancelada: informe parcial, sin índice de seguridad.".into();}
-    Ok(Report{methodology:"security-evidence-v0.7",blocker,partial_mode,observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy:DomainAssessment::inconclusive(),analysis})
+    let mut privacy=privacy_score(&checks);
+    if blocker.is_some()||analysis.cancelled{
+        for assessment in [&mut security,&mut privacy]{assessment.score=None;assessment.verdict="inconclusive";assessment.simulation_complete=false;assessment.detail="Auditoría interrumpida: informe parcial sin puntuación vigente.".into();}
+    }
+    Ok(Report{methodology:"protection-privacy-simulation-v1",blocker,partial_mode,observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure})
 }
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -514,20 +659,6 @@ mod tests{
         assert_eq!(parse_appops("com.test.app").unwrap(),vec!["com.test.app"]);
         assert!(parse_appops("").is_none());
         assert!(parse_appops("Error: unknown operation").is_none());
-    }
-    #[test]fn preflight_does_not_require_malware_before_scan(){
-        let mut checks:Vec<_>=SECURITY_CATEGORIES.iter().flat_map(|(module,_,items)|items.iter().map(move |(id,_)|check(id,if *module=="malware"{"external_malware"}else{module},id,Status::Pass,"fixture",vec![]))).filter(|c|c.id!="third_party_local").collect();
-        assert!(security_preflight(&checks).is_none());
-        checks.iter_mut().find(|c|c.id=="boot").unwrap().status=Status::Warning;
-        assert!(security_preflight(&checks).is_none());
-        checks.iter_mut().find(|c|c.id=="boot").unwrap().status=Status::Unknown;
-        assert!(security_preflight(&checks).is_some());
-    }
-    #[test]fn finding_does_not_hide_incomplete_malware_coverage(){
-        let first=privacy::PackageResult{package:"a".into(),scope:"third_party",installer:None,origin_hint:"unknown",error:None,apks:vec![privacy::ApkResult{remote_path:"/a.apk".into(),sha256:Some("sha".into()),bytes:Some(1),error:None,engines:vec![privacy::EngineResult{elapsed_ms:None,engine:"ClamAV",status:"finding",detail:"fixture".into(),evidence:vec![]},privacy::EngineResult{elapsed_ms:None,engine:"Quark",status:"info",detail:"fixture".into(),evidence:vec![]}]}]};
-        let analysis=privacy::ScanReport{engine_times_ms:BTreeMap::new(),cancelled:false,cache_hits:0,transfers_reused:0,packages:vec![first],engines:vec![],network:privacy::empty_network("fixture"),elapsed_seconds:0,unprocessed:1};
-        let check=malware_check(&analysis,Some(&["a".into(),"b".into()]));
-        assert_eq!(check.status,Status::Unknown);assert!(!check.evidence.is_empty());
     }
     #[test]fn deduplicate_cves_by_identifier_and_distinguish_variants(){
         let patch=NaiveDate::from_ymd_opt(2026,11,5).unwrap();
@@ -545,16 +676,26 @@ mod tests{
         assert_eq!(findings["CVE-2026-1235"].penalty,0);
     }
     #[test]fn score_missing_never_passes(){
-        let a=security_score(&[]);assert_eq!(a.score,None);assert_eq!(a.coverage,Some(0));
-        assert_eq!(a.verdict,"inconclusive");
+        let a=security_score(&[]);assert_eq!(a.score,None);assert_eq!(a.coverage,Some(0));assert_eq!(a.verdict,"inconclusive");
+        let p=privacy_score(&simulated_checks());assert_eq!(p.score,None);assert_eq!(p.coverage,Some(0));assert_eq!(p.simulated_points,35);
     }
-    #[test]fn score_complete_and_warning(){
-        let ids=[("third_party_local","external_malware"),("cve","cve"),("boot","integrity"),("lock","integrity"),("verity","integrity"),("selinux","integrity"),("debug","integrity"),("secure","integrity"),("build_type","integrity"),("tags","integrity"),("patch_age","patch"),("root_indicators","root"),("encryption","configuration"),("unknown_sources","configuration"),("screen_lock","configuration")];
-        let mut checks:Vec<_>=ids.iter().map(|&(id,module)|check(id,module,id,Status::Pass,"fixture",vec![])).collect();
-        let a=security_score(&checks);assert_eq!(a.score,Some(100));assert_eq!(a.coverage,Some(100));
-        checks[0].status=Status::Warning;let a=security_score(&checks);assert_eq!(a.score,Some(70));assert_eq!(a.verdict,"inconclusive");
-        checks[0].status=Status::Unknown;assert_eq!(security_score(&checks).score,None);
-        checks[0].status=Status::Pass;checks[1].status=Status::Warning;checks[1].penalty_points=Some(12);assert_eq!(security_score(&checks).score,Some(88));
+    #[test]fn simulated_weights_and_real_coverage_are_separate(){
+        for (domain,defs,sim) in [("security",SECURITY_CATEGORIES,10),("privacy",PRIVACY_CATEGORIES,35)]{
+            assert_eq!(defs.iter().map(|(_,w,_)|u16::from(*w)).sum::<u16>(),100);
+            let mut checks:Vec<_>=defs.iter().flat_map(|(_,w,items)|{assert_eq!(items.iter().map(|(_,p)|u16::from(*p)).sum::<u16>(),u16::from(*w));items.iter()}).filter(|(id,_)|!id.starts_with("dynamic_")).map(|(id,_)|{let mut c=check(id,"permissions",id,Status::Pass,"fixture",vec![]);c.domain=domain;c}).collect();
+            checks.extend(simulated_checks());
+            let score=domain_score(&checks,domain,defs,&[]);
+            assert_eq!(score.score,Some(100));assert_eq!(score.coverage,Some(100-sim));assert_eq!(score.simulated_points,sim);assert_eq!(score.evaluation_coverage,100);assert!(score.simulation_complete);assert_eq!(score.verdict,"inconclusive");
+            checks[0].status=Status::Unknown;
+            let score=domain_score(&checks,domain,defs,&[]);
+            assert!(score.score.unwrap()<100);assert!(!score.simulation_complete);assert_eq!(score.verdict,"inconclusive");
+        }
+    }
+    #[test]fn risk_review_requires_correlated_evidence(){
+        let mut app=AppExposure{package:"com.test".into(),granted:vec!["RECORD_AUDIO".into()],..AppExposure::default()};
+        assert!(correlated_permissions(&[AppExposure{granted:app.granted.clone(),..AppExposure::default()}],MIC_CAMERA).is_empty());
+        app.privileged=Some(true);assert_eq!(correlated_permissions(&[app],MIC_CAMERA).len(),1);
+        let c=review_check("x","permissions","x",false,vec!["candidate".into()],"fixture",5);assert_eq!(c.status,Status::Unknown);assert!(!c.evidence.is_empty());
     }
     #[test]fn patch_dates(){
         let today=NaiveDate::from_ymd_opt(2026,12,15).unwrap();
