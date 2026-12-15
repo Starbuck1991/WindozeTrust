@@ -56,7 +56,8 @@ fn control(path:&str,serial:&str,user:&str,args:&[&str])->Result<(),String>{
     if out.contains("Error:")||!out.contains("Starting:"){return Err("Android no inició la actividad de control de PCAPdroid.".into());}
     Ok(())
 }
-pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String))->Result<Capture,String>{
+pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String),cancel:&std::sync::atomic::AtomicBool)->Result<Capture,String>{
+    use std::sync::atomic::Ordering;
     if user.parse::<u32>().is_err(){return Err("Usuario Android desconocido.".into());}
     let exe=crate::updates::paths(Path::new(root)).engines.join("exodus/Scripts/python.exe");
     if !exe.is_file(){return Err("Prepara los analizadores antes de capturar tráfico.".into());}
@@ -89,6 +90,7 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     if remote_size(path,serial,&remote).is_some(){return Err("Ya existe el fichero de captura.".into());}
     // Re-check immediately before starting. Never stop a pre-existing VPN.
     if active(path,serial)?||vpn_active(&shell(path,serial,&["dumpsys","connectivity"])?){return Err("Ha aparecido una VPN o captura activa.".into());}
+    if cancel.load(Ordering::Relaxed){return Err("Captura cancelada antes de iniciar la VPN.".into());}
     progress("Red: autoriza el inicio de captura y la VPN en Android".into());
     control(path,serial,user,&["--es","action","start","--es","pcap_dump_mode","pcap_file","--es","pcap_name",&name,
         "--ez","root_capture","false","--ez","tls_decryption","false","--ez","socks5_enabled","false","--ez","auto_block_private_dns","false",
@@ -100,11 +102,11 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
         if start_wait.elapsed()>=Duration::from_secs(90){
             return Err("No se confirmó el inicio de la captura en 90 s. Cancela el diálogo pendiente o detén PCAPdroid en el teléfono si llegó a iniciarse.".into());
         }
-        progress(format!("Red: esperando autorización en Android ({} s)",start_wait.elapsed().as_secs()));
+        if cancel.load(Ordering::Relaxed){progress("Red: cancela la autorización pendiente en Android; si se inició la VPN se detendrá antes de salir.".into());}else{progress(format!("Red: esperando autorización en Android ({} s)",start_wait.elapsed().as_secs()));}
         thread::sleep(Duration::from_secs(2));
     }
     let start=Instant::now();let mut capped=false;
-    while start.elapsed()<Duration::from_secs(SAMPLE){
+    while start.elapsed()<Duration::from_secs(SAMPLE)&&!cancel.load(Ordering::Relaxed){
         if !active(path,serial).unwrap_or(false){break;}
         if remote_size(path,serial,&remote).is_some_and(|n|n>=16*1024*1024-65536){capped=true;break;}
         progress(format!("Red: captura {}/{} s; utiliza el teléfono con normalidad",start.elapsed().as_secs(),SAMPLE));
@@ -121,6 +123,7 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
             thread::sleep(Duration::from_secs(2));
         }
     }
+    if cancel.load(Ordering::Relaxed){let _=shell(path,serial,&["rm","-f",&remote]);return Err("Captura interrumpida tras detener PCAPdroid.".into());}
     let size=remote_size(path,serial,&remote).ok_or("Archivo PCAP no accesible por ADB.")?;
     capped|=size>=16*1024*1024-65536;
     if size<24||size>LIMIT{return Err("Tamaño PCAP fuera de límites.".into());}

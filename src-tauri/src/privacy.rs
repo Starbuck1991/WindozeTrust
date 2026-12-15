@@ -181,19 +181,21 @@ fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path
     let config=match name{"Quark"=>tools.rules(),"Exodus"=>tools.trackers(),_=>work.to_path_buf()};
     let exe=tools.python_for(name);
     let seconds=match name{"Quark"=>30,"APKiD"=>20,_=>20};
+    let mut consecutive_failures=0u8;
     for (local_n,j) in jobs.iter().enumerate(){
         let n=offset+local_n;
         if cancel.load(Ordering::Relaxed){break;}
         if let Some(r)=read_cache(root,name,rev,&j.sha){outcomes.push((n,r,true));continue;}
+        if consecutive_failures>=3{outcomes.push((n,missing(name,"Motor suspendido en este lote tras tres fallos de ejecución consecutivos; se reintentará en el siguiente lote."),false));continue;}
         progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} del lote",local_n+1,jobs.len()));
         let output=work.join(format!("{name}-{n}.json"));let _=fs::remove_file(&output);
         if worker.is_none(){*worker=crate::scan_worker::Worker::new(&exe,script,name,&config,helper).ok();}
         let r=match worker.as_mut(){
             Some(w)=>match w.scan(&j.file,&output,Duration::from_secs(seconds),cancel){
-                Ok(())=>parse_worker(name,&output).unwrap_or_else(|e|missing(name,e)),
-                Err(e)=>{*worker=None;missing(name,e)}
+                Ok(())=>{consecutive_failures=0;parse_worker(name,&output).unwrap_or_else(|e|missing(name,e))},
+                Err(e)=>{if e.contains("excedió")||e.contains("sin respuesta")||e.contains("Protocolo"){consecutive_failures=consecutive_failures.saturating_add(1);}else{consecutive_failures=0;}*worker=None;missing(name,e)}
             },
-            None=>missing(name,"No se pudo iniciar el trabajador del motor.")
+            None=>{consecutive_failures=consecutive_failures.saturating_add(1);missing(name,"No se pudo iniciar el trabajador del motor.")}
         };
         let _=fs::remove_file(&output);
         write_cache(root,rev,&j.sha,&r);
@@ -315,11 +317,11 @@ pub fn network_csv(raw:&str,system:&BTreeSet<String>,third:&BTreeSet<String>,tra
     result.detail=format!("{} conexiones, {} filas inválidas. Captura aportada por el usuario; dispositivo, duración, cobertura, procedencia de las apps y actividad real no autenticados. Las alertas PCAPdroid y coincidencias de dominios requieren revisión; {} reglas de red Exodus, {} incompatibles.",result.connections,result.invalid_rows,result.network_rules,result.skipped_network_rules);
     result
 }
-pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String))->NetworkResult{
+pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String],third:&[String],root:&str,enabled:bool,progress:&dyn Fn(String),cancel:&AtomicBool)->NetworkResult{
     let mut result=NetworkResult{status:"unknown",detail:"Captura automática desactivada.".into(),connections:0,invalid_rows:0,network_rules:0,skipped_network_rules:0,destinations:vec![]};
     if !enabled{return result;}
     let Some(user)=user else{result.detail="Usuario Android desconocido; no se inició captura.".into();return result;};
-    let capture=match crate::pcap::capture(path,serial,user,root,progress){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
+    let capture=match crate::pcap::capture(path,serial,user,root,progress,cancel){Ok(c)=>c,Err(e)=>{result.detail=e;return result;}};
     let sys:BTreeSet<_>=system.iter().cloned().collect();let third:BTreeSet<_>=third.iter().cloned().collect();
     let (rules,skipped)=network_rules(&Tools::new(root).trackers());
     result.network_rules=rules.len();result.skipped_network_rules=skipped;
@@ -397,9 +399,9 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
             if entry.len()==1{unique.push(job);}else{let _=fs::remove_file(job.file);}
         }
         let jobs=unique;
+        let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
         let outcomes=std::thread::scope(|s|{
             let clam=s.spawn(||if enabled.contains("ClamAV"){clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}else{vec![]});
-            let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
             let q=s.spawn(||if worker_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs[..split],root,work.path(),&script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total,0)}else{vec![]});
             let q2=s.spawn(||if worker_ready&&enabled.contains("Quark")&&split<jobs.len(){python_batch("Quark",&tools,&jobs[split..],root,work.path(),&script,&helper,rev("Quark"),&mut quark2,cancel,progress,first,total,split)}else{vec![]});
             let a=s.spawn(||if worker_ready&&enabled.contains("APKiD"){python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total,0)}else{vec![]});
