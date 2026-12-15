@@ -18,9 +18,9 @@ def main():
     with open(os.devnull,"w",encoding="utf-8") as quiet:
         with contextlib.redirect_stdout(quiet),contextlib.redirect_stderr(quiet):
             if mode=="Exodus":
-                import importlib.util
-                spec=importlib.util.spec_from_file_location("wt_exodus",helper)
-                module=importlib.util.module_from_spec(spec)
+                from importlib import util
+                spec=util.spec_from_file_location("wt_exodus",helper)
+                module=util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 rules=module.load_rules(config)
             else:

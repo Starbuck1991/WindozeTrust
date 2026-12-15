@@ -85,6 +85,11 @@ jobs:
           Set-Content -LiteralPath $clean -Value 'A benign test input' -Encoding ascii
           $out = & $exe --database $db --no-summary $clean
           if ($LASTEXITCODE -ne 0 -or ($out -join ' ') -notmatch ': OK') { throw "Expected clean test result: $out" }
+          # Validate one process analyzing a mixed file list with per-file verdicts.
+          $list = "$env:RUNNER_TEMP\clamav-batch.txt"
+          [IO.File]::WriteAllLines($list,@($apk,$clean),(New-Object Text.UTF8Encoding($false)))
+          $out = & $exe --database $db --max-scantime=20000 --no-summary --file-list $list
+          if ($LASTEXITCODE -ne 1 -or ($out -join ' ') -notmatch 'FOUND' -or ($out -join ' ') -notmatch ': OK') { throw "Batch scan failed: $out" }
           # This local test signature only validates the executable and exit-code handling.
           # The production scanner still requires official FreshClam data and freshness checks.
 

@@ -401,7 +401,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,capture_network:bool,progress:&(
     checks.push(check("local_engines","malware","Análisis local de APK",if !engine_findings.is_empty(){Status::Warning}else{Status::Unknown},format!("{} paquetes procesados; {} sin procesar. Véase el informe por aplicación. El origen fabricante/usuario no está confirmado.",analysis.packages.len(),analysis.unprocessed),engine_findings));
     checks.push(malware_check(&analysis,third_party_packages.as_deref()));
     checks.push(check("network_import","network","Conexiones PCAPdroid",if analysis.network.status=="finding"{Status::Warning}else if analysis.network.status=="info"{Status::Info}else{Status::Unknown},analysis.network.detail.clone(),vec![]));
-    let security=if analysis.cancelled{DomainAssessment::inconclusive()}else{security_score(&checks)};
+    let security=if analysis.cancelled{let mut assessment=DomainAssessment::inconclusive();assessment.detail="Auditoría cancelada: informe parcial, sin índice de seguridad.".into();assessment}else{security_score(&checks)};
     Ok(Report{methodology:"security-evidence-v0.5",observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy:DomainAssessment::inconclusive(),analysis})
 }
 #[cfg(test)]

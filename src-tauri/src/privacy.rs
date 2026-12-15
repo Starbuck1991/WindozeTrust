@@ -176,15 +176,16 @@ fn write_cache(root:&Path,rev:Option<&str>,sha:&str,r:&EngineResult){
 }
 struct Job{package:usize,apk:usize,file:PathBuf,sha:String}
 type Outcomes=Vec<(usize,EngineResult,bool)>;
-fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path,script:&Path,helper:&Path,rev:Option<&str>,worker:&mut Option<crate::scan_worker::Worker>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize)->Outcomes{
+fn python_batch(name:&'static str,tools:&Tools,jobs:&[Job],root:&Path,work:&Path,script:&Path,helper:&Path,rev:Option<&str>,worker:&mut Option<crate::scan_worker::Worker>,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync),done:usize,total:usize,offset:usize)->Outcomes{
     let mut outcomes=Vec::new();
     let config=match name{"Quark"=>tools.rules(),"Exodus"=>tools.trackers(),_=>work.to_path_buf()};
     let exe=tools.python_for(name);
     let seconds=match name{"Quark"=>30,"APKiD"=>20,_=>20};
-    for (n,j) in jobs.iter().enumerate(){
+    for (local_n,j) in jobs.iter().enumerate(){
+        let n=offset+local_n;
         if cancel.load(Ordering::Relaxed){break;}
         if let Some(r)=read_cache(root,name,rev,&j.sha){outcomes.push((n,r,true));continue;}
-        progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} del lote",n+1,jobs.len()));
+        progress(format!("Paquetes {done}/{total} · {name}: APK {}/{} del lote",local_n+1,jobs.len()));
         let output=work.join(format!("{name}-{n}.json"));let _=fs::remove_file(&output);
         if worker.is_none(){*worker=crate::scan_worker::Worker::new(&exe,script,name,&config,helper).ok();}
         let r=match worker.as_mut(){
@@ -356,7 +357,8 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     progress(format!("Paquetes 0/{total} · verificando versiones y firmas para la caché"));
     let revs:BTreeMap<_,_>=ENGINES.iter().map(|&name|(name,if enabled.contains(name){tools.fingerprint(name)}else{None})).collect();
     let rev=|name:&str|revs.get(name).and_then(|x|x.as_deref());
-    let mut quark=None;let mut apkid=None;let mut exodus=None;let mut clam_validated=false;
+    let mut quark=None;let mut quark2=None;let mut apkid=None;let mut exodus=None;let mut clam_validated=false;
+    let parallel_quark=std::thread::available_parallelism().map(|n|n.get()>=8).unwrap_or(false);
     let mut cursor=0;
     while cursor<total&&!cancel.load(Ordering::Relaxed){
         let first=cursor;
@@ -387,17 +389,28 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
             }
             packages.push(item);cursor+=1;
         }
+        let mut aliases:BTreeMap<String,Vec<(usize,usize)>>=BTreeMap::new();
+        let mut unique=Vec::new();
+        for job in jobs.drain(..){
+            let entry=aliases.entry(job.sha.clone()).or_default();
+            entry.push((job.package,job.apk));
+            if entry.len()==1{unique.push(job);}else{let _=fs::remove_file(job.file);}
+        }
+        let jobs=unique;
         let outcomes=std::thread::scope(|s|{
             let clam=s.spawn(||if enabled.contains("ClamAV"){clam_batch(&tools,&jobs,root,work.path(),rev("ClamAV"),&mut clam_validated,cancel,progress,first,total)}else{vec![]});
-            let q=s.spawn(||if worker_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs,root,work.path(),&script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total)}else{vec![]});
-            let a=s.spawn(||if worker_ready&&enabled.contains("APKiD"){python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total)}else{vec![]});
-            let e=s.spawn(||if worker_ready&&enabled.contains("Exodus"){python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total)}else{vec![]});
-            [clam.join().unwrap_or_default(),q.join().unwrap_or_default(),a.join().unwrap_or_default(),e.join().unwrap_or_default()]
+            let split=if parallel_quark{jobs.len().div_ceil(2)}else{jobs.len()};
+            let q=s.spawn(||if worker_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs[..split],root,work.path(),&script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total,0)}else{vec![]});
+            let q2=s.spawn(||if worker_ready&&enabled.contains("Quark")&&split<jobs.len(){python_batch("Quark",&tools,&jobs[split..],root,work.path(),&script,&helper,rev("Quark"),&mut quark2,cancel,progress,first,total,split)}else{vec![]});
+            let a=s.spawn(||if worker_ready&&enabled.contains("APKiD"){python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total,0)}else{vec![]});
+            let e=s.spawn(||if worker_ready&&enabled.contains("Exodus"){python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total,0)}else{vec![]});
+            [clam.join().unwrap_or_default(),q.join().unwrap_or_default(),q2.join().unwrap_or_default(),a.join().unwrap_or_default(),e.join().unwrap_or_default()]
         });
-        for rows in outcomes{for (n,r,cached) in rows{if let Some(job)=jobs.get(n){packages[job.package].apks[job.apk].engines.push(r);if cached{cache_hits+=1;}}}}
+        for rows in outcomes{for (n,r,cached) in rows{if let Some(job)=jobs.get(n){if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{packages[pi].apks[ai].engines.push(r.clone());if cached{cache_hits+=1;}}}}}}
         for job in &jobs{
-            let apk=&mut packages[job.package].apks[job.apk];
-            for name in ENGINES{if !apk.engines.iter().any(|r|r.engine==name){apk.engines.push(missing(name,if cancel.load(Ordering::Relaxed){"Operación cancelada"}else{"Motor no disponible o sin resultado"}));}}
+            if let Some(targets)=aliases.get(&job.sha){for &(pi,ai) in targets{let apk=&mut packages[pi].apks[ai];
+                for name in ENGINES{if !apk.engines.iter().any(|r|r.engine==name){apk.engines.push(missing(name,if cancel.load(Ordering::Relaxed){"Operación cancelada"}else{"Motor no disponible o sin resultado"}));}}
+            }}
             let _=fs::remove_file(&job.file);
         }
         progress(format!("Paquetes {cursor}/{total} · lote recorrido · {cache_hits} resultados reutilizados"));
@@ -408,6 +421,15 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn cache_is_versioned_and_does_not_store_unknown(){
+        let t=tempfile::tempdir().unwrap();
+        let r=result("Quark","clear","fixture",vec![]);
+        write_cache(t.path(),Some("rev1"),"sha",&r);
+        assert!(read_cache(t.path(),"Quark",Some("rev1"),"sha").is_some());
+        assert!(read_cache(t.path(),"Quark",Some("rev2"),"sha").is_none());
+        write_cache(t.path(),Some("rev1"),"missing",&missing("Quark","timeout"));
+        assert!(read_cache(t.path(),"Quark",Some("rev1"),"missing").is_none());
+    }
     #[test]fn paths_are_safe(){assert!(parse_paths("package:/system/app/Test/Test.apk\npackage:/data/app/~~Ab=/com.test-xy/base.apk").is_ok());assert!(parse_paths("package:/data/../bad.apk").is_err());assert!(parse_paths("package:/x;echo.apk").is_err());}
     #[test]fn csv_scope_and_invalid_rows(){
         let sys=BTreeSet::from(["com.test".to_owned()]);let third=BTreeSet::new();
