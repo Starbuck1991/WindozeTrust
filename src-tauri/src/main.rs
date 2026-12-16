@@ -36,6 +36,8 @@ fn previous_audit(app:tauri::AppHandle,adb_path:String,serial:String)->Option<se
     for domain in ["security","privacy"]{
         if let Some(assessment)=object.get_mut(domain).and_then(|v|v.as_object_mut()){
             assessment.insert("score".into(),serde_json::Value::Null);
+            assessment.insert("risk_level".into(),serde_json::json!("insufficient"));
+            assessment.insert("confidence".into(),serde_json::json!("low"));
             assessment.insert("verdict".into(),serde_json::json!("inconclusive"));
             assessment.insert("detail".into(),serde_json::json!("Informe histórico de esta sesión; el nuevo intento no se ha completado."));
         }

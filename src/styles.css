@@ -81,3 +81,17 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 @media(prefers-reduced-motion:reduce){.phone-spinner{animation:none}}
 
 .audit-blocked .block-detail,.block-detail{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.55}.audit-blocked .primary{margin-top:0}.audit-blocked .phone-dialog-icon{color:var(--error)}
+
+/* Risk has the inverse orientation of the retired simulation score. */
+.risk-overview{align-items:flex-start;gap:12px}
+.risk-content{min-width:0;flex:1}
+.risk-overview .risk-label{display:block;font-size:1.05rem;margin:.25rem 0}
+.risk-overview .risk-icon{flex-shrink:0;margin-top:8px}
+.risk-low{color:#23845b}
+.risk-moderate{color:#aa801b}
+.risk-elevated{color:#c46c22}
+.risk-high,.risk-very_high{color:#d34d55}
+.risk-insufficient{color:inherit}
+.risk-scale{margin:0 0 12px}
+.risk-priority{font-weight:600;margin:.4rem 0}
+.check-status.disabled{opacity:.7}

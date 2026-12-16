@@ -9,10 +9,12 @@ use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,BufReader},path::{Path,P
 const MAX_APK:u64=512*1024*1024;
 const MAX_PACKAGE:u64=1024*1024*1024;
 const MAX_JSON:u64=16*1024*1024;
-const ENGINES:[&str;3]=["Quark","APKiD","Exodus"];
+// APKiD is retained in the code and setup, but is not part of this
+// diagnostic profile (no independent actionable risk contribution).
+const ENGINES:[&str;2]=["Quark","Exodus"];
 
 #[derive(Serialize,Clone)]
-pub struct EngineResult { pub elapsed_ms:Option<u64>, pub engine:&'static str, pub status:&'static str, pub detail:String, pub evidence:Vec<String> }
+pub struct EngineResult { pub elapsed_ms:Option<u64>, #[serde(skip_serializing_if="Option::is_none")] pub coverage_fraction:Option<f64>, pub engine:&'static str, pub status:&'static str, pub detail:String, pub evidence:Vec<String> }
 #[derive(Serialize)]
 pub struct ApkResult { pub remote_path:String,pub sha256:Option<String>,pub bytes:Option<u64>,pub error:Option<String>,pub engines:Vec<EngineResult> }
 #[derive(Serialize)]
@@ -23,7 +25,7 @@ pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connect
 pub struct Destination { pub uid:Option<i32>,pub host_evidence:Vec<String>,pub package:String,pub scope:&'static str,pub ip:String,pub port:u16,pub protocol:String,pub host:Option<String>,pub trackers:Vec<String>,pub connections:usize,pub sent:u64,pub received:u64,pub malicious_flag:bool }
 #[derive(Serialize)]
 pub struct ScanReport { pub engine_times_ms:BTreeMap<String,u64>,pub cancelled:bool,pub cache_hits:usize,pub transfers_reused:usize,pub packages:Vec<PackageResult>,pub engines:Vec<EngineResult>,pub network:NetworkResult,pub elapsed_seconds:u64,pub unprocessed:usize }
-fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{elapsed_ms:None,engine,status,detail:detail.into(),evidence}}
+fn result(engine:&'static str,status:&'static str,detail:impl Into<String>,evidence:Vec<String>)->EngineResult{EngineResult{elapsed_ms:None,coverage_fraction:None,engine,status,detail:detail.into(),evidence}}
 fn missing(engine:&'static str,detail:impl Into<String>)->EngineResult{result(engine,"unknown",detail,vec![])}
 fn utf8(p:&Path)->Result<&str,String>{p.to_str().ok_or("Ruta local no válida".into())}
 fn shell(adb_path:&str,serial:&str,cmd:&[&str])->Result<String,String>{
@@ -167,7 +169,12 @@ fn parse_worker(name:&'static str,output:&Path,expected:Option<&BTreeSet<String>
             for t in trackers{evidence.push(short(&format!("Rastreador {} · {}",t.get("id").unwrap_or(&Value::Null),t.get("name").and_then(Value::as_str).unwrap_or("?"))));}
             for c in arr(&v,"certificate_sha256")?{if let Some(s)=c.as_str(){evidence.push(format!("Certificado declarado SHA-256: {s}"));}}
             for p in arr(&v,"permissions")?{if let Some(s)=p.as_str(){evidence.push(format!("Permiso solicitado: {s}"));}}
-            Ok(result(name,if trackers.is_empty(){"info"}else{"finding"},format!("{} firmas de rastreadores coincidentes. Su presencia no prueba que se ejecuten ni que envíen datos. Certificados extraídos, no verificados.",trackers.len()),evidence))
+            if let Some(e)=v.get("metadata_error").and_then(Value::as_str){evidence.push(short(&format!("Metadatos del APK no disponibles: {e}")));}
+            let errors=arr(&v,"coverage_errors")?;
+            for e in errors{if let Some(s)=e.as_str(){evidence.push(short(&format!("Cobertura incompleta: {s}")));}}
+            let mut r=result(name,if !errors.is_empty(){"partial"}else if trackers.is_empty(){"info"}else{"finding"},format!("{} firmas de rastreadores coincidentes; {} incidencias de cobertura. Su presencia no prueba que se ejecuten ni que envíen datos. Certificados extraídos, no verificados.",trackers.len(),errors.len()),evidence);
+            r.coverage_fraction=v.get("coverage_fraction").and_then(Value::as_f64).filter(|x|(0.0..=1.0).contains(x));
+            Ok(r)
         },
         _=>Err("Motor desconocido".into())
     }
@@ -449,7 +456,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
         // Serial Quark scans bound the peak to one APK graph, irrespective of CPU count.
         let t=Instant::now();
         let q=if !gate.stopped()&&quark_ready&&enabled.contains("Quark"){python_batch("Quark",&tools,&jobs,root,work.path(),&quark_script,&helper,rev("Quark"),&mut quark,cancel,progress,first,total,0,gate)}else{vec![]};
-        *engine_times_ms.entry("Quark".into()).or_default()+=t.elapsed().as_millis() as u64;
+        if enabled.contains("Quark"){*engine_times_ms.entry("Quark".into()).or_default()+=t.elapsed().as_millis() as u64;}
         let a=if !gate.stopped()&&worker_ready&&enabled.contains("APKiD"){let t=Instant::now();let rows=python_batch("APKiD",&tools,&jobs,root,work.path(),&script,&helper,rev("APKiD"),&mut apkid,cancel,progress,first,total,0,gate);*engine_times_ms.entry("APKiD".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
         let e=if !gate.stopped()&&worker_ready&&enabled.contains("Exodus"){let t=Instant::now();let rows=python_batch("Exodus",&tools,&jobs,root,work.path(),&script,&helper,rev("Exodus"),&mut exodus,cancel,progress,first,total,0,gate);*engine_times_ms.entry("Exodus".into()).or_default()+=t.elapsed().as_millis() as u64;rows}else{vec![]};
         let outcomes=[q,a,e];
