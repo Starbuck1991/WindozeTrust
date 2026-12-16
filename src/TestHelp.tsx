@@ -37,7 +37,8 @@ const explanations: Record<string,string> = {
  encryption:"Comprueba el estado y tipo de cifrado declarado de los datos. No verifica el almacenamiento físico.",
  unknown_sources:"Identifica aplicaciones con autorización explícita de AppOps para instalar APK. No cubre todos los instaladores privilegiados.",
  screen_lock:"Identifica el tipo de credencial del usuario activo sin solicitar ni examinar su PIN, patrón o contraseña.",
- cve:"Contrasta la versión y el parche declarado con avisos públicos, agrupa CVE únicos y distingue variantes. Estima el riesgo por la máxima gravedad candidata de rama base; no confirma aplicabilidad.",
+ uninstall_control:"Estima si se puede retirar o inhabilitar una aplicación desde Ajustes mediante información del gestor de paquetes, usuario y administración. No modifica el dispositivo; si no hay certeza suficiente, conserva el riesgo sin descuento.",
+ cve:"Contrasta la versión y el parche declarado con avisos públicos, agrupa CVE únicos y distingue variantes. Estima el riesgo por la máxima gravedad candidata de rama base, ponderada por el tiempo desde la publicación de la corrección. No confirma aplicabilidad.",
 };
 export function TestHelp({id, fallback, label}: {id:string;fallback?:string;label:string}) {
  const tooltipId=useId();

@@ -33,6 +33,15 @@ def date(value):
         return dt.date.fromisoformat(value).isoformat()
     except (ValueError, TypeError):
         return None
+def published_date(value):
+    # OSV advisory publication timestamp; distinct from the patch level.
+    try:
+        stamp=dt.datetime.fromisoformat(value.replace("Z","+00:00"))
+        if stamp.tzinfo is None:
+            return None
+        return stamp.astimezone(dt.timezone.utc).date().isoformat()
+    except (ValueError,TypeError,AttributeError):
+        return None
 def records(v, kev):
     if v.get("withdrawn") or not v.get("id","").startswith("ASB-"):
         return []
@@ -61,7 +70,8 @@ def records(v, kev):
                 continue
             result.append({"id":v["id"],"cves":aliases,"branch":branch,"fixed":fix,
                            "severity":extra.get("severity","Unknown"),"component":package.get("name",""),
-                           "kev":any(c in kev for c in aliases)})
+                           "published":published_date(v.get("published")),
+                           "kev":any(c in kev for c in aliases),"kev_cves":[c for c in aliases if c in kev]})
     return result
 NVD="https://nvd.nist.gov/feeds/json/cve/2.0/"
 def nvd_metric(cve):
@@ -293,7 +303,10 @@ def main(out):
 if __name__=="__main__":
     if len(sys.argv)==2 and sys.argv[1]=="--self-test":
         fixture={"id":"ASB-test","aliases":["CVE-2026-1234"],"affected":[{"package":{"ecosystem":"Android","name":"platform/test"},"versions":["16"],"ranges":[{"type":"ECOSYSTEM","events":[{"introduced":"16:0"},{"fixed":"16:2026-09-01"}]}],"ecosystem_specific":{"spl":"2026-09-01","severity":"High"}}]}
-        assert records(fixture,{"CVE-2026-1234"})[0]["kev"]
+        fixture["published"]="2026-09-07T00:00:00Z"
+        row=records(fixture,{"CVE-2026-1234"})[0]
+        assert row["kev"] and row["published"]=="2026-09-07"
+        assert published_date(None) is None and published_date("bad") is None
         fixture["affected"][0]["ranges"][0]["events"][0]["introduced"]="16:2026-01-01"
         assert not records(fixture,set())
         assert nvd_metric({"metrics":{"cvssMetricV31":[{"source":"nvd@nist.gov","cvssData":{"baseScore":8.8,"version":"3.1","baseSeverity":"HIGH"}}]}})["score"]==8.8
@@ -325,3 +338,4 @@ if __name__=="__main__":
         update_nvd(sys.argv[2],sys.argv[3],sys.argv[4] if len(sys.argv)==5 else None)
     else:
         main(sys.argv[1])
+
