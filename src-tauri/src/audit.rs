@@ -405,7 +405,7 @@ fn reviewed_rules(root:&str)->(BTreeMap<String,ReviewedRule>,usize,usize){
     let mut reviewed=BTreeMap::new();
     let mut expected=0;
     for line in include_str!("quark_risk_catalog.tsv").lines().filter(|l|!l.starts_with('#')){
-        let fields:Vec<_>=line.split('	').collect();
+        let fields:Vec<_>=line.split('\t').collect();
         if fields.len()!=5{continue;}
         expected+=1;
         let Some(v)=std::fs::read(dir.join(fields[0])).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())else{continue;};
