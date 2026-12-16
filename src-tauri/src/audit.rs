@@ -21,6 +21,7 @@ pub struct Report {
     blocker: Option<Blocker>,
     partial_mode: bool,
     observations: Vec<Observation>,
+    technical_profile: crate::technical_profile::TechnicalProfile,
     system_packages: Option<Vec<String>>,
     third_party_packages: Option<Vec<String>>,
     inventory_errors: Vec<String>,
@@ -895,6 +896,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     ];
     let mut observations:Vec<_>=properties.iter().map(|(id,label,key)|observe(path,serial,id,label,&["getprop",key])).collect();
     observations.push(observe(path,serial,"selinux","SELinux",&["getenforce"]));
+    let technical_profile=crate::technical_profile::collect(path,serial,cancel,progress);
     let mut checks=vec![
         property(&observations,"boot","Verified Boot",&["green"],&["orange","yellow","red"]),
         property(&observations,"lock","Cargador de arranque bloqueado",&["1"],&["0"]),
@@ -1005,7 +1007,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
             assessment.detail=format!("Auditoría interrumpida. Solo se conserva una puntuación si hay indicios prioritarios observados. {}",assessment.detail);
         }
     }
-    Ok(Report{methodology:"observed-risk-static-v2",blocker,partial_mode,observations,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure,app_recommendations})
+    Ok(Report{methodology:"observed-risk-static-v2",blocker,partial_mode,observations,technical_profile,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure,app_recommendations})
 }
 
 #[cfg(test)]

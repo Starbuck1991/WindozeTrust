@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adb;
 mod audit;
+mod technical_profile;
 mod audit_gate;
 mod audit_session;
 mod privacy;
@@ -72,6 +73,19 @@ async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, c
     tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;session.select(&adb_path,&serial);let report=audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);},&mut session,partial_mode)?;session.last_report=serde_json::to_value(&report).ok();Ok(report)})
         .await.map_err(|e| e.to_string())?
 }
+// Standalone read-only inventory: no analyzer preparation or APK scan needed.
+#[tauri::command]
+async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:String)->Result<technical_profile::TechnicalProfile,String>{
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
+        if guard.is_some(){return Err("Ya hay una consulta en ejecución".into());}*guard=Some(cancel.clone());}
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{
+        let _audit_guard=audit_guard;
+        if !adb::devices(&adb_path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
+        Ok(technical_profile::collect(&adb_path,&serial,&cancel,&|msg|{let _=app.emit("audit-progress",msg);}))
+    }).await.map_err(|e|e.to_string())?
+}
 #[tauri::command]
 async fn export_report(app:tauri::AppHandle,json:String)->Result<export::ExportResult,String>{
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
@@ -82,7 +96,7 @@ fn main() {
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
         .manage(SessionControl::default())
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, update_status, update_analyzers, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, update_status, update_analyzers, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
