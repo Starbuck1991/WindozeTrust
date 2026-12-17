@@ -896,7 +896,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     ];
     let mut observations:Vec<_>=properties.iter().map(|(id,label,key)|observe(path,serial,id,label,&["getprop",key])).collect();
     observations.push(observe(path,serial,"selinux","SELinux",&["getenforce"]));
-    let technical_profile=crate::technical_profile::collect(path,serial,cancel,progress);
+    let technical_profile=crate::technical_profile::collect(path,serial,std::path::Path::new(analyzers),cancel,progress);
     let mut checks=vec![
         property(&observations,"boot","Verified Boot",&["green"],&["orange","yellow","red"]),
         property(&observations,"lock","Cargador de arranque bloqueado",&["1"],&["0"]),

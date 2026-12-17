@@ -81,18 +81,28 @@ pub fn paths(root:&Path)->Paths{
     Paths{engines:root.to_path_buf(),rules:root.join("quark-rules/rules"),trackers:root.join("trackers.json")}
 }
 fn due(last:i64,now:i64)->bool{last<=0||last>now||now.saturating_sub(last)>=86400}
-pub fn status(root:&Path)->UpdateStatus{
+fn engine_status(root:&Path)->UpdateStatus{
     match read(root){
         Ok(s)=>{let prepared=managed_path(root,&s.engine_dir).is_some();UpdateStatus{prepared,expected_profile:PROFILE,due:s.profile!=PROFILE||due(s.last_attempt,chrono::Utc::now().timestamp()),state:s,error:None}},
         Err(e)=>UpdateStatus{prepared:false,expected_profile:PROFILE,due:false,state:State::default(),error:Some(e)},
     }
 }
+pub fn status(root:&Path)->UpdateStatus{
+    let mut s=engine_status(root);
+    let now=chrono::Utc::now().timestamp();
+    s.due=(s.prepared&&s.due)||crate::hardware_catalog::is_due(root,now);
+    s.state.sources.insert("hardware".into(),crate::hardware_catalog::status(root));
+    s
+}
 pub fn run(root:&Path,force:bool,prepare:bool,emit:&dyn Fn(update_progress::Progress))->Result<UpdateStatus,String>{
     let _guard=lock(root)?;
-    let old=status(root);
-    if old.error.is_some(){return Ok(old);}
-    if !force&&(!old.prepared||!old.due){return Ok(old);}
-    if !prepare&&!old.prepared{return Ok(old);}
+    let old=engine_status(root);
+    let hardware_error=crate::hardware_catalog::refresh(root,force,emit).err();
+    if old.error.is_some()||(!force&&(!old.prepared||!old.due))||(!prepare&&!old.prepared){
+        let mut result=status(root);
+        if result.state.sources.get("hardware").is_some_and(|s|s.error.is_empty())&&result.error.is_none(){result.error=hardware_error;}
+        return Ok(result);
+    }
     let temp=tempfile::Builder::new().prefix("windozetrust-updater-").tempdir().map_err(|e|e.to_string())?;
     let script=temp.path().join("update-analyzers.ps1");let setup=temp.path().join("setup-analyzers.ps1");
     fs::write(&script,UPDATER).map_err(|e|e.to_string())?;fs::write(&setup,SETUP).map_err(|e|e.to_string())?;
@@ -110,6 +120,7 @@ pub fn run(root:&Path,force:bool,prepare:bool,emit:&dyn Fn(update_progress::Prog
         Ok((code,out,err))=>{let lines=if err.trim().is_empty(){out}else{err};result.error=Some(format!("Actualización parcial o fallida (código {code}): {}",lines.chars().rev().take(1200).collect::<Vec<_>>().into_iter().rev().collect::<String>()));},
         Err(e)=>result.error=Some(e),
     }
+    if result.error.is_none()&&result.state.sources.get("hardware").is_some_and(|s|s.error.is_empty()){result.error=hardware_error;}
     Ok(result)
 }
 #[cfg(test)]

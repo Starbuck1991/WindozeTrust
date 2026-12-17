@@ -62,8 +62,8 @@ impl TechnicalSection{
         let values=props.as_ref().ok().map(|s|parse_props(s)).unwrap_or_default();
         let found=keys.iter().filter_map(|k|values.get(*k).map(|v|(*k,v))).collect::<Vec<_>>();
         let source=if found.is_empty(){format!("getprop: {}",keys.join(", "))}else{format!("getprop: {}",found.iter().map(|(k,_)|*k).collect::<Vec<_>>().join(", "))};
-        let unique=found.iter().map(|(_,v)|v.as_str()).collect::<BTreeSet<_>>();
-        let value=if unique.len()==1{unique.iter().next().map(|v|v.to_string())}else{lines_text(found.iter().map(|(k,v)|format!("{k}: {v}")))};
+        let unique=found.iter().map(|(_,v)|normalize_property_comparison(id,v)).collect::<BTreeSet<_>>();
+        let value=if unique.len()==1{found.first().map(|(_,v)|v.to_string())}else{lines_text(found.iter().map(|(k,v)|format!("{k}: {v}")))};
         let note=if value.is_none(){Some("Ninguna de las propiedades alternativas contiene un valor publicado.".into())}else if unique.len()>1{Some("Las fuentes declaran valores distintos; se conservan ambos.".into())}else{None};
         self.field(id,label,&source,value,note);
     }
@@ -79,6 +79,14 @@ impl TechnicalSection{
             self.field(key,label,&format!("getprop {key}"),value,note);
         }
     }
+}
+// Canonicalize only semantically case-insensitive SoC identifiers, not paths,
+// firmware build identifiers or free-form strings whose case may be meaningful.
+fn normalize_property_comparison(id:&str,value:&str)->String{
+    let trimmed=value.trim();
+    if matches!(id,"soc_manufacturer"|"soc_model"|"soc_platform"){
+        trimmed.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+    }else{trimmed.to_owned()}
 }
 fn parse_props(raw:&str)->BTreeMap<String,String>{
     raw.lines().filter_map(|line|{
@@ -130,9 +138,9 @@ fn tiny_display(raw:&str)->Option<String>{
     lines_text(out)
 }
 // Factual catalog, versioned separately from the executable logic.
-const COMPONENT_CATALOG:&str=include_str!("hardware_catalog.json");
+#[cfg(test)]
 fn component_catalog()->Value{
-    serde_json::from_str(COMPONENT_CATALOG).expect("bundled hardware catalog JSON")
+    serde_json::from_str(crate::hardware_catalog::BUNDLED).expect("bundled hardware catalog JSON")
 }
 fn arm_core_models(raw:&str,catalog:&Value)->Option<String>{
     let mut groups=BTreeMap::<(String,String),BTreeSet<u32>>::new();
@@ -1026,21 +1034,21 @@ fn estimated_capacity(raw:&str)->Option<String>{
     lines_text(raw.lines().map(str::trim).filter(|l|l.starts_with("Estimated battery capacity:")&&l.len()<128).map(str::to_owned))
 }
 
-pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync))->TechnicalProfile{
+pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&AtomicBool,progress:&(dyn Fn(String)+Sync))->TechnicalProfile{
     let start=Instant::now();
     let collected_at=chrono::Utc::now().to_rfc3339();
     let r=Reader{path,serial,cancel,start};
     progress("Ficha técnica: plataforma, procesador y memoria".into());
     // Capture the volatile hardware evidence early, before other dumps.
     let camera_log=r.read(CAMERA_LOG_SCRIPT,8);
-    let catalog=component_catalog();
+    let (catalog,catalog_source)=crate::hardware_catalog::load(catalog_root);
     let modules=r.read("cat /proc/modules",5);
     let bus_evidence=r.read(HARDWARE_BUS_SCRIPT,8);
     let vendor_info=r.read(VENDOR_HWINFO_SCRIPT,5);
     let props=r.read("getprop",6);
     let sys=r.read(SYS_SCRIPT,10);
     let mut identity=TechnicalSection::new("identity","Identificación y firmware");
-    identity.field("hardware_catalog_version","Versión del catálogo de componentes","Catálogo integrado",catalog["version"].as_str().map(str::to_owned),Some("Catálogo parcial y versionado; las identificaciones sin entrada se conservan sin atribuir especificaciones.".into()));
+    identity.field("hardware_catalog_version","Versión del catálogo de componentes",catalog_source,catalog["version"].as_str().map(str::to_owned),Some("Catálogo parcial y versionado; las identificaciones sin entrada se conservan sin atribuir especificaciones.".into()));
     identity.properties(&props,&[
         ("ro.product.manufacturer","Fabricante"),("ro.product.brand","Marca"),("ro.product.model","Modelo"),("ro.product.name","Producto"),("ro.product.device","Dispositivo"),("ro.product.vendor.model","Modelo del firmware vendor"),("ro.product.odm.model","Modelo del firmware ODM"),
         ("ro.product.board","Placa"),("ro.board.platform","Plataforma"),("ro.hardware","Hardware"),
@@ -1283,6 +1291,11 @@ I/SomeApp(123): [CreateInsatnce] SensorId:3, SensorName=SENSOR_DRVNAME_SECRET_MI
         let v=vulkan(r#"{"devices":[{"properties":{"deviceName":"GPU","apiVersion":4202496,"pipelineCacheUUID":"SECRET"},"features":{"samplerAnisotropy":true}}]}"#).unwrap();assert!(v.contains("GPU"));assert!(!v.contains("SECRET"));
     }
 
+    #[test]fn normalization_retains_meaningful_distinctions(){
+        assert_eq!(normalize_property_comparison("soc_model"," MT6877 "),normalize_property_comparison("soc_model","mt6877"));
+        assert_ne!(normalize_property_comparison("soc_model","MT6877"),normalize_property_comparison("soc_model","MT6877T"));
+        assert_ne!(normalize_property_comparison("bootloader","ABC"),normalize_property_comparison("bootloader","abc"));
+    }
     #[test]fn structured_component_fields(){
         let catalog=component_catalog();
         let modules="panel_alpha_boe_vtdr6115_vdo_120hz_vfp 123 0 - Live 0x0\ncst0xx 100 0 - Live 0x0";
