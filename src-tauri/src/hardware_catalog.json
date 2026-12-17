@@ -1,0 +1,87 @@
+{
+  "version": "2026-12-17.1",
+  "cpu_source": "https://github.com/util-linux/util-linux/blob/master/sys-utils/lscpu-arm.c",
+  "arm_cores": {
+    "0x41:0xd01": "Cortex-A32",
+    "0x41:0xd02": "Cortex-A34",
+    "0x41:0xd03": "Cortex-A53",
+    "0x41:0xd04": "Cortex-A35",
+    "0x41:0xd05": "Cortex-A55",
+    "0x41:0xd06": "Cortex-A65",
+    "0x41:0xd07": "Cortex-A57",
+    "0x41:0xd08": "Cortex-A72",
+    "0x41:0xd09": "Cortex-A73",
+    "0x41:0xd0a": "Cortex-A75",
+    "0x41:0xd0b": "Cortex-A76",
+    "0x41:0xd0d": "Cortex-A77",
+    "0x41:0xc05": "Cortex-A5",
+    "0x41:0xc07": "Cortex-A7",
+    "0x41:0xc08": "Cortex-A8",
+    "0x41:0xc09": "Cortex-A9",
+    "0x41:0xc0d": "Cortex-A17",
+    "0x41:0xc0e": "Cortex-A17",
+    "0x41:0xc0f": "Cortex-A15",
+    "0x41:0xd0c": "Neoverse-N1",
+    "0x41:0xd40": "Neoverse-V1",
+    "0x41:0xd41": "Cortex-A78",
+    "0x41:0xd42": "Cortex-A78AE",
+    "0x41:0xd44": "Cortex-X1",
+    "0x41:0xd46": "Cortex-A510",
+    "0x41:0xd47": "Cortex-A710",
+    "0x41:0xd48": "Cortex-X2",
+    "0x41:0xd49": "Neoverse-N2",
+    "0x41:0xd4b": "Cortex-A78C",
+    "0x41:0xd4d": "Cortex-A715",
+    "0x41:0xd4e": "Cortex-X3",
+    "0x41:0xd4f": "Neoverse-V2",
+    "0x41:0xd80": "Cortex-A520",
+    "0x41:0xd81": "Cortex-A720",
+    "0x41:0xd82": "Cortex-X4",
+    "0x41:0xd84": "Neoverse-V3",
+    "0x41:0xd85": "Cortex-X925",
+    "0x41:0xd87": "Cortex-A725",
+    "0x41:0xd8a": "C1-Nano",
+    "0x41:0xd8b": "C1-Pro",
+    "0x41:0xd8c": "C1-Ultra",
+    "0x41:0xd90": "C1-Premium"
+  },
+  "panels": {
+    "vtdr6115": {
+      "manufacturer": "Viewtrix",
+      "technology": "AMOLED",
+      "specification": "1080 × 2600; ficha: 144 Hz, descripción: 120 Hz",
+      "source": "https://www.viewtrixtech.com/en/product/amoled/4.html"
+    }
+  },
+  "sensors": {
+    "OV64B40": {
+      "manufacturer": "OmniVision",
+      "mp": 64,
+      "width": 9248,
+      "height": 6944,
+      "source": "https://www.ovt.com/products/ov64b/"
+    },
+    "GC32E1": {
+      "manufacturer": "GalaxyCore",
+      "mp": 32,
+      "source": "https://en.gcoreinc.com/news/detail-70"
+    },
+    "GC02M1": {
+      "manufacturer": "GalaxyCore",
+      "mp": 2,
+      "width": 1600,
+      "height": 1200,
+      "source": "https://static.sse.com.cn/stock/disclosure/announcement/c/202106/000658_20210615_UDRG.pdf"
+    }
+  },
+  "touch": {
+    "goodix": {
+      "manufacturer": "Goodix",
+      "source": "https://github.com/goodix/goodix_ts_berlin"
+    },
+    "cst0xx": {
+      "manufacturer": "Hynitron (familia CST, correspondencia probable)",
+      "source": "https://www.cateee.net/lkddb/web-lkddb/TOUCHSCREEN_HYNITRON_CSTXXX.html"
+    }
+  }
+}

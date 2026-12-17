@@ -129,6 +129,141 @@ fn tiny_display(raw:&str)->Option<String>{
     }
     lines_text(out)
 }
+// Factual catalog, versioned separately from the executable logic.
+const COMPONENT_CATALOG:&str=include_str!("hardware_catalog.json");
+fn component_catalog()->Value{
+    serde_json::from_str(COMPONENT_CATALOG).expect("bundled hardware catalog JSON")
+}
+fn arm_core_models(raw:&str,catalog:&Value)->Option<String>{
+    let mut groups=BTreeMap::<(String,String),BTreeSet<u32>>::new();
+    let mut cpu=None;let mut imp=None::<String>;
+    let normalize=|v:&str|u32::from_str_radix(v.trim().to_ascii_lowercase().strip_prefix("0x")?,16).ok().map(|n|format!("0x{n:x}"));
+    for line in raw.lines(){
+        let Some((k,v))=line.split_once(':')else{continue;};
+        match k.trim(){
+            "processor"=>{cpu=v.trim().parse::<u32>().ok();imp=None;},
+            "CPU implementer"=>imp=normalize(v),
+            "CPU part"=>{if let (Some(cpu),Some(imp),Some(part))=(cpu,imp.as_ref(),normalize(v)){groups.entry((imp.clone(),part)).or_default().insert(cpu);}},
+            _=>{}
+        }
+    }
+    lines_text(groups.into_iter().map(|((imp,part),cores)|{
+        let key=format!("{imp}:{part}");
+        let name=catalog["arm_cores"][key.as_str()].as_str().unwrap_or("Modelo sin identificar en catálogo");
+        format!("{} × {} ({imp}/{part}) · CPU {}",cores.len(),name,cores.iter().map(u32::to_string).collect::<Vec<_>>().join(", "))
+    }))
+}
+fn component_tokens(name:&str)->Vec<String>{
+    name.split(|c:char|!c.is_ascii_alphanumeric()).filter(|v|!v.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+fn component_driver_evidence(modules:&str,bus:&str,predicate:impl Fn(&str)->bool)->BTreeMap<String,(String,bool,bool)>{
+    // Canonical key normalizes case and hyphens; retain the exact driver's spelling.
+    let mut found=BTreeMap::<String,(String,bool,bool)>::new();
+    for line in modules.lines(){
+        let c=line.split_whitespace().collect::<Vec<_>>();
+        if c.len()<5||c[4]!="Live"||!technical_driver_name(c[0])||!predicate(c[0]){continue;}
+        let key=c[0].to_ascii_lowercase().replace('-',"_");
+        found.entry(key).or_insert((c[0].into(),false,false)).1=true;
+    }
+    for line in bus.lines(){
+        let c=line.split('\t').collect::<Vec<_>>();
+        if c.len()!=3||c[0]!="WT_BOUND"||!technical_driver_name(c[2])||!predicate(c[2]){continue;}
+        let key=c[2].to_ascii_lowercase().replace('-',"_");
+        found.entry(key).or_insert((c[2].into(),false,false)).2=true;
+    }
+    found
+}
+fn panel_driver_name(v:&str)->bool{
+    let t=component_tokens(v);
+    t.iter().any(|v|v=="panel"||v=="lcm")&&!t.iter().any(|v|v=="ext"||v=="helper")&&!v.starts_with("drm_")
+}
+fn touch_driver_name(v:&str)->bool{
+    let t=component_tokens(v);
+    t.iter().any(|x|["goodix","hynitron","touchscreen","touchpanel","focaltech","novatek","ilitek","himax","cst0xx"].contains(&x.as_str()))
+}
+fn driver_level(loaded:bool,bound:bool)->&'static str{
+    if bound&&loaded{"vinculado + módulo cargado (confianza alta)"}else if bound{"vinculado (confianza alta)"}else if loaded{"módulo cargado (sin vínculo comprobado)"}else{"sin verificar"}
+}
+fn panel_manufacturers(drivers:&BTreeMap<String,(String,bool,bool)>)->Option<String>{
+    let names=[("boe","BOE"),("samsung","Samsung"),("tianma","Tianma"),("visionox","Visionox"),("sharp","Sharp"),("auo","AU Optronics"),("innolux","Innolux"),("jdi","Japan Display"),("lg","LG Display"),("csot","TCL CSOT"),("ebbg","EBBG")];
+    let mut out=BTreeSet::new();
+    for (_, (name,loaded,bound)) in drivers{
+        let tokens=component_tokens(name);
+        for (token,manufacturer) in names{
+            if tokens.iter().any(|v|v.as_str()==token){out.insert(format!("{manufacturer} · {name} · {}",driver_level(*loaded,*bound)));}
+        }
+    }
+    lines_text(out)
+}
+fn panel_catalog_matches(drivers:&BTreeMap<String,(String,bool,bool)>,catalog:&Value)->Option<String>{
+    let entries=catalog["panels"].as_object()?;let mut out=BTreeSet::new();
+    for (_, (name,loaded,bound)) in drivers{
+        let tokens=component_tokens(name);
+        for (model,record) in entries{
+            if !tokens.iter().any(|t|t==model){continue;}
+            let technology=record["technology"].as_str()?;let manufacturer=record["manufacturer"].as_str()?;
+            out.insert(format!("{} ({manufacturer}) · tecnología de catálogo: {technology} · {}\nEspecificación del chip, no del teléfono: {}\nFuente: {}",model.to_ascii_uppercase(),driver_level(*loaded,*bound),record["specification"].as_str().unwrap_or("No disponible"),record["source"].as_str().unwrap_or("")));
+        }
+    }
+    lines_text(out)
+}
+fn panel_technology(drivers:&BTreeMap<String,(String,bool,bool)>,catalog:&Value)->Option<String>{
+    let mut out=BTreeSet::new();
+    for (name,l,b) in drivers.values(){
+        let tokens=component_tokens(name);
+        for (model,record) in catalog["panels"].as_object()?{
+            if tokens.iter().any(|t|t==model){
+                if let Some(tech)=record["technology"].as_str(){
+                    out.insert(format!("{tech} · {} · {} · {}",model.to_ascii_uppercase(),driver_level(*l,*b),record["source"].as_str().unwrap_or("")));
+                }
+            }
+        }
+    }
+    lines_text(out)
+}
+fn touch_manufacturers(drivers:&BTreeMap<String,(String,bool,bool)>,catalog:&Value)->Option<String>{
+    let mut out=BTreeSet::new();
+    for (_, (name,loaded,bound)) in drivers{
+        let tokens=component_tokens(name);
+        for (token,rec) in catalog["touch"].as_object()?{
+            if !tokens.iter().any(|t|t==token){continue;}
+            let manufacturer=rec["manufacturer"].as_str()?;
+            // Model tokens remain as declared. CST0xx is a family, not a SKU.
+            let models=tokens.iter().filter(|v|v.starts_with("gt")||v.starts_with("cst")).cloned().collect::<Vec<_>>();
+            out.insert(format!("{manufacturer} · {} · {name} · {}\nFuente: {}",if models.is_empty(){"modelo sin determinar".into()}else{models.join(", ").to_ascii_uppercase()},driver_level(*loaded,*bound),rec["source"].as_str().unwrap_or("")));
+        }
+    }
+    lines_text(out)
+}
+fn sensor_correlation(runtime:&str,firmware:&str,catalog:&Value)->Option<String>{
+    let re=Regex::new(r"^Índice HAL del fabricante (\d+): ([A-Z0-9_]+)").ok()?;
+    let mut out=BTreeSet::new();
+    for line in runtime.lines(){
+        if line.contains("identificación cambiante"){continue;}
+        let Some(c)=re.captures(line)else{continue;};
+        let model=&c[2];
+        let matched=firmware.lines().any(|l|l.split_once(':').is_some_and(|(m,_)|m.eq_ignore_ascii_case(model)));
+        let mode=line.contains("Modos de recorte usados:");
+        let source=if matched&&mode{"controlador en ejecución + modo observado + biblioteca específica (confianza alta)"}else if matched{"controlador enumera el sensor + biblioteca específica"}else if mode{"modo observado por el controlador; biblioteca no corroborada"}else{"enumerado por el controlador; actividad no corroborada"};
+        let catalogued=if catalog["sensors"][model].is_null(){"sin ficha de catálogo"}else{"con ficha de catálogo"};
+        out.insert(format!("Índice {}: {model} · {source} · {catalogued}",&c[1]));
+    }
+    lines_text(out)
+}
+fn nominal_sensors(runtime:&str,catalog:&Value)->Option<String>{
+    let re=Regex::new(r"^Índice HAL del fabricante (\d+): ([A-Z0-9_]+)").ok()?;
+    let mut out=BTreeSet::new();
+    for l in runtime.lines(){
+        if l.contains("identificación cambiante"){continue;}
+        let Some(c)=re.captures(l)else{continue;};
+        let model=&c[2];let rec=&catalog["sensors"][model];
+        if rec.is_null(){out.insert(format!("Índice {}: {model} · sin ficha en catálogo",&c[1]));continue;}
+        let mp=rec["mp"].as_u64()?;
+        let size=match(rec["width"].as_u64(),rec["height"].as_u64()){(Some(w),Some(h))=>format!(" · {w} × {h}"),_=>String::new()};
+        out.insert(format!("Índice {}: {model} · {} · {mp} Mpx nominales{size}\nFuente: {}",&c[1],rec["manufacturer"].as_str().unwrap_or("Fabricante desconocido"),rec["source"].as_str().unwrap_or("")));
+    }
+    lines_text(out)
+}
 fn cpu_info(raw:&str)->Option<String>{
     let allowed=["processor","Processor","Hardware","model name","BogoMIPS","Features","CPU implementer","CPU architecture","CPU variant","CPU part","CPU revision","Revision"];
     selected_colon(raw,&allowed)
@@ -324,6 +459,109 @@ fn camera_metadata(raw:&str)->Option<String>{
     // A provider header alone is not proof of available camera properties.
     if tags==0{None}else{lines_text(out)}
 }
+
+fn camera_capability_fields(metadata:&str)->BTreeMap<String,BTreeMap<String,Vec<String>>>{
+    let mut out=BTreeMap::<String,BTreeMap<String,Vec<String>>>::new();
+    let mut camera=String::new();let mut field=String::new();
+    for line in metadata.lines(){
+        let l=line.trim();
+        if l.starts_with("Cámara HAL ")||l.starts_with("Cámara física "){
+            camera=l.to_owned();field.clear();continue;
+        }
+        if l.starts_with("android."){
+            field=l.split_whitespace().next().unwrap_or("").into();continue;
+        }
+        if camera.is_empty()||field.is_empty(){continue;}
+        if let Some(v)=l.strip_prefix('[').and_then(|v|v.strip_suffix(']')){
+            out.entry(camera.clone()).or_default().entry(field.clone()).or_default().extend(v.split(|c:char|c.is_whitespace()||c==',').filter(|v|!v.is_empty()).map(str::to_owned));
+        }
+    }
+    out
+}
+fn camera_capability_summary(metadata:&str,kind:&str)->Option<String>{
+    let mut lines=Vec::new();
+    for (camera,fields) in camera_capability_fields(metadata){
+        let get=|name:&str|fields.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let mut results=BTreeSet::<String>::new();
+        match kind{
+            "photo"=>{
+                for (suffix,label) in [("","Normal"),("MaximumResolution","Máxima resolución HAL")]{
+                    let tag=format!("android.scaler.availableStreamConfigurations{suffix}");
+                    let mut sizes=BTreeSet::new();
+                    for c in get(&tag).chunks_exact(4){
+                        if !matches!(c[0].as_str(),"33"|"256"|"BLOB"|"JPEG")||!matches!(c[3].as_str(),"0"|"OUTPUT"){continue;}
+                        if let (Ok(w),Ok(h))=(c[1].parse::<u64>(),c[2].parse::<u64>()){
+                            if (1..=100000).contains(&w)&&(1..=100000).contains(&h){sizes.insert((w*h,w,h));}
+                        }
+                    }
+                    if !sizes.is_empty(){results.insert(format!("{label}: {}",sizes.iter().rev().map(|(area,w,h)|format!("{w} × {h} ({:.2} Mpx)",*area as f64/1e6)).collect::<Vec<_>>().join("; ")));}
+                }
+            },
+            "video"=>{
+                let mut sizes=BTreeSet::new();
+                for c in get("android.scaler.availableStreamConfigurations").chunks_exact(4){
+                    if !matches!(c[0].as_str(),"34"|"IMPLEMENTATION_DEFINED"|"PRIVATE")||!matches!(c[3].as_str(),"0"|"OUTPUT"){continue;}
+                    if let (Ok(w),Ok(h))=(c[1].parse::<u64>(),c[2].parse::<u64>()){if (1..=100000).contains(&w)&&(1..=100000).contains(&h){sizes.insert((w,h));}}
+                }
+                for c in get("android.scaler.availableMinFrameDurations").chunks_exact(4){
+                    if !matches!(c[0].as_str(),"34"|"IMPLEMENTATION_DEFINED"|"PRIVATE"){continue;}
+                    if let (Ok(w),Ok(h),Ok(ns))=(c[1].parse::<u64>(),c[2].parse::<u64>(),c[3].parse::<u64>()){
+                        if ns>0&&sizes.remove(&(w,h)){results.insert(format!("PRIVATE {w} × {h}: {:.2} FPS teóricos por duración mínima",1e9/ns as f64));}
+                    }
+                }
+                for (w,h) in sizes{results.insert(format!("PRIVATE {w} × {h}: FPS sin determinar"));}
+                let fps=get("android.control.aeAvailableTargetFpsRanges").chunks_exact(2).filter_map(|c|Some(format!("{}–{}",c[0].parse::<u32>().ok()?,c[1].parse::<u32>().ok()?))).collect::<Vec<_>>();
+                if !fps.is_empty(){results.insert(format!("Rangos AE (FPS): {}",fps.join("; ")));}
+                for c in get("android.control.availableHighSpeedVideoConfigurations").chunks_exact(5){
+                    if c.iter().all(|v|v.parse::<u32>().is_ok()){results.insert(format!("Alta velocidad HAL: {} × {}, {}–{} FPS, lote {}",c[0],c[1],c[2],c[3],c[4]));}
+                }
+            },
+            "stabilization"|"antibanding"=>{
+                let modes=if kind=="stabilization"{
+                    vec![("android.control.availableVideoStabilizationModes","EIS",vec![("0","OFF"),("1","ON"),("2","PREVIEW_STABILIZATION")]),("android.lens.info.availableOpticalStabilization","OIS",vec![("0","OFF"),("1","ON")])]
+                }else{vec![("android.control.aeAvailableAntibandingModes","Antiparpadeo",vec![("0","OFF"),("1","50 Hz"),("2","60 Hz"),("3","AUTO")])]};
+                for (tag,label,map) in modes{
+                    let vals=get(tag);
+                    if !vals.is_empty(){results.insert(format!("{label}: {}",vals.iter().map(|v|map.iter().find(|(k,_)|*k==v.as_str()).map(|(_,n)|*n).unwrap_or(v.as_str())).collect::<Vec<_>>().join(", ")));}
+                }
+            },
+            _=>{}
+        }
+        if !results.is_empty(){lines.push(format!("{camera}\n{}",results.into_iter().collect::<Vec<_>>().join("\n")));}
+    }
+    lines_text(lines)
+}
+fn media_video_profiles(raw:&str)->Option<String>{
+    let comments=Regex::new(r"(?s)<!--.*?-->").ok()?;
+    let tags=Regex::new(r"(?s)<(/?)(CamcorderProfiles|EncoderProfile|Video)\b([^>]*)>").ok()?;
+    let attrs=Regex::new(r#"([A-Za-z][A-Za-z0-9]*)\s*=\s*["']([A-Za-z0-9_.-]+)["']"#).ok()?;
+    let mut out=BTreeSet::new();
+    for part in raw.split("WT_CODEC_FILE:").skip(1){
+        let Some((path,xml))=part.split_once('\n')else{continue;};
+        let path=path.trim();
+        if !path.rsplit('/').next().is_some_and(|p|p.starts_with("media_profiles")&&p.ends_with(".xml")){continue;}
+        let xml=comments.replace_all(xml,"");
+        let mut camera=String::new();let mut quality=String::new();
+        for tag in tags.captures_iter(&xml){
+            let attributes=attrs.captures_iter(&tag[3]).map(|c|(c[1].to_owned(),c[2].to_owned())).collect::<BTreeMap<_,_>>();
+            let val=|k:&str|attributes.get(k).map(String::as_str).unwrap_or("");
+            match (&tag[1],&tag[2]){
+                ("","CamcorderProfiles")=>{camera=val("cameraId").to_owned();quality.clear();},
+                ("/","CamcorderProfiles")=>{camera.clear();quality.clear();},
+                ("","EncoderProfile")=>quality=val("quality").to_owned(),
+                ("/","EncoderProfile")=>quality.clear(),
+                ("","Video") if !camera.is_empty()&&!quality.is_empty()&&camera.parse::<u32>().is_ok()=>{
+                    if let (Ok(w),Ok(h),Ok(fps))=(val("width").parse::<u32>(),val("height").parse::<u32>(),val("frameRate").parse::<u32>()){
+                        if w>0&&h>0&&fps>0{out.insert(format!("Cámara {camera} · {quality} · {w} × {h} @ {fps} FPS · {} · bitrate {} bit/s · {path}",val("codec"),val("bitRate")));}
+                    }
+                },
+                _=>{}
+            }
+        }
+    }
+    lines_text(out)
+}
+
 // Read-only, bounded enumeration. Do not copy binaries, dump full logs, clear
 // logcat, or start a camera without the user's intervention.
 const CAMERA_LOG_SCRIPT:&str=r#"
@@ -728,6 +966,11 @@ fn swap_devices(raw:&str)->Option<String>{
         n+=1;Some(format!("{kind} {n}: {size} KiB ({:.2} GiB), {used} KiB usados",size as f64/1048576.0))
     }))
 }
+fn zram_registered(raw:&str)->Option<String>{
+    let re=Regex::new(r"^zram[0-9]+$").ok()?;
+    let devices=raw.lines().map(str::trim).filter(|v|re.is_match(v)).map(str::to_owned).collect::<BTreeSet<_>>();
+    lines_text(devices)
+}
 fn zram_meminfo(raw:&str)->Option<String>{
     lines_text(raw.lines().map(str::trim).filter(|l|l.starts_with("ZRAM:")&&l.len()<512).map(str::to_owned))
 }
@@ -790,12 +1033,14 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     progress("Ficha técnica: plataforma, procesador y memoria".into());
     // Capture the volatile hardware evidence early, before other dumps.
     let camera_log=r.read(CAMERA_LOG_SCRIPT,8);
+    let catalog=component_catalog();
     let modules=r.read("cat /proc/modules",5);
     let bus_evidence=r.read(HARDWARE_BUS_SCRIPT,8);
     let vendor_info=r.read(VENDOR_HWINFO_SCRIPT,5);
     let props=r.read("getprop",6);
     let sys=r.read(SYS_SCRIPT,10);
     let mut identity=TechnicalSection::new("identity","Identificación y firmware");
+    identity.field("hardware_catalog_version","Versión del catálogo de componentes","Catálogo integrado",catalog["version"].as_str().map(str::to_owned),Some("Catálogo parcial y versionado; las identificaciones sin entrada se conservan sin atribuir especificaciones.".into()));
     identity.properties(&props,&[
         ("ro.product.manufacturer","Fabricante"),("ro.product.brand","Marca"),("ro.product.model","Modelo"),("ro.product.name","Producto"),("ro.product.device","Dispositivo"),("ro.product.vendor.model","Modelo del firmware vendor"),("ro.product.odm.model","Modelo del firmware ODM"),
         ("ro.product.board","Placa"),("ro.board.platform","Plataforma"),("ro.hardware","Hardware"),
@@ -817,12 +1062,15 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     if let Some(f)=cpu.fields.iter_mut().find(|f|f.id=="abi32"){
         if abi.as_deref().is_some_and(|v|!v.is_empty()&&v.split(',').all(|a|matches!(a.trim(),"arm64-v8a"|"x86_64"|"riscv64"|"mips64"))){f.status="unsupported";f.value=Some("No compatible con ABI de aplicaciones de 32 bits según Android".into());}
     }
-    cpu.parsed("cpuinfo","Núcleos, arquitectura, implementador, modelo y extensiones","/proc/cpuinfo",&r.read("cat /proc/cpuinfo",5),cpu_info,"Los identificadores CPU part/implementer describen los núcleos; no se inventa el nombre comercial ni la litografía.");
+    let cpu_raw=r.read("cat /proc/cpuinfo",5);
+    cpu.derived("arm_core_models","Modelos comerciales de los núcleos ARM","/proc/cpuinfo + catálogo ARM (util-linux)",cpu_raw.as_ref().ok().and_then(|v|arm_core_models(v,&catalog)),"Cruce de implementador y part ID por núcleo; no identifica por sí solo el SoC.");
+    cpu.parsed("cpuinfo","Núcleos, arquitectura, implementador, modelo y extensiones","/proc/cpuinfo",&cpu_raw,cpu_info,"Los identificadores CPU part/implementer describen los núcleos; no se inventa el nombre comercial ni la litografía.");
     cpu.parsed("cpu_sysfs","Núcleos disponibles, agrupaciones, topología y frecuencias","/sys/devices/system/cpu",&sys,|s|sys_lines(s,&["/sys/devices/system/cpu/"]),"Frecuencias Linux cpufreq en kHz; cur_freq refleja el instante de consulta.");
     let mut memory=TechnicalSection::new("memory","Memoria RAM y expansión");
     memory.parsed("meminfo","Memoria utilizable, disponible, cachés y swap","/proc/meminfo",&r.read("cat /proc/meminfo",5),mem_info,"MemTotal es lo que ve Linux, no la capacidad comercial de los chips físicos. kB de /proc/meminfo son KiB.");
     memory.parsed("zram","Dispositivos zRAM y algoritmos de compresión","/sys/block/zram*",&sys,|s|sys_lines(s,&["/sys/block/zram","/sys/class/block/zram"]),"El tamaño de zRAM no equivale a RAM física adicional.");
     memory.parsed("swap_devices","Tipo y tamaño de los dispositivos de intercambio","/proc/swaps",&r.read("cat /proc/swaps",4),swap_devices,"No se exportan rutas de archivos de intercambio.");
+    memory.parsed("zram_registered","Dispositivos zRAM detectados en el kernel","/sys/block y /sys/class/block",&r.read("for p in /sys/block/zram[0-9]* /sys/class/block/zram[0-9]*; do if [ -d \"$p\" ]; then basename \"$p\"; fi; done; true",4),zram_registered,"Existencia del dispositivo, no prueba de que esté activo. Se contrasta con /proc/swaps.");
     memory.parsed("zram_runtime","Uso y compresión zRAM","dumpsys meminfo",&r.read("dumpsys meminfo | grep -m 1 'ZRAM:'",6),zram_meminfo,"Si Android publica esta línea; no representa RAM física adicional.");
     memory.optional_parsed("memory_vendor","Configuración de memoria del fabricante","getprop (propiedades técnicas filtradas)",&props,|v|vendor_hardware(v,&["ram","dram","zram","swap","memory"]),"Configuración declarada por el firmware; no equivale a una medición.");
     let mut storage=TechnicalSection::new("storage","Almacenamiento");
@@ -851,6 +1099,16 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     display.optional_parsed("vendor_display_geometry","Dimensiones de pantallas declaradas por el fabricante","getprop ro.tinylcd_*",&props,tiny_display,"Información del firmware, independiente de DisplayManager. No identifica panel, brillo real ni tecnología física.");
     display.optional_parsed("vendor_display","Propiedades técnicas de pantallas del fabricante","getprop (lcm/panel/display/lcd/amoled/tinylcd)",&props,|v|vendor_hardware(v,&["lcm","panel","display","lcd","amoled","oled","tinylcd","touchpanel"]),"Las opciones PQ/HDR y valores de configuración no prueban la tecnología, brillo ni capacidad HDR física.");
     display.parsed("compositor_displays","Pantallas enumeradas por el compositor","dumpsys SurfaceFlinger --display-id",&r.read("dumpsys SurfaceFlinger --display-id",5),physical_display_count,"No se expone el identificador de cada pantalla; la pantalla auxiliar puede pertenecer a un controlador ajeno a SurfaceFlinger.");
+    let modtext=modules.as_ref().map(String::as_str).unwrap_or("");
+    let bustext=bus_evidence.as_ref().map(String::as_str).unwrap_or("");
+    let panel_drivers=component_driver_evidence(modtext,bustext,panel_driver_name);
+    let touch_drivers=component_driver_evidence(modtext,bustext,touch_driver_name);
+    display.derived("panel_manufacturer","Fabricante del panel","Controlador vinculado / módulo cargado",panel_manufacturers(&panel_drivers),"Identificador del fabricante en el nombre del controlador; no es el modelo comercial del panel.");
+    display.field("panel_driver","Controlador del panel (kernel)","/proc/modules + sysfs",lines_text(panel_drivers.values().map(|(name,l,b)|format!("{name} · {}",driver_level(*l,*b)))),Some("Se distinguen los controladores cargados de los vinculados a un dispositivo.".into()));
+    display.derived("panel_controller_ic","Circuito controlador de pantalla (DDIC)","Identificador del controlador + catálogo",panel_catalog_matches(&panel_drivers,&catalog),"La ficha del circuito no sustituye los modos ni la resolución informados por el teléfono.");
+    display.derived("panel_technology","Tecnología de pantalla","Controlador identificado + catálogo",panel_technology(&panel_drivers,&catalog),"No se deduce AMOLED de la ausencia de backlight; la identificación requiere un componente documentado.");
+    display.field("touch_driver","Controlador táctil (kernel)","/proc/modules + sysfs",lines_text(touch_drivers.values().map(|(name,l,b)|format!("{name} · {}",driver_level(*l,*b)))),Some("Un controlador cargado no prueba por sí solo el modelo físico.".into()));
+    display.derived("touch_controller","Fabricante y modelo o familia táctil","Controladores + catálogo",touch_manufacturers(&touch_drivers,&catalog),"Se conserva la familia si no puede verificarse el modelo exacto.");
     display.parsed("loaded_display_drivers","Controladores de pantalla y táctiles cargados por el kernel","/proc/modules",&modules,|v|kernel_modules(v,display_driver_name),"Un módulo cargado es evidencia del controlador disponible en el kernel; no garantiza el modelo físico exacto del panel. Se clasifican nombres de módulos, no coincidencias en las dependencias.");
     display.parsed("display_bus_drivers","Controladores registrados y vinculados a buses de pantalla/táctiles","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,true),"Se distingue el registro del controlador de un vínculo verificable a un dispositivo. No se exportan direcciones de bus.");
     display.parsed("drm_connectors","Conectores gráficos DRM, estado y modos accesibles","/sys/class/drm",&bus_evidence,drm_connectors,"Los conectores Writeback son salidas de captura/composición, no pantallas adicionales. No se consulta EDID ni números de serie.");
@@ -863,8 +1121,17 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     cameras.optional_parsed("camera_firmware_models","Sensores con bibliotecas de calibración/procesamiento en el firmware","find /vendor /odm (nombres de bibliotecas)",&hardware_files,camera_firmware,"Los componentes presentes en firmware son indicios de compatibilidad, no prueban instalación física. Las bibliotecas PDAF genéricas se distinguen.");
     cameras.optional_parsed("camera_kernel_nodes","Sensores y accesibilidad de los nodos del controlador","/proc/driver/camera_info, camsensor*, imgsensor_status_info",&r.read(CAMERA_PROC_SCRIPT,5),camera_proc,"Solo identificadores de modelos y diagnóstico de acceso; no se intenta eludir permisos.");
     cameras.optional_parsed("vendor_camera","Propiedades técnicas de cámaras del fabricante","getprop (camera/sensor/lens)",&props,|v|vendor_hardware(v,&["camera","cam","sensor","lens"]),"Propiedades declaradas; no identifican necesariamente el sensor físico utilizado.");
+    cameras.derived("sensor_nominal_resolution","Sensores en ejecución: fabricante y resolución nominal","NormalPipe + catálogo de componentes",camera_log.as_ref().ok().and_then(|v|camera_runtime(v)).and_then(|v|nominal_sensors(&v,&catalog)),"Especificación del fabricante del sensor, no resolución efectiva de las fotos; no se asigna a un ID Camera2 sin correlación.");
+    cameras.derived("sensor_evidence_correlation","Correlación de sensores fotográficos","NormalPipe + bibliotecas de calibración/procesamiento + catálogo",camera_log.as_ref().ok().and_then(|v|camera_runtime(v)).and_then(|runtime|sensor_correlation(&runtime,&hardware_files.as_ref().ok().and_then(|v|camera_firmware(v)).unwrap_or_default(),&catalog)),"La mera presencia de bibliotecas genéricas no se contabiliza como sensor instalado.");
     let camera_raw=r.read("dumpsys media.camera",12);
     cameras.parsed("camera2","Cámaras HAL, sensores, objetivos, resoluciones, formatos, FPS y estabilización","dumpsys media.camera",&camera_raw,camera_metadata,"Características estáticas Camera2 publicadas por el HAL, incluidas cámaras físicas expuestas. No mide calidad fotográfica ni garantiza acceso a todos los sensores.");
+    let camera_static=camera_raw.as_ref().map_err(|e|e.clone()).and_then(|v|camera_metadata(v).ok_or_else(||"Características estáticas no disponibles.".to_owned()));
+    for (id,label,kind,note) in [
+        ("photo_output_sizes","Resoluciones fotográficas BLOB/JPEG declaradas","photo","Tamaños de salida HAL; no demuestran lectura nativa ni interpolación."),
+        ("video_stream_sizes","Resoluciones y frecuencias de vídeo declaradas","video","Flujos PRIVATE, duraciones mínimas y rangos AE; el rendimiento y la grabación real no están verificados."),
+        ("stabilization_modes","Estabilización electrónica y óptica (EIS/OIS)","stabilization","OFF como único modo significa que el HAL no declara soporte activable; ausencia de etiqueta significa no disponible."),
+        ("antibanding_modes","Modos de antiparpadeo","antibanding","Modos declarados de exposición, no prueba de funcionamiento.")
+    ]{cameras.parsed(id,label,"Camera2: características estáticas",&camera_static,|v|camera_capability_summary(v,kind),note);}
     if let (Some(runtime),Some(metadata))=(camera_log.as_ref().ok().and_then(|v|camera_runtime(v)),camera_raw.as_ref().ok().and_then(|v|camera_metadata(v))){
         if let Some(alignment)=camera_alignment(&runtime,&metadata){
             cameras.derived("camera_model_alignment","Correspondencia probable entre Camera2 y sensores","Cruce de logcat y características Camera2",Some(alignment),"Coincidencia única de dimensiones, no una identidad garantizada por el HAL. Si varios sensores presentan el mismo tamaño no se asigna automáticamente.");
@@ -897,7 +1164,9 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     }
     connectivity.optional_parsed("radio_vendor","Propiedades técnicas de conectividad del fabricante","getprop (wifi/bluetooth/nfc/radio/audio)",&props,|v|vendor_hardware(v,&["wifi","bluetooth","nfc","radio","audio"]),"No incluye redes, direcciones ni identificadores personales.");
     let mut media=TechnicalSection::new("media","Códecs multimedia y perfiles de captura");
-    media.parsed("codec_config","Declaraciones de códecs, límites y perfiles de audio/vídeo","media_codecs*.xml / media_profiles*.xml",&r.read(CODEC_SCRIPT,8),codec_files,"Archivos de configuración de firmware; las declaraciones no prueban rendimiento real, aceleración física ni modos que la app de cámara permita seleccionar.");
+    let codec_raw=r.read(CODEC_SCRIPT,8);
+    media.parsed("video_profiles","Perfiles de grabación de vídeo declarados","media_profiles*.xml",&codec_raw,media_video_profiles,"Perfiles del firmware; pueden incluir intervalos, cámara lenta y modos no expuestos en la aplicación.");
+    media.parsed("codec_config","Declaraciones de códecs, límites y perfiles de audio/vídeo","media_codecs*.xml / media_profiles*.xml",&codec_raw,codec_files,"Archivos de configuración de firmware; las declaraciones no prueban rendimiento real, aceleración física ni modos que la app de cámara permita seleccionar.");
     let mut kernel_devices=TechnicalSection::new("kernel_devices","Controladores del kernel y buses físicos");
     kernel_devices.parsed("loaded_kernel_modules","Inventario de módulos cargados","/proc/modules",&modules,|v|kernel_modules(v,|_|true),"Incluye los nombres, tamaño, referencias y dependencias declaradas; no se exportan direcciones de memoria. No identifica los controladores compilados directamente en el kernel.");
     kernel_devices.parsed("registered_bus_drivers","Controladores registrados y vinculados a dispositivos","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,false),"Los controladores registrados sin vínculo comprobado son indicios de compatibilidad; los nombres de dispositivos y direcciones no se exportan.");
@@ -1012,5 +1281,29 @@ I/SomeApp(123): [CreateInsatnce] SensorId:3, SensorName=SENSOR_DRVNAME_SECRET_MI
         let body="/sys/block/sda/size\t500000000\n/sys/block/sda/device/serial\tSECRET\n/sys/class/power_supply/battery/charge_full_design\t10000000";
         let b=sys_lines(body,&["/sys/block/","/sys/class/power_supply/"]).unwrap();assert!(b.contains("256.00 GB"));assert!(b.contains("10000 mAh"));assert!(!b.contains("SECRET"));
         let v=vulkan(r#"{"devices":[{"properties":{"deviceName":"GPU","apiVersion":4202496,"pipelineCacheUUID":"SECRET"},"features":{"samplerAnisotropy":true}}]}"#).unwrap();assert!(v.contains("GPU"));assert!(!v.contains("SECRET"));
+    }
+
+    #[test]fn structured_component_fields(){
+        let catalog=component_catalog();
+        let modules="panel_alpha_boe_vtdr6115_vdo_120hz_vfp 123 0 - Live 0x0\ncst0xx 100 0 - Live 0x0";
+        let bus="WT_BOUND\tmipi-dsi\tpanel-alpha-boe-vtdr6115-vdo-120hz-vfp";
+        let drivers=component_driver_evidence(modules,bus,panel_driver_name);
+        assert_eq!(drivers.len(),1);
+        assert!(panel_manufacturers(&drivers).unwrap().contains("BOE"));
+        assert!(panel_technology(&drivers,&catalog).unwrap().contains("AMOLED"));
+        let cpu=arm_core_models("processor : 0\nCPU implementer : 0x41\nCPU part : 0xD05\nprocessor : 1\nCPU implementer : 0x41\nCPU part : 0xd05",&catalog).unwrap();
+        assert!(cpu.contains("2 × Cortex-A55"));
+        assert_eq!(zram_registered("zram0\nzram0\nzram1\n").unwrap(),"zram0\nzram1");
+    }
+    #[test]fn structured_camera_modes(){
+        let meta="Cámara HAL 0\nandroid.scaler.availableStreamConfigurations (d000a): int32[8]\n[33 9248 6944 OUTPUT]\n[34 1920 1080 OUTPUT]\nandroid.scaler.availableMinFrameDurations (d000b): int64[4]\n[34 1920]\n[1080 33333333]\nandroid.control.availableVideoStabilizationModes (1): byte[2]\n[0 1]\nandroid.lens.info.availableOpticalStabilization (2): byte[1]\n[0]\nandroid.control.aeAvailableAntibandingModes (3): byte[4]\n[0 1 2 3]";
+        assert!(camera_capability_summary(meta,"photo").unwrap().contains("9248 × 6944"));
+        assert!(camera_capability_summary(meta,"video").unwrap().contains("30.00 FPS"));
+        assert!(camera_capability_summary(meta,"stabilization").unwrap().contains("OIS: OFF"));
+        assert!(camera_capability_summary(meta,"antibanding").unwrap().contains("50 Hz"));
+        let profiles=r#"WT_CODEC_FILE:/vendor/etc/media_profiles.xml
+<CamcorderProfiles cameraId="0"><EncoderProfile quality="1080p"><Video codec="h264"
+width="1920" height="1080" frameRate="30" bitRate="10000000"/></EncoderProfile></CamcorderProfiles>"#;
+        assert!(media_video_profiles(profiles).unwrap().contains("1920 × 1080 @ 30 FPS"));
     }
 }
