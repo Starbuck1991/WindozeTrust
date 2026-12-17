@@ -4,6 +4,8 @@ use serde_json::Value;
 use regex::Regex;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 
+pub const PROFILE_SCHEMA:u8=2;
+
 /// Informational only: nothing here participates in either risk index.
 /// Never export full service dumps, device serials, MACs, IMEIs or user data.
 #[derive(Serialize)]
@@ -1182,7 +1184,7 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media,kernel_devices];
     let requested_fields=sections.iter().map(|s|s.fields.len()).sum();
     let observed_fields=sections.iter().flat_map(|s|s.fields.iter()).filter(|f|f.value.is_some()).count();
-    TechnicalProfile{schema:2,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
+    TechnicalProfile{schema:PROFILE_SCHEMA,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
 }
 
 #[cfg(test)]

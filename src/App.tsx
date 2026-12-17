@@ -26,7 +26,11 @@ type AppExposure = {package:string;scope:string;granted:string[];privileged:bool
 type AppRecommendation = {package:string;action:"uninstall"|"disable"|"review";reasons:string[];relevance:number;control_reason:string};
 type TechnicalField = {id:string;label:string;source:string;value:string|null;status:"observed"|"derived"|"unsupported"|"unavailable";note?:string};
 type TechnicalProfile = {schema:number;collected_at:string;elapsed_ms:number;observed_fields:number;requested_fields:number;cancelled:boolean;sections:{id:string;title:string;fields:TechnicalField[]}[]};
-type Report = { technical_profile?:TechnicalProfile;app_recommendations?:AppRecommendation[];application_exposure:AppExposure[];historical?:boolean;blocker:Blocker|null;partial_mode:boolean; analysis:Analysis; checks: Check[]; security: DomainAssessment; privacy: DomainAssessment; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[] };
+type Report = { technical_profile?:TechnicalProfile;app_recommendations?:AppRecommendation[];application_exposure:AppExposure[];historical?:boolean;stored_at?:string;stored_firmware?:boolean;blocker:Blocker|null;partial_mode:boolean; analysis:Analysis; checks: Check[]; security: DomainAssessment; privacy: DomainAssessment; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[] };
+type RecordSummary={id:number;kind:"profile"|"verification"|"security"|"battery";recorded_at:string;current_firmware:boolean;complete:boolean};
+type DeviceHistory={token:string|null;profile:TechnicalProfile|null;verification:HardwareVerification|null;report:Report|null;report_at:string|null;report_current_firmware:boolean;records:RecordSummary[];warning:string|null};
+const recordNames={profile:"Hardware · fase 1",verification:"Hardware · fase 2",security:"Seguridad y privacidad",battery:"Prueba de batería"};
+function reusableProfile(p:TechnicalProfile|null|undefined):p is TechnicalProfile{return !!p&&!p.cancelled&&p.observed_fields>0;}
 const groups = [
   { id: "security", title: "Seguridad del dispositivo", description: "Protección frente a amenazas externas.", modules: [
     { icon: ShieldCheck, id: "integrity", name: "Integridad del sistema", description: "Arranque, SELinux y configuración de seguridad", ready: true },
@@ -80,12 +84,12 @@ function AppRecommendations({items}:{items:AppRecommendation[]}){
   </section>;
 }
 const technicalStatusLabels={observed:"Detectado",derived:"Deducido",unsupported:"No compatible",unavailable:"No disponible"} as const;
-function TechnicalSheet({profile,onExport,exporting,message,standalone,onVerify,verification,canVerify}:{profile:TechnicalProfile;onExport:()=>void;exporting:boolean;message:string;standalone:boolean;onVerify:()=>void;verification:HardwareVerification|null;canVerify:boolean}){
+function TechnicalSheet({profile,onExport,exporting,message,standalone,onRefresh,verification,canVerify}:{profile:TechnicalProfile;onExport:()=>void;exporting:boolean;message:string;standalone:boolean;onRefresh:()=>void;verification:HardwareVerification|null;canVerify:boolean}){
   return <section className="panel" aria-label="Ficha técnica del dispositivo">
     <div className="section-title"><h2><Smartphone size={17}/> Ficha técnica del dispositivo</h2><button disabled={exporting} onClick={onExport} title="Exportar solo la ficha técnica como JSON"><FileJson size={15}/> JSON ficha</button></div>
     <p className="muted">{profile.observed_fields}/{profile.requested_fields} campos o grupos de datos disponibles · {Math.round(profile.elapsed_ms/1000)} s · {new Date(profile.collected_at).toLocaleString()}{profile.cancelled?" · Consulta cancelada; datos parciales":""}{standalone?" · Consulta independiente":""}</p>
     <p className="muted">Datos declarados por Android y sus controladores; no son mediciones certificadas de hardware. Los campos sin acceso se muestran como no disponibles. No afecta al índice de riesgo.</p>
-    <button className="primary" disabled={!canVerify} onClick={onVerify}>Verificar hardware (fase 2)</button>
+    <p className="muted">{verification?.complete?"Fase 2 guardada":verification?"Fase 2 iniciada; puede continuar":"Fase 1 automatizada; fase 2 pendiente"}</p><button disabled={!canVerify} onClick={onRefresh}><RefreshCw size={15}/> Repetir fase 1</button>
     {verification&&<VerificationResults value={verification}/>}
     {message&&<p role="status">{message}</p>}
     {profile.sections.map(section=><details className="check-result" key={section.id}><summary><strong>{section.title}</strong><span className="check-status">{section.fields.filter(f=>f.value!==null).length}/{section.fields.length}</span></summary>
@@ -131,10 +135,49 @@ export default function App() {
   const [report,setReport]=useState<Report|null>(null);
   const [standaloneProfile,setStandaloneProfile]=useState<TechnicalProfile|null>(null);
   const [profileExportMessage,setProfileExportMessage]=useState("");
-  const profile=standaloneProfile??report?.technical_profile;
+  const profile=standaloneProfile??(report?.stored_at?undefined:report?.technical_profile);
   const [hardwareOpen,setHardwareOpen]=useState(false);
   const [verification,setVerification]=useState<HardwareVerification|null>(null);
-  useEffect(()=>{setVerification(null);},[profile?.collected_at,selected,adbPath]);
+  const [history,setHistory]=useState<DeviceHistory|null>(null);
+  const [historyLoading,setHistoryLoading]=useState(false);
+  const [storageError,setStorageError]=useState("");
+  const [historyMessage,setHistoryMessage]=useState("");
+  const selectedAuthorized=devices.some(d=>d.serial===selected&&d.state==="device");
+  const historyArgs={adbPath:adbPath.trim(),serial:selected};
+  async function fetchHistory(){return invoke<DeviceHistory>("load_device_history",historyArgs);}
+  function applyHistory(h:DeviceHistory,showReport:boolean){
+    setHistory(h);if(h.warning)setStorageError(h.warning);
+    if(showReport){setStandaloneProfile(h.profile);setVerification(h.verification);setReport(h.report?{...h.report,stored_at:h.report_at??undefined,stored_firmware:h.report_current_firmware}:null);}
+  }
+  useEffect(()=>{
+    let disposed=false;let stop:(()=>void)|undefined;
+    listen<string>("storage-warning",e=>{if(!disposed)setStorageError(e.payload)}).then(f=>{if(disposed)f();else stop=f;}).catch(()=>{});
+    return()=>{disposed=true;stop?.()};
+  },[]);
+  useEffect(()=>{
+    let disposed=false;setHistory(null);setHistoryMessage("");setStorageError("");setVerification(null);setStandaloneProfile(null);setReport(null);
+    if(detecting||!selectedAuthorized){setHistoryLoading(false);return;}
+    setHistoryLoading(true);
+    invoke<DeviceHistory>("load_device_history",{adbPath:adbPath.trim(),serial:selected}).then(h=>{if(!disposed)applyHistory(h,true);}).catch(e=>{if(!disposed)setStorageError(String(e));}).finally(()=>{if(!disposed)setHistoryLoading(false);});
+    return()=>{disposed=true};
+  },[selected,adbPath,detecting,selectedAuthorized]);
+  async function reloadHistory(){try{const h=await fetchHistory();applyHistory(h,false);return h;}catch(e){setStorageError(String(e));return null;}}
+  async function saveVerification(result:HardwareVerification,token:string|null|undefined){
+    if(!token){setStorageError("Verificación conservada en memoria; no hay una identidad persistente disponible.");return;}
+    try{await invoke("save_hardware_verification",{...historyArgs,token,verification:result});}catch(e){setStorageError(String(e));throw e;}
+  }
+  async function finishHardware(result:HardwareVerification){
+    setVerification(result);
+    try{await saveVerification(result,history?.token);await reloadHistory();}
+    catch{setProfileExportMessage("No se pudo guardar la fase 2 en la base de datos. Se conserva en memoria y puede exportarse.");}
+    finally{setHardwareOpen(false);setBusy(false);}
+  }
+  async function exportHistoryRecord(record:RecordSummary){
+    if(!history?.token)return;
+    setExporting(true);setHistoryMessage("");
+    try{const data=await invoke<unknown>("read_device_record",{...historyArgs,token:history.token,recordId:record.id});const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify(data,null,2)});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
+    catch(e){setHistoryMessage(String(e));}finally{setExporting(false);}
+  }
   const [update,setUpdate]=useState<UpdateStatus|null>(null);
   const [updating,setUpdating]=useState(false);
   const [updateProgress,setUpdateProgress]=useState<{stage:string;completed:number;total:number;detail:string;elapsed_seconds:number}|null>(null);
@@ -154,7 +197,7 @@ export default function App() {
   async function refresh(){
     if(discoveryRunning.current||auditing)return;
     discoveryRunning.current=true;stopDiscovery.current=false;
-    setDetecting(true);setBusy(true);setReport(null);setStandaloneProfile(null);setProfileExportMessage("");
+    setDetecting(true);setBusy(true);setReport(null);setStandaloneProfile(null);setVerification(null);setProfileExportMessage("");
     try {
       const result=await discoverDevices({
         list:()=>invoke<Device[]>("list_devices",{adbPath:adbPath.trim()}),
@@ -177,17 +220,30 @@ export default function App() {
     return()=>{window.clearTimeout(timer);stopDiscovery.current=true;};
   },[]);
   async function scan(partialMode=false){
-    setBusy(true);setAuditing(true);setCancelling(false);setBlocker(null);setReport(null);setStandaloneProfile(null);setProfileExportMessage("");setProgress("Inventario y configuración");log("Iniciando pruebas locales…");
+    setBusy(true);setAuditing(true);setCancelling(false);setBlocker(null);setReport(null);setProfileExportMessage("");setProgress("Inventario y configuración");log("Iniciando pruebas locales…");
     try {
       const result=await invoke<Report>("audit_device",{adbPath:adbPath.trim(),serial:selected,captureNetwork:false,partialMode});
-      setReport(result);setBlocker(result.blocker);log(result.blocker?`Auditoría interrumpida: ${result.blocker.title}. ${result.blocker.detail}`:result.analysis.cancelled?"Auditoría cancelada; informe parcial.":"Pruebas finalizadas.");
+      setReport(result);setBlocker(result.blocker);const h=await reloadHistory();setStandaloneProfile(result.technical_profile??null);setVerification(h?.verification&&h.verification.profile_collected_at===result.technical_profile?.collected_at?h.verification:verification&&verification.profile_collected_at===result.technical_profile?.collected_at?verification:null);log(result.blocker?`Auditoría interrumpida: ${result.blocker.title}. ${result.blocker.detail}`:result.analysis.cancelled?"Auditoría cancelada; informe parcial.":"Pruebas finalizadas.");
     } catch(e){const detail=String(e);log(detail);setBlocker({domain:"security",stage:"transport",title:"No se pudo completar la auditoría",detail});try{const previous=await invoke<Report|null>("previous_audit",{adbPath:adbPath.trim(),serial:selected});if(previous){setReport(previous);log("Se conserva el informe histórico del intento anterior de esta sesión.");}}catch{}} finally{setBusy(false);setAuditing(false);setCancelling(false);setPhoneAction(null);setProgress("");}
   }
-  async function readTechnicalProfile(){
-    setBusy(true);setAuditing(true);setCancelling(false);setStandaloneProfile(null);setProfileExportMessage("");setProgress("Recopilando ficha técnica");
-    try{const result=await invoke<TechnicalProfile>("read_technical_profile",{adbPath:adbPath.trim(),serial:selected});setStandaloneProfile(result);log(result.cancelled?"Ficha técnica parcial.":"Ficha técnica recopilada.");}
-    catch(e){log(String(e));setProfileExportMessage(String(e));}
-    finally{setBusy(false);setAuditing(false);setCancelling(false);setProgress("");}
+  async function startHardware(force=false){
+    setBusy(true);setAuditing(true);setCancelling(false);setProfileExportMessage("");setProgress("Consultando historial del terminal");
+    let opened=false;
+    try{
+      const h=await reloadHistory();
+      const available=h?.profile??(h?.token&&h.token===history?.token?profile:!h?.token&&!history?.token?profile:undefined);
+      if(!force&&reusableProfile(available)){
+        setStandaloneProfile(available);setVerification(h?.verification&&h.verification.profile_collected_at===available.collected_at?h.verification:verification?.profile_collected_at===available.collected_at?verification:null);
+        log("Fase 1 disponible; no se repite. Abriendo la fase 2.");setHardwareOpen(true);opened=true;return;
+      }
+      setProgress("Auditoría de hardware · fase 1 automatizada");
+      const result=await invoke<TechnicalProfile>("read_technical_profile",historyArgs);
+      setStandaloneProfile(result);setVerification(null);await reloadHistory();
+      log(result.cancelled?"Ficha técnica parcial.":"Fase 1 de hardware recopilada y lista para verificar.");
+      if(reusableProfile(result)){setHardwareOpen(true);opened=true;}
+      else if(!result.cancelled)setProfileExportMessage("No se obtuvieron suficientes datos para iniciar la fase 2.");
+    }catch(e){log(String(e));setProfileExportMessage(String(e));}
+    finally{if(!opened)setBusy(false);setAuditing(false);setCancelling(false);setProgress("");}
   }
   async function cancelAudit(){setCancelling(true);try{const ok=await invoke<boolean>("cancel_audit");if(ok)log("Cancelación solicitada; finalizando operaciones pendientes.");else setCancelling(false);}catch(e){log(String(e));setCancelling(false);}}
   const [exporting,setExporting]=useState(false);
@@ -205,7 +261,7 @@ export default function App() {
   async function exportTechnicalProfile(){
     if(!profile||exporting)return;
     setExporting(true);setProfileExportMessage("");
-    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({technical_profile:{...profile,...(verification?{hardware_verification:verification}:{})}},null,2)});
+    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({technical_profile:{...profile,...(verification?.profile_collected_at===profile.collected_at?{hardware_verification:verification}:{})}},null,2)});
       const message=[result.copied?"Ficha copiada al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");setProfileExportMessage(message);log(message);}
     catch(e){setProfileExportMessage(String(e));log(String(e));}finally{setExporting(false);}
   }
@@ -217,17 +273,18 @@ export default function App() {
     <div className="layout">
       <aside className="panel sidebar"><h2><Smartphone size={16}/> Dispositivos</h2><label htmlFor="adb">Ruta de ADB (opcional)</label><input id="adb" placeholder="adb en PATH o ruta a adb.exe" value={adbPath} disabled={busy} onChange={e=>{setAdbPath(e.target.value);try{localStorage.setItem("windozetrust.adbPath",e.target.value);}catch{}setDevices([]);setSelected("");setReport(null);setStandaloneProfile(null);setProfileExportMessage("")}}/><button disabled={busy} onClick={refresh}><RefreshCw size={15}/> {detecting?"Detectando…":"Detectar dispositivos"}</button>
       {devices.length===0&&!detecting&&<p className="muted">Sin dispositivos detectados</p>}
-      {devices.map(d=><button key={d.serial} className={"device "+(selected===d.serial?"chosen":"")} disabled={busy||d.state!=="device"} onClick={()=>{setSelected(d.serial);setReport(null);setStandaloneProfile(null);setProfileExportMessage("")}}><Smartphone size={18}/><span>{d.model||d.serial}<small>{d.state==="device"?"Conectado":d.state==="unauthorized"?"Pendiente de autorización":d.state==="offline"?"Sin conexión":d.state}</small></span></button>)}
-      <section className="sidebar-updates"><h2><BatteryCharging size={16}/> Diagnóstico</h2><button disabled={busy||updating||!selected} onClick={()=>{setBatteryOpen(true);setBusy(true);}}><BatteryCharging size={17}/> Prueba de batería</button><button disabled={busy||updating||!selected||!profile||profile.cancelled} onClick={()=>{setHardwareOpen(true);setBusy(true);}}><Smartphone size={17}/> Verificación de hardware</button></section>
+      {devices.map(d=><button key={d.serial} className={"device "+(selected===d.serial?"chosen":"")} disabled={busy||d.state!=="device"} onClick={()=>{if(d.serial!==selected){setSelected(d.serial);setReport(null);setStandaloneProfile(null);setVerification(null);setProfileExportMessage("");}}}><Smartphone size={18}/><span>{d.model||d.serial}<small>{d.state==="device"?"Conectado":d.state==="unauthorized"?"Pendiente de autorización":d.state==="offline"?"Sin conexión":d.state}</small></span></button>)}
+      <section className="sidebar-updates"><h2><BatteryCharging size={16}/> Diagnóstico</h2><button disabled={busy||updating||historyLoading||!selectedAuthorized} onClick={()=>{setBatteryOpen(true);setBusy(true);}}><BatteryCharging size={17}/> Prueba de batería</button><button disabled={busy||updating||historyLoading||!selectedAuthorized} onClick={()=>void startHardware()}><Smartphone size={17}/> Auditoría de hardware</button>{historyLoading&&<p className="muted">Recuperando auditorías guardadas…</p>}{profile&&<small>{verification?.complete?"Hardware: fase 2 guardada":verification?"Hardware: fase 2 en curso":"Hardware: fase 1 disponible"}</small>}</section>
       <section className="sidebar-updates"><h2><RefreshCw size={16}/> Actualizaciones</h2><button disabled={busy||updating} onClick={updateNow}><RefreshCw size={15}/>{updating?"Actualizando…":update?.prepared?"Buscar actualizaciones":"Preparar analizadores"}</button><label className="auto-update"><input type="checkbox" checked={autoUpdate} disabled={busy||updating} onChange={e=>toggleAuto(e.target.checked)}/> Comprobar al iniciar (cada 24 h)</label>{!update?.prepared&&!updating&&<p className="muted">La preparación inicial descarga un entorno Python privado, los motores y las bases públicas. No requiere instalar Python ni Git.</p>}{updateNames.map(item=>{const x=update?.state.sources[item.id];const stale=item.id!=="engines"&&!!x?.last_success&&Date.now()/1000-x.last_success>7*86400;return <details className="check-result" key={item.id}><summary><strong>{item.name}</strong><span className={"check-status "+(x?.error||stale?"warning":x?.last_success?"pass":"unknown")}>{x?.error?"Error · revisar":stale?"Desactualizado":x?.last_success?"Actualizado":item.id==="hardware"?"Integrado":"Sin datos"}</span></summary><p>Última actualización: {dateOf(x?.last_success)}</p><p>Último intento: {dateOf(x?.last_attempt)}</p>{x?.revision&&<pre>{x.revision}</pre>}{x?.error&&<p>{x.error}</p>}{item.id==="hardware"&&<button disabled={busy||updating} onClick={updateHardwareNow}>Actualizar solo el catálogo</button>}</details>})}<p className="muted">APKiD: desactivado en la auditoría.</p>{(updateError||update?.error)&&<p role="alert">{updateError||update?.error}</p>}{updating&&<div className="update-progress" role="status"><p>{updateProgress?(({engines:"Motores",quark:"Quark",exodus:"Exodus",cve:"OSV / KEV",nvd:"NVD",hardware:"Catálogo de hardware",cleanup:"Finalizando",starting:"Iniciando"} as Record<string,string>)[updateProgress.stage]??updateProgress.stage):"Comprobando…"}</p><progress max={updateProgress?.total??5} value={updateProgress?.completed}/><p className="muted">{updateProgress?updateProgress.completed+"/"+updateProgress.total+" fases completadas · "+Math.floor(updateProgress.elapsed_seconds/60)+":"+String(updateProgress.elapsed_seconds%60).padStart(2,"0"):"Inicializando"}</p>{updateProgress&&<p className="muted update-detail">{updateProgress.detail}</p>}</div>}</section></aside>
       <main>
-        {hardwareOpen&&profile?<HardwareWizard adbPath={adbPath.trim()} serial={selected} profile={profile} previous={verification} onClose={result=>{setVerification(result);setHardwareOpen(false);setBusy(false);}}/>:batteryOpen?<BatteryWizard adbPath={adbPath.trim()} serial={selected} onClose={()=>{setBatteryOpen(false);setBusy(false);}}/>:<>
-        <div className="assessment-grid"><RiskOverview assessment={report?.security} title="RIESGO DE SEGURIDAD"/><RiskOverview assessment={report?.privacy} title="RIESGO DE PRIVACIDAD"/></div>
+        {hardwareOpen&&profile?<HardwareWizard adbPath={adbPath.trim()} serial={selected} profile={profile} previous={verification} onCheckpoint={result=>{setVerification(result);void saveVerification(result,history?.token).catch(()=>{});}} onClose={result=>void finishHardware(result)}/>:batteryOpen?<BatteryWizard adbPath={adbPath.trim()} serial={selected} onClose={()=>{setBatteryOpen(false);setBusy(false);void reloadHistory();}}/>:<>
+        {storageError&&<p role="alert" className="battery-warning">{storageError}</p>}{report?.stored_at&&<p className="muted" role="status">Última auditoría guardada: {new Date(report.stored_at).toLocaleString()}{report.stored_firmware?"":" · firmware anterior o no comprobado"}. No es una comprobación actual.</p>}<div className="assessment-grid"><RiskOverview assessment={report?.security} title="RIESGO DE SEGURIDAD"/><RiskOverview assessment={report?.privacy} title="RIESGO DE PRIVACIDAD"/></div>
         <p className="muted risk-scale">0 = menor riesgo observado · 100 = mayor riesgo observado. No es una probabilidad de compromiso.</p>
         {report?.app_recommendations&&<AppRecommendations items={report.app_recommendations}/>}
-        {profile&&<TechnicalSheet profile={profile} onExport={()=>void exportTechnicalProfile()} exporting={exporting} message={profileExportMessage} standalone={!!standaloneProfile} onVerify={()=>{setHardwareOpen(true);setBusy(true);}} verification={verification} canVerify={!busy&&!updating&&!!selected&&!profile.cancelled}/>}
+        {profile&&<TechnicalSheet profile={profile} onExport={()=>void exportTechnicalProfile()} exporting={exporting} message={profileExportMessage} standalone={!!standaloneProfile} onRefresh={()=>void startHardware(true)} verification={verification?.profile_collected_at===profile.collected_at?verification:null} canVerify={!busy&&!updating&&!historyLoading&&selectedAuthorized}/>}
         {!profile&&profileExportMessage&&<p role="alert">{profileExportMessage}</p>}
-        <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2></div>{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3><p className="muted">{g.description}</p>{g.modules.map(m=><div className="module" key={m.id}><m.icon size={21}/><div><strong>{m.name}</strong> <TestHelp id={m.id} label={m.name}/><p>{m.description}</p></div><span className="status">{moduleStatus(m.id,m.ready,report,busy)}</span></div>)}</section>)}<p className="muted" role="note">Evaluación estática. Las pruebas desactivadas no se ejecutan ni aportan puntos. Los resultados incompletos reducen la cobertura, no se consideran favorables.</p><button className="primary" disabled={busy||updating||!selected} onClick={()=>void scan()}><ScanSearch size={17}/>{busy?"Procesando…":"Ejecutar pruebas"}</button><button disabled={busy||!selected} onClick={()=>void readTechnicalProfile()}><Smartphone size={17}/>Solo ficha técnica</button>{auditing&&<button disabled={cancelling} onClick={cancelAudit}>{cancelling?"Cancelando…":"Cancelar auditoría"}</button>}{busy&&progress&&<div className="update-progress" role="status"><p>{progress}</p><progress max={pkgProgress?Number(pkgProgress[2]):1} value={pkgProgress?Number(pkgProgress[1]):undefined}/><p className="muted">{cancelling?"Cancelación solicitada; se detendrán los motores y se conservarán los resultados disponibles. ":""}Tiempo transcurrido: {Math.floor(auditSeconds/60)}:{String(auditSeconds%60).padStart(2,"0")}{pkgProgress?` · ${Number(pkgProgress[1])}/${pkgProgress[2]} paquetes recorridos`:""}</p></div>}</section>
+        {history&&<section className="panel"><div className="section-title"><h2><Database size={17}/> Historial del terminal</h2></div><p className="muted">{history.records.length} registros guardados localmente. Los informes anteriores se conservan; los avances de una misma fase 2 se actualizan.</p>{historyMessage&&<p role="status">{historyMessage}</p>}{history.records.length>0&&<details><summary>Consultar y exportar registros guardados</summary>{history.records.map(r=><div className="observation" key={r.id}><span>{recordNames[r.kind]}<small>{new Date(r.recorded_at).toLocaleString()}{r.current_firmware?"":" · Otro firmware o no comprobado"}{(r.kind==="profile"||r.kind==="verification")&&!r.complete?" · Parcial":""}</small></span><button disabled={busy||exporting||historyLoading} onClick={()=>void exportHistoryRecord(r)}><FileJson size={15}/> JSON</button></div>)}</details>}</section>}
+        <section className="panel"><div className="section-title"><h2>Módulos de auditoría</h2></div>{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3><p className="muted">{g.description}</p>{g.modules.map(m=><div className="module" key={m.id}><m.icon size={21}/><div><strong>{m.name}</strong> <TestHelp id={m.id} label={m.name}/><p>{m.description}</p></div><span className="status">{moduleStatus(m.id,m.ready,report,busy)}</span></div>)}</section>)}<p className="muted" role="note">Evaluación estática. Las pruebas desactivadas no se ejecutan ni aportan puntos. Los resultados incompletos reducen la cobertura, no se consideran favorables.</p><button className="primary" disabled={busy||updating||historyLoading||!selectedAuthorized} onClick={()=>void scan()}><ScanSearch size={17}/>{busy?"Procesando…":"Auditoría de seguridad y privacidad"}</button>{auditing&&<button disabled={cancelling} onClick={cancelAudit}>{cancelling?"Cancelando…":"Cancelar auditoría"}</button>}{busy&&progress&&<div className="update-progress" role="status"><p>{progress}</p><progress max={pkgProgress?Number(pkgProgress[2]):1} value={pkgProgress?Number(pkgProgress[1]):undefined}/><p className="muted">{cancelling?"Cancelación solicitada; se detendrán los motores y se conservarán los resultados disponibles. ":""}Tiempo transcurrido: {Math.floor(auditSeconds/60)}:{String(auditSeconds%60).padStart(2,"0")}{pkgProgress?` · ${Number(pkgProgress[1])}/${pkgProgress[2]} paquetes recorridos`:""}</p></div>}</section>
         {report&&<section className="panel"><div className="section-title"><h2>Resultados observados</h2><button disabled={exporting} onClick={exportReport} title="Copiar informe completo y guardar archivo JSON"><FileJson size={15}/> {exporting?"Exportando…":"JSON"}</button></div>{exportMessage&&<p role="status" className="export-message">{exportMessage}</p>}{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3>{report.checks.filter(c=>c.domain===g.id).map(c=><details className="check-result" key={c.id}><summary><strong>{c.title}</strong> <TestHelp id={c.id} label={c.title} fallback={c.detail}/><span className={"check-status "+c.status}>{checkLabels[c.status]}</span></summary><p>{c.detail}</p>{c.observed_fraction!=null&&c.status!=="disabled"&&<p className="muted">Cobertura: {Math.round(c.observed_fraction*100)}%{c.risk!=null&&c.status!=="unknown"?` · Relevancia: ${Math.round(c.risk*100)}/100`:""}</p>}{c.evidence.length>0&&<pre>{c.evidence.join("\n")}</pre>}</details>)}</section>)}<details><summary>Propiedades del dispositivo</summary>{report.observations.map(o=><div className="observation" key={o.id}><span>{o.label}</span><strong>{o.value??"No disponible"}</strong>{o.error&&<small>{o.error}</small>}</div>)}</details><p>Paquetes del sistema: {report.system_packages?.length??"No disponible"} · Paquetes de terceros: {report.third_party_packages?.length??"No disponible"}</p>{report.inventory_errors.map(e=><p className="muted" key={e}>{e}</p>)}<details><summary>Ver inventario de paquetes</summary><pre>{[...(report.system_packages??[]),...(report.third_party_packages??[])].join("\n")}</pre></details></section>}
         {report?.historical&&<section className="panel" role="alert"><h2>Informe histórico de esta sesión</h2><p className="muted">El nuevo intento no ha terminado. Se muestran las evidencias del intento anterior, sin puntuación vigente.</p></section>}
         {report?.blocker&&!report.historical&&<section className="panel" role="alert"><h2>Auditoría interrumpida · informe parcial</h2><p className="block-detail">{report.blocker.title}: {report.blocker.detail}</p><button disabled={busy||updating} onClick={()=>setBlocker(report.blocker)}>Ver opciones de reanudación</button></section>}

@@ -21,7 +21,7 @@ pub struct Report {
     blocker: Option<Blocker>,
     partial_mode: bool,
     observations: Vec<Observation>,
-    technical_profile: crate::technical_profile::TechnicalProfile,
+    technical_profile: serde_json::Value,
     system_packages: Option<Vec<String>>,
     third_party_packages: Option<Vec<String>>,
     inventory_errors: Vec<String>,
@@ -872,7 +872,7 @@ fn cve_check(root:&str,version:Option<&str>,patch_level:Option<&str>)->Check{
     }
     result
 }
-pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,_phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool)->Result<Report,String>{
+pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&(dyn Fn(String)+Sync),cancel:&std::sync::atomic::AtomicBool,_phone:&dyn Fn(Option<crate::phone_prompt::PhoneAction>),session:&mut Session,partial_mode:bool,cached_profile:Option<serde_json::Value>)->Result<Report,String>{
     // Missing local data must not stop independent observations.
     let gate=Gate::new(false,cancel);
     progress("Comprobación inicial de requisitos de seguridad".into());
@@ -896,7 +896,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     ];
     let mut observations:Vec<_>=properties.iter().map(|(id,label,key)|observe(path,serial,id,label,&["getprop",key])).collect();
     observations.push(observe(path,serial,"selinux","SELinux",&["getenforce"]));
-    let technical_profile=crate::technical_profile::collect(path,serial,std::path::Path::new(analyzers),cancel,progress);
+    let technical_profile=if let Some(cached)=cached_profile{progress("Ficha técnica automatizada recuperada de la base local".into());cached}else{serde_json::to_value(crate::technical_profile::collect(path,serial,std::path::Path::new(analyzers),cancel,progress)).map_err(|e|e.to_string())?};
     let mut checks=vec![
         property(&observations,"boot","Verified Boot",&["green"],&["orange","yellow","red"]),
         property(&observations,"lock","Cargador de arranque bloqueado",&["1"],&["0"]),

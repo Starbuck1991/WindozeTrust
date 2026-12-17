@@ -1,0 +1,152 @@
+//! Local, versioned audit database. Raw hardware serial numbers are never stored.
+use crate::adb;
+use rusqlite::{Connection,OptionalExtension,params};
+use serde::Serialize;
+use serde_json::Value;
+use sha2::{Sha256,Digest};
+use std::{path::Path,time::Duration};
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Identity{pub key:String,pub firmware:String,pub model:String,pub manufacturer:String}
+impl Identity{pub fn token(&self)->String{digest(&format!("{}\0{}",self.key,self.firmware))}}
+fn digest(s:&str)->String{format!("{:x}",Sha256::digest(s.as_bytes()))}
+fn valid_serial(s:&str)->bool{
+    let l=s.to_ascii_lowercase();
+    (4..=128).contains(&s.len())&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))&&
+        !matches!(l.as_str(),"unknown"|"null"|"none"|"0123456789abcdef"|"0123456789"|"1234567890"|"123456789"|"default"|"android"|"serialno"|"abcdef"|"ffffffff"|"notavailable")&&
+        !l.starts_with("emulator-")&&!l.contains("_adb-tls")&&!l.ends_with(".local")&&
+        s.chars().any(|c|!c.eq_ignore_ascii_case(&s.chars().next().unwrap_or('0')))&&l.parse::<std::net::IpAddr>().is_err()
+}
+fn identity_from(serial:&str,boot:&str,prop:&str,manufacturer:&str,model:&str,product:&str,fingerprint:&str)->Option<Identity>{
+    // Do not infer identity from IP, transport ID, model, or a Wi-Fi pairing name.
+    let hardware=[boot,prop,serial].into_iter().find(|s|valid_serial(s))?;
+    if manufacturer.trim().is_empty()||product.trim().is_empty(){return None;}
+    let key=digest(&format!("windozetrust-device-v1\0{}\0{}\0{}",manufacturer.trim().to_ascii_lowercase(),product.trim().to_ascii_lowercase(),hardware));
+    let firmware=if fingerprint.trim().is_empty(){"unknown".into()}else{digest(fingerprint.trim())};
+    Some(Identity{key,firmware,model:model.trim().to_owned(),manufacturer:manufacturer.trim().to_owned()})
+}
+pub fn identify(path:&str,serial:&str)->Result<Option<Identity>,String>{
+    if serial.is_empty(){return Ok(None);}
+    let cmd="for k in ro.boot.serialno ro.serialno ro.product.manufacturer ro.product.model ro.product.device ro.build.fingerprint; do printf '%s=' \"$k\"; getprop \"$k\"; done";
+    let (code,out,_)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"shell",cmd],Duration::from_secs(8))?;
+    if code!=0{return Err("No se pudo identificar el terminal autorizado.".into());}
+    let get=|key:&str|out.lines().find_map(|l|{let(k,v)=l.split_once('=')?;(k==key).then_some(v.trim())}).unwrap_or("");
+    Ok(identity_from(serial,get("ro.boot.serialno"),get("ro.serialno"),get("ro.product.manufacturer"),get("ro.product.model"),get("ro.product.device"),get("ro.build.fingerprint")))
+}
+fn now()->String{chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}
+fn err(e:impl std::fmt::Display)->String{format!("Base de datos de auditorías: {e}")}
+pub fn open(root:&Path)->Result<Connection,String>{
+    std::fs::create_dir_all(root).map_err(err)?;
+    let conn=Connection::open(root.join("device-audits.sqlite3")).map_err(err)?;
+    conn.busy_timeout(Duration::from_secs(8)).map_err(err)?;
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, manufacturer TEXT NOT NULL, model TEXT NOT NULL, last_seen TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT, device_id TEXT NOT NULL REFERENCES devices(id), firmware TEXT NOT NULL, kind TEXT NOT NULL, recorded_at TEXT NOT NULL, profile_at TEXT, valid INTEGER NOT NULL DEFAULT 0, payload TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS records_device_kind ON records(device_id,kind,id DESC);
+      CREATE INDEX IF NOT EXISTS records_phase ON records(device_id,firmware,kind,profile_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS profile_once ON records(device_id,firmware,profile_at) WHERE kind='profile';
+      CREATE UNIQUE INDEX IF NOT EXISTS verification_once ON records(device_id,firmware,profile_at) WHERE kind='verification';").map_err(err)?;
+    Ok(conn)
+}
+fn touch(conn:&Connection,id:&Identity)->Result<(),String>{
+    conn.execute("INSERT INTO devices(id,manufacturer,model,last_seen) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET manufacturer=excluded.manufacturer,model=excluded.model,last_seen=excluded.last_seen",params![id.key,id.manufacturer,id.model,now()]).map_err(err)?;Ok(())
+}
+fn json(v:&Value)->Result<String,String>{serde_json::to_string(v).map_err(err)}
+fn decode(s:String)->Result<Value,String>{serde_json::from_str(&s).map_err(err)}
+fn profile_valid(v:&Value)->bool{
+    v["schema"].as_u64()==Some(crate::technical_profile::PROFILE_SCHEMA as u64)&&v["cancelled"].as_bool()==Some(false)&&v["observed_fields"].as_u64().unwrap_or(0)>0&&v["sections"].is_array()&&v["collected_at"].as_str().is_some_and(|s|!s.is_empty())
+}
+fn put_profile(conn:&Connection,id:&Identity,v:&Value)->Result<(),String>{
+    let at=v["collected_at"].as_str().ok_or("Ficha sin fecha de recopilación")?;
+    conn.execute("INSERT OR IGNORE INTO records(device_id,firmware,kind,recorded_at,profile_at,valid,payload) VALUES(?1,?2,'profile',?3,?4,?5,?6)",params![id.key,id.firmware,now(),at,profile_valid(v),json(v)?]).map_err(err)?;Ok(())
+}
+pub fn save_profile(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
+    let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;put_profile(&tx,id,v)?;tx.commit().map_err(err)
+}
+pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
+    let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
+    let p=&v["technical_profile"];if p.is_object(){put_profile(&tx,id,p)?;}
+    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,profile_at,payload) VALUES(?1,?2,'security',?3,?4,?5)",params![id.key,id.firmware,now(),p["collected_at"].as_str(),json(v)?]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+pub fn save_battery(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
+    let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
+    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,payload) VALUES(?1,?2,'battery',?3,?4)",params![id.key,id.firmware,now(),json(v)?]).map_err(err)?;
+    tx.commit().map_err(err)
+}
+fn get_profile(conn:&Connection,id:&Identity,complete:bool)->Result<Option<Value>,String>{
+    // Without a known build fingerprint we keep historical records but never silently reuse them.
+    if id.firmware=="unknown"{return Ok(None);}
+    let sql=if complete{"SELECT payload FROM records WHERE device_id=?1 AND firmware=?2 AND kind='profile' AND valid=1 ORDER BY id DESC"}else{"SELECT payload FROM records WHERE device_id=?1 AND firmware=?2 AND kind='profile' ORDER BY valid DESC,id DESC"};
+    let mut stmt=conn.prepare(sql).map_err(err)?;
+    let rows=stmt.query_map(params![id.key,id.firmware],|r|r.get::<_,String>(0)).map_err(err)?;
+    for row in rows{let v=decode(row.map_err(err)?)?;if v["schema"].as_u64()!=Some(crate::technical_profile::PROFILE_SCHEMA as u64){continue;}if !complete||profile_valid(&v){return Ok(Some(v));}}Ok(None)
+}
+pub fn reusable(root:&Path,id:&Identity)->Result<Option<Value>,String>{get_profile(&open(root)?,id,true)}
+pub fn save_verification(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
+    let at=v["profile_collected_at"].as_str().ok_or("Verificación sin referencia a la fase 1")?;
+    let timestamp=v["completed_at"].as_str().ok_or("Verificación sin fecha")?;
+    if v["schema"].as_u64()!=Some(1)||!v["entries"].is_array(){return Err("Formato de verificación no válido".into());}
+    let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
+    let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE device_id=?1 AND firmware=?2 AND kind='profile' AND profile_at=?3 AND valid=1)",params![id.key,id.firmware,at],|r|r.get(0)).map_err(err)?;
+    if !exists{return Err("No existe la fase 1 correspondiente a este terminal y firmware".into());}
+    // Checkpoints replace only the same phase-2 record; older firmware/profile records remain intact.
+    let current:Option<(i64,String)>=tx.query_row("SELECT id,payload FROM records WHERE device_id=?1 AND firmware=?2 AND kind='verification' AND profile_at=?3",params![id.key,id.firmware,at],|r|Ok((r.get(0)?,r.get(1)?))).optional().map_err(err)?;
+    if let Some((row,old))=current{
+        let old=decode(old)?;
+        let prior=old["completed_at"].as_str().unwrap_or("");
+        if prior<timestamp||prior==timestamp&&(!old["complete"].as_bool().unwrap_or(false)||v["complete"].as_bool().unwrap_or(false)){
+            tx.execute("UPDATE records SET recorded_at=?1,payload=?2,valid=?3 WHERE id=?4",params![now(),json(v)?,v["complete"].as_bool().unwrap_or(false),row]).map_err(err)?;
+        }
+    }else{
+        tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,profile_at,valid,payload) VALUES(?1,?2,'verification',?3,?4,?5,?6)",params![id.key,id.firmware,now(),at,v["complete"].as_bool().unwrap_or(false),json(v)?]).map_err(err)?;
+    }
+    tx.commit().map_err(err)
+}
+#[derive(Serialize)]
+pub struct RecordSummary{pub id:i64,pub kind:String,pub recorded_at:String,pub current_firmware:bool,pub complete:bool}
+#[derive(Serialize,Default)]
+pub struct History{pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
+pub fn history(root:&Path,id:&Identity)->Result<History,String>{
+    let conn=open(root)?;touch(&conn,id)?;
+    let profile=get_profile(&conn,id,false)?;
+    let verification=if let Some(at)=profile.as_ref().and_then(|v|v["collected_at"].as_str()){
+        conn.query_row("SELECT payload FROM records WHERE device_id=?1 AND firmware=?2 AND kind='verification' AND profile_at=?3",params![id.key,id.firmware,at],|r|r.get::<_,String>(0)).optional().map_err(err)?.map(decode).transpose()?
+    }else{None};
+    let recent:Option<(String,String,String)>=conn.query_row("SELECT payload,recorded_at,firmware FROM records WHERE device_id=?1 AND kind='security' ORDER BY id DESC LIMIT 1",params![id.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
+    let (report,report_at,report_current_firmware)=match recent{Some((v,at,fw))=>(Some(decode(v)?),Some(at),fw==id.firmware&&fw!="unknown"),None=>(None,None,false)};
+    let mut stmt=conn.prepare("SELECT id,kind,recorded_at,firmware,valid FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
+    let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+    Ok(History{token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
+}
+pub fn read_record(root:&Path,id:&Identity,row:i64)->Result<Value,String>{
+    let conn=open(root)?;
+    let (kind,at,payload):(String,String,String)=conn.query_row("SELECT kind,recorded_at,payload FROM records WHERE id=?1 AND device_id=?2",params![row,id.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?.ok_or("Registro no encontrado para este terminal")?;
+    Ok(serde_json::json!({"kind":kind,"recorded_at":at,"result":decode(payload)?}))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn id(s:&str,fw:&str)->Identity{identity_from(s,s,s,"OUKITEL","P6 Plus","P6","").map(|mut i|{i.firmware=fw.into();i}).unwrap()}
+    fn profile(at:&str,cancelled:bool)->Value{serde_json::json!({"schema":crate::technical_profile::PROFILE_SCHEMA,"collected_at":at,"cancelled":cancelled,"observed_fields":5,"sections":[]})}
+    #[test]fn identity_ignores_transport_and_distinguishes_devices(){
+        let a=identity_from("192.168.1.4:5555","ABC12345","","OEM","Phone","p","fw").unwrap();
+        let b=identity_from("ABC12345","ABC12345","","OEM","Phone","p","fw2").unwrap();
+        assert_eq!(a.key,b.key);assert_ne!(a.token(),b.token());
+        assert!(identity_from("192.168.1.4:5555","unknown","","OEM","Phone","p","fw").is_none());
+        assert_ne!(a.key,identity_from("ABC12346","ABC12346","","OEM","Phone","p","fw").unwrap().key);
+    }
+    #[test]fn history_persists_and_separates_firmware_and_terminal(){
+        let tmp=tempfile::tempdir().unwrap();let a=id("ABC12345","fw1");let b=id("ABC12346","fw1");let changed=id("ABC12345","fw2");
+        let p=profile("first",false);save_profile(tmp.path(),&a,&p).unwrap();
+        save_profile(tmp.path(),&a,&profile("cancelled",true)).unwrap();
+        assert_eq!(reusable(tmp.path(),&a).unwrap(),Some(p.clone()));
+        let v=serde_json::json!({"schema":1,"profile_collected_at":"first","completed_at":"2026-01-01","entries":[],"complete":true});
+        save_verification(tmp.path(),&a,&v).unwrap();
+        save_security(tmp.path(),&a,&serde_json::json!({"technical_profile":p,"security":{"score":42},"privacy":{"score":33}})).unwrap();
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5000}})).unwrap();
+        let h=history(tmp.path(),&a).unwrap();assert_eq!(h.verification,Some(v));assert_eq!(h.report.unwrap()["privacy"]["score"],33);assert_eq!(h.records.len(),5);
+        assert!(history(tmp.path(),&b).unwrap().records.is_empty());assert!(reusable(tmp.path(),&changed).unwrap().is_none());assert!(history(tmp.path(),&changed).unwrap().verification.is_none());
+        assert!(read_record(tmp.path(),&b,h.records[0].id).is_err());
+    }
+}

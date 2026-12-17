@@ -5,6 +5,7 @@ mod technical_profile;
 mod hardware_catalog;
 mod battery_test;
 mod hardware_verification;
+mod device_db;
 mod audit_gate;
 mod audit_session;
 mod privacy;
@@ -56,6 +57,10 @@ struct AuditGuard(tauri::AppHandle);
 impl Drop for AuditGuard{fn drop(&mut self){if let Ok(mut s)=self.0.state::<AuditControl>().0.lock(){*s=None;}}}
 #[tauri::command]
 fn cancel_audit(app:tauri::AppHandle)->Result<bool,String>{let state=app.state::<AuditControl>();let guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;if let Some(c)=guard.as_ref(){c.store(true,Ordering::Relaxed);Ok(true)}else{Ok(false)}}
+fn database_root(app:&tauri::AppHandle)->Result<PathBuf,String>{app.path().app_local_data_dir().map_err(|e|e.to_string())}
+fn storage_warning(app:&tauri::AppHandle,msg:impl Into<String>){let _=app.emit("storage-warning",msg.into());}
+fn identify_or_warn(app:&tauri::AppHandle,path:&str,serial:&str)->Option<device_db::Identity>{match device_db::identify(path,serial){Ok(Some(id))=>Some(id),Ok(None)=>{storage_warning(app,"No se ha podido identificar de forma única el terminal; los resultados solo estarán disponibles en esta sesión.");None},Err(e)=>{storage_warning(app,e);None}}}
+fn same_identity(app:&tauri::AppHandle,path:&str,serial:&str,id:&device_db::Identity)->bool{match device_db::identify(path,serial){Ok(Some(new)) if new.token()==id.token()=>true,_=>{storage_warning(app,"No se ha podido confirmar el mismo terminal y firmware al finalizar; no se guardan datos en otra identidad.");false}}}
 fn managed_root(app:&tauri::AppHandle)->Result<PathBuf,String>{Ok(app.path().app_local_data_dir().map_err(|e|e.to_string())?.join("analyzers"))}
 #[tauri::command]
 async fn update_status(app:tauri::AppHandle)->Result<updates::UpdateStatus,String>{Ok(updates::status(&managed_root(&app)?))}
@@ -84,17 +89,24 @@ async fn list_devices(adb_path: String) -> Result<Vec<Device>, String> {
 #[tauri::command]
 async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, capture_network: bool, partial_mode: bool) -> Result<Report, String> {
     let lock_root=managed_root(&app)?;
+    let db=database_root(&app)?;
     let root=lock_root.to_string_lossy().into_owned();
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;if guard.is_some(){return Err("Ya hay una auditoría en ejecución".into());}*guard=Some(cancel.clone());}
     let audit_guard=AuditGuard(app.clone());
-    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;session.select(&adb_path,&serial);let report=audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);},&mut session,partial_mode)?;session.last_report=serde_json::to_value(&report).ok();Ok(report)})
+    tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;session.select(&adb_path,&serial);let identity=identify_or_warn(&app,&adb_path,&serial);
+        let cached=identity.as_ref().and_then(|id|match device_db::reusable(&db,id){Ok(v)=>v,Err(e)=>{storage_warning(&app,e);None}});
+        let report=audit::run(&adb_path, &serial, &root, capture_network, &|msg|{let _=app.emit("audit-progress",msg);},&cancel,&|action|{let _=app.emit("phone-authorization",action);},&mut session,partial_mode,cached)?;
+        session.last_report=serde_json::to_value(&report).ok();
+        if let (Some(id),Some(value))=(identity.as_ref(),session.last_report.as_ref()){if same_identity(&app,&adb_path,&serial,id){if let Err(e)=device_db::save_security(&db,id,value){storage_warning(&app,e);}}}
+        Ok(report)})
         .await.map_err(|e| e.to_string())?
 }
 // Standalone read-only inventory: no analyzer preparation or APK scan needed.
 #[tauri::command]
 async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:String)->Result<technical_profile::TechnicalProfile,String>{
     let catalog_root=managed_root(&app)?;
+    let db=database_root(&app)?;
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
         if guard.is_some(){return Err("Ya hay una consulta en ejecución".into());}*guard=Some(cancel.clone());}
@@ -102,7 +114,38 @@ async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:Stri
     tauri::async_runtime::spawn_blocking(move||{
         let _audit_guard=audit_guard;
         if !adb::devices(&adb_path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
-        Ok(technical_profile::collect(&adb_path,&serial,&catalog_root,&cancel,&|msg|{let _=app.emit("audit-progress",msg);}))
+        let identity=identify_or_warn(&app,&adb_path,&serial);
+        let result=technical_profile::collect(&adb_path,&serial,&catalog_root,&cancel,&|msg|{let _=app.emit("audit-progress",msg);});
+        if let Some(id)=identity.as_ref(){if same_identity(&app,&adb_path,&serial,id){match serde_json::to_value(&result).map_err(|e|e.to_string()).and_then(|v|device_db::save_profile(&db,id,&v)){Ok(())=>{},Err(e)=>storage_warning(&app,e)}}}
+        Ok(result)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn load_device_history(app:tauri::AppHandle,adb_path:String,serial:String)->Result<device_db::History,String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        match device_db::identify(&adb_path,&serial)?{
+            Some(id)=>device_db::history(&db,&id),
+            None=>Ok(device_db::History{warning:Some("Sin identificador inequívoco; no se asociarán datos históricos a este terminal.".into()),..Default::default()})
+        }
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn save_hardware_verification(app:tauri::AppHandle,adb_path:String,serial:String,token:String,verification:serde_json::Value)->Result<(),String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let id=device_db::identify(&adb_path,&serial)?.ok_or("No se pudo identificar el terminal")?;
+        if id.token()!=token{return Err("El terminal o el firmware han cambiado; no se guarda la verificación en otro registro.".into());}
+        device_db::save_verification(&db,&id,&verification)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn read_device_record(app:tauri::AppHandle,adb_path:String,serial:String,token:String,record_id:i64)->Result<serde_json::Value,String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let id=device_db::identify(&adb_path,&serial)?.ok_or("No se pudo identificar el terminal")?;
+        if id.token()!=token{return Err("La identidad seleccionada ha cambiado.".into());}
+        device_db::read_record(&db,&id,record_id)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -112,6 +155,7 @@ async fn battery_probe(adb_path:String,serial:String)->Result<battery_test::Prob
 #[tauri::command]
 async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,config:battery_test::Config)->Result<battery_test::Report,String>{
     let root=managed_root(&app)?;
+    let db=database_root(&app)?;
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?.join("WindozeTrust-bateria");
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
@@ -120,7 +164,12 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
     let battery_guard=BatteryGuard(app.clone());
     let audit_guard=AuditGuard(app.clone());
     tauri::async_runtime::spawn_blocking(move||{let _battery_guard=battery_guard;let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
-        battery_test::run(&adb_path,&serial,config,&dir,&cancel,&|p|{let _=app.emit("battery-progress",p);})
+        let identity=identify_or_warn(&app,&adb_path,&serial);
+        let report=battery_test::run(&adb_path,&serial,config,&dir,&cancel,&|p|{let _=app.emit("battery-progress",p);})?;
+        // Battery tests can intentionally switch to wireless ADB; never infer
+        // another device from an IP address. The battery module verifies its witness.
+        if let Some(id)=identity.as_ref(){if let Err(e)=serde_json::to_value(&report).map_err(|e|e.to_string()).and_then(|v|device_db::save_battery(&db,id,&v)){storage_warning(&app,e);}}
+        Ok(report)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -161,7 +210,7 @@ fn main() {
         .manage(BatteryActive::default())
         .manage(PatternOwner::default())
         .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}else if window.state::<PatternOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true){api.prevent_close();let _=window.emit("hardware-pattern-close-blocked",());}}})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, hardware_step_start, hardware_step_finish, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, hardware_step_start, hardware_step_finish, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }

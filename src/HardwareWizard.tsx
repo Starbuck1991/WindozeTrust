@@ -1,4 +1,4 @@
-import {useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {Smartphone,Camera,Video,CheckCircle2} from "lucide-react";
 type Field={id:string;value:string|null};
@@ -84,10 +84,14 @@ export function VerificationResults({value}:{value:HardwareVerification}){
  <div className="observation"><span>Tecnología de pantalla · observación visual</span><strong>{value.panel.interpretation}</strong></div>{value.panel.declared&&<p className="muted">Identificación automatizada: {value.panel.declared}</p>}
  <div className="observation"><span>Diagonal física</span><strong>{value.diagonal?value.diagonal.mm.toFixed(1)+" mm / "+value.diagonal.inches.toFixed(2)+"″":"No medida"}</strong></div></div>;
 }
-export function HardwareWizard({adbPath,serial,profile,onClose,previous}:{adbPath:string;serial:string;profile:Profile;previous:HardwareVerification|null;onClose:(result:HardwareVerification)=>void}){
+export function HardwareWizard({adbPath,serial,profile,onClose,previous,onCheckpoint}:{adbPath:string;serial:string;profile:Profile;previous:HardwareVerification|null;onCheckpoint:(result:HardwareVerification)=>void;onClose:(result:HardwareVerification)=>void}){
  const tasks=plan(profile);
- const [kind,setKind]=useState<Kind>(tasks[0].kind),[camera,setCamera]=useState(tasks[0].camera),[mode,setMode]=useState(tasks[0].mode),[entries,setEntries]=useState<Entry[]>(previous?.entries.filter(e=>e.status!=="pending")??[]);
- const [stage,setStage]=useState<"camera"|"panel"|"diagonal"|"review">("camera"),[base,setBase]=useState<Baseline|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
+ const initialPrevious=useRef(previous).current;
+ const restored=initialPrevious?.entries.filter(e=>e.status!=="pending")??[];
+ const nextTask=tasks.find(t=>!restored.some(e=>e.kind===t.kind&&e.camera===t.camera&&e.mode===t.mode));
+ const initial=nextTask??tasks[0];
+ const [kind,setKind]=useState<Kind>(initial.kind),[camera,setCamera]=useState(initial.camera),[mode,setMode]=useState(initial.mode),[entries,setEntries]=useState<Entry[]>(restored);
+ const [stage,setStage]=useState<"camera"|"panel"|"diagonal"|"review">(previous?.complete?"review":nextTask?"camera":!previous||previous.panel.observation==="No comprobado"?"panel":previous.diagonal?"review":"diagonal"),[base,setBase]=useState<Baseline|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
  const [eis,setEis]=useState("Activada en la cámara"),[pattern,setPattern]=useState(false),[panel,setPanel]=useState(previous?.panel.observation??"No comprobado"),[mm,setMm]=useState(previous?.diagonal?.mm.toString()??""),[unit,setUnit]=useState("mm");
  const photo=field(profile,"photo_output_sizes"),video=field(profile,"video_profiles"),streams=field(profile,"video_stream_sizes"),stabilization=field(profile,"stabilization_modes");
  const photoSizes=sizes(photo),videoModes=[...new Set([...(video??"").matchAll(/(\d{2,5})\s*×\s*(\d{2,5})\s*@\s*(\d+)\s*FPS/g)].map(m=>m[1]+" × "+m[2]+" @ "+m[3]+" FPS"))];
@@ -110,7 +114,15 @@ export function HardwareWizard({adbPath,serial,profile,onClose,previous}:{adbPat
  const numeric=Number(mm.replace(",","."))*(unit==="in"?25.4:1);
  const diag=mm.trim()&&Number.isFinite(numeric)&&numeric>=20&&numeric<=1000?{mm:numeric,inches:numeric/25.4}:null;
  const result=(complete:boolean):HardwareVerification=>({schema:1,profile_collected_at:profile.collected_at,completed_at:new Date().toISOString(),entries:[...entries,...pending.map(t=>({...t,status:"pending" as const}))],panel:{observation:panel,declared:field(profile,"panel_technology"),interpretation:panel==="Negro apagado, sin resplandor"?"Compatible con pantalla autoemisiva (OLED/AMOLED); no demuestra la tecnología exacta.":panel==="Resplandor en negro"?"Resplandor observado; compatible con retroiluminación, no concluyente.":"No verificado visualmente."},diagonal:diag,complete});
- async function close(complete:boolean){if(await removePattern())onClose(result(complete));}
+ const checkpointKey=JSON.stringify([entries,panel,diag]);
+ const lastCheckpoint=useRef(checkpointKey);
+ const initialCheckpoint=useRef(checkpointKey);
+ useEffect(()=>{
+   if(lastCheckpoint.current===checkpointKey)return;
+   lastCheckpoint.current=checkpointKey;
+   onCheckpoint(result(false));
+ },[checkpointKey]);
+ async function close(complete:boolean){if(await removePattern())onClose(result(complete||!!initialPrevious?.complete&&checkpointKey===initialCheckpoint.current));}
  const done=(k:Kind)=>entries.filter(e=>e.kind===k&&e.status!=="skipped"&&e.status!=="pending").length;
  return <section className="panel battery-wizard hardware-wizard">
  <div className="section-title"><h2><Smartphone size={19}/> Verificación de hardware · fase 2</h2><button disabled={busy} onClick={()=>void close(false)}>Cerrar y conservar resultados</button></div>
