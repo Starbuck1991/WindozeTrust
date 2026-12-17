@@ -324,6 +324,188 @@ fn camera_metadata(raw:&str)->Option<String>{
     // A provider header alone is not proof of available camera properties.
     if tags==0{None}else{lines_text(out)}
 }
+// Read-only, bounded enumeration. Do not copy binaries, dump full logs, clear
+// logcat, or start a camera without the user's intervention.
+const CAMERA_LOG_SCRIPT:&str=r#"
+logcat -d -b main -b system -v brief NormalPipe:I af_mgr_v3:I '*:S' 2>/dev/null |
+grep -E 'SensorName=SENSOR_DRVNAME_|queryIQTable|AF-config'
+"#;
+const HARDWARE_FILES_SCRIPT:&str=r#"
+find /vendor /odm -type f 2>/dev/null |
+grep -Ei '/[^/]*(imgsensor|libCamera_|gc[0-9][0-9]|ov[0-9][0-9]|imx[0-9][0-9]|s5k[0-9a-z]|hi[0-9][0-9]|sc[0-9][0-9]|bf[0-9][0-9]|os[0-9][0-9]|ar[0-9][0-9]|lcm|panel|touchpanel|touchscreen)[^/]*$' 
+"#;
+const CAMERA_PROC_SCRIPT:&str=r#"
+for f in /proc/driver/camera_info /proc/driver/camsensor /proc/driver/camsensor[2-9] /proc/driver/imgsensor_status_info; do
+  if [ -e "$f" ]; then
+    printf 'WT_CAMERA_NODE:%s\n' "$f"
+    if cat "$f" 2>/dev/null; then printf '\n'; else printf 'WT_DENIED\n'; fi
+  fi
+done
+true
+"#;
+const PANEL_NODES_SCRIPT:&str=r#"
+for f in /proc/devinfo/lcd /proc/devinfo/tp /sys/class/lcd/panel/name /sys/class/graphics/fb0/lcd_name /sys/class/graphics/fb0/panel_name /sys/class/drm/card*-*/panel_name; do
+  if [ -r "$f" ]; then printf 'WT_PANEL_NODE:%s\n' "$f"; cat "$f" 2>/dev/null; printf '\n'; fi
+done
+for base in /proc/device-tree /sys/firmware/devicetree/base; do
+  if [ -d "$base" ]; then
+    find "$base" -type d \( -iname '*panel*' -o -iname '*lcm*' -o -iname '*camera*' -o -iname '*imgsensor*' -o -iname '*touchscreen*' \) 2>/dev/null | head -n 150
+    break
+  fi
+done
+true
+"#;
+fn camera_sensor_pattern()->Regex{
+    Regex::new(r"(?i)(?:^|[^a-z0-9])((?:gc|ov|imx|hi|sc|bf|os|ar)[0-9][0-9a-z]{2,9}|s5k[0-9][0-9a-z]{1,9})(?:[^a-z0-9]|mipiraw|pdaf|$)").expect("static sensor regex")
+}
+fn camera_firmware(raw:&str)->Option<String>{
+    // Match sensor-specific tuning/scene libraries, generic PDAF separately.
+    // No claim that a compatible sensor is actually present.
+    let re=Regex::new(r"(?i)^(?:libcamera_)?((?:gc|ov|imx|hi|sc|bf|os|ar)[0-9][0-9a-z]{2,8}|s5k[0-9][0-9a-z]{1,8})(?:_mipi_raw_|mipiraw_)").ok()?;
+    let pdaf=Regex::new(r"(?i)^lib(?:sony)?(imx[0-9]{3,4})pdaflibrary(?:wrapper)?\.so$").ok()?;
+    let mut models=BTreeMap::<String,BTreeSet<&str>>::new();
+    let mut generic=BTreeSet::new();
+    for path in raw.lines().map(str::trim){
+        if !path.starts_with("/vendor/")&&!path.starts_with("/odm/"){continue;}
+        let Some(name)=path.rsplit('/').next()else{continue;};
+        if name.len()>180||!name.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c)){continue;}
+        if let Some(c)=re.captures(name){
+            let model=c.get(1)?.as_str().to_ascii_uppercase();
+            let lower=name.to_ascii_lowercase();
+            let kind=if lower.ends_with("_tuning.so"){"calibración/tuning"}else if lower.ends_with("_idxmgr.so"){"gestión de índices"}else if lower.starts_with("libcamera_"){ "procesamiento de imagen" }else{continue;};
+            models.entry(model).or_default().insert(kind);
+        }else if let Some(c)=pdaf.captures(name){generic.insert(c.get(1)?.as_str().to_ascii_uppercase());}
+    }
+    let mut out=models.iter().map(|(model,kinds)|format!("{model}: {}",kinds.iter().copied().collect::<Vec<_>>().join(", "))).collect::<Vec<_>>();
+    if !generic.is_empty(){out.push(format!("Bibliotecas PDAF genéricas (no prueban instalación): {}",generic.into_iter().collect::<Vec<_>>().join(", ")));}
+    lines_text(out)
+}
+fn camera_proc(raw:&str)->Option<String>{
+    let re=camera_sensor_pattern();let mut node="";let mut out=BTreeSet::new();
+    for l in raw.lines().map(str::trim){
+        if let Some(path)=l.strip_prefix("WT_CAMERA_NODE:"){
+            node=path.rsplit('/').next().filter(|v|v.starts_with("camsensor")||*v=="camera_info"||*v=="imgsensor_status_info").unwrap_or("");
+            continue;
+        }
+        if node.is_empty(){continue;}
+        if l=="WT_DENIED"{out.insert(format!("{node}: acceso de lectura denegado o no disponible"));continue;}
+        for c in re.captures_iter(l){if let Some(v)=c.get(1){out.insert(format!("{node}: {}",v.as_str().to_ascii_uppercase()));}}
+    }
+    lines_text(out)
+}
+#[derive(Default)]
+struct RuntimeCamera {
+    models:BTreeSet<String>,
+    device_ids:BTreeSet<u32>,
+    modes:BTreeSet<(u32,u32)>,
+}
+fn camera_runtime(raw:&str)->Option<String>{
+    let create=Regex::new(r"(?i)\bSensorId\s*:\s*(\d{1,4})\s*,\s*SensorName\s*=\s*SENSOR_DRVNAME_([A-Z0-9_]{3,64})\b").ok()?;
+    let dev=Regex::new(r"\bDevId\s*=\s*(\d{1,4})\b").ok()?;
+    let mode=Regex::new(r"\bsensorIdx\((\d{1,4})\)").ok()?;
+    let dims=Regex::new(r"\bimg_crop_w\((\d{1,5})\)\s+img_crop_h\((\d{1,5})\)").ok()?;
+    let mut by_idx=BTreeMap::<u32,RuntimeCamera>::new();
+    let lines=raw.lines().collect::<Vec<_>>();
+    for (i,l) in lines.iter().enumerate(){
+        if !l.contains("NormalPipe"){continue;}
+        // PowerShell can wrap one log entry; only accept the specific continuation.
+        let next=lines.get(i+1).map(|v|v.trim()).unwrap_or("");
+        if let Some(c)=create.captures(l){
+            let Ok(idx)=c[1].parse::<u32>()else{continue;};
+            let model=c[2].to_ascii_uppercase();
+            let name=model.strip_suffix("_MIPI_RAW").unwrap_or(&model).to_owned();
+            let entry=by_idx.entry(idx).or_default();entry.models.insert(name);
+            let d=dev.captures(l).or_else(||if next.starts_with("Type="){dev.captures(next)}else{None});
+            if let Some(d)=d.and_then(|m|m[1].parse::<u32>().ok()){entry.device_ids.insert(d);}
+        }
+        if l.contains("[queryIQTable]"){
+            let Some(idx)=mode.captures(l).and_then(|c|c[1].parse::<u32>().ok())else{continue;};
+            let d=dims.captures(l).or_else(||if next.starts_with("img_crop_w("){dims.captures(next)}else{None});
+            if let Some(d)=d{
+                if let (Ok(w),Ok(h))=(d[1].parse::<u32>(),d[2].parse::<u32>()){
+                    if (1..=20000).contains(&w)&&(1..=20000).contains(&h){by_idx.entry(idx).or_default().modes.insert((w,h));}
+                }
+            }
+        }
+    }
+    lines_text(by_idx.iter().filter(|(_,r)|!r.models.is_empty()).map(|(idx,r)|{
+        let mut line=format!("Índice HAL del fabricante {idx}: {}",r.models.iter().cloned().collect::<Vec<_>>().join(" / "));
+        if r.models.len()>1{line.push_str(" (identificación cambiante: revisar)");}
+        if !r.device_ids.is_empty(){line.push_str(&format!(" · DevId {}",r.device_ids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));}
+        if !r.modes.is_empty(){line.push_str(&format!(" · Modos de recorte usados: {}",r.modes.iter().map(|(w,h)|format!("{w} × {h}")).collect::<Vec<_>>().join(", ")));}
+        else{line.push_str(" · Enumerado por el controlador; no se observó modo activo en el registro disponible");}
+        line
+    }))
+}
+// Compare fingerprints of actual modes with Camera2 static resolutions;
+// never assume vendor index == Camera2 camera ID.
+fn camera_alignment(runtime:&str,metadata:&str)->Option<String>{
+    let id=Regex::new(r"^Cámara HAL (\d+)").ok()?;
+    let pixels=Regex::new(r"^\s*\[(\d+)\s+(\d+)\s*\]").ok()?;
+    let r_id=Regex::new(r"^Índice HAL del fabricante (\d+): ([A-Z0-9_]+)").ok()?;
+    let dim=Regex::new(r"(\d+) × (\d+)").ok()?;
+    let mut meta=BTreeMap::<(u32,u32),BTreeSet<String>>::new();
+    let mut cam=None::<String>;let mut pending=false;
+    for l in metadata.lines(){
+        if let Some(c)=id.captures(l){cam=Some(c[1].to_owned());pending=false;continue;}
+        if l.starts_with("Cámara física "){cam=None;pending=false;continue;}
+        if l.starts_with("android.sensor.info.pixelArraySize ("){pending=true;continue;}
+        if pending{
+            if let (Some(c),Some(cam))=(pixels.captures(l),cam.as_ref()){
+                if let (Ok(w),Ok(h))=(c[1].parse::<u32>(),c[2].parse::<u32>()){meta.entry((w,h)).or_default().insert(cam.clone());}
+            }
+            pending=false;
+        }
+    }
+    let mut matches=BTreeMap::<String,BTreeSet<String>>::new();
+    for l in runtime.lines(){
+        if l.contains("identificación cambiante"){continue;}
+        let Some(c)=r_id.captures(l)else{continue;};
+        let model=c[2].to_owned();
+        for m in dim.captures_iter(l){
+            if let (Ok(w),Ok(h))=(m[1].parse::<u32>(),m[2].parse::<u32>()){
+                if let Some(ids)=meta.get(&(w,h)).filter(|ids|ids.len()==1){
+                    if let Some(cam)=ids.iter().next(){matches.entry(cam.clone()).or_default().insert(model.clone());}
+                }
+            }
+        }
+    }
+    let mut counts=BTreeMap::<String,usize>::new();
+    for m in matches.values(){for model in m{*counts.entry(model.clone()).or_default()+=1;}}
+    lines_text(matches.iter().filter(|(_,m)|m.len()==1).filter_map(|(id,m)|{
+        let model=m.iter().next()?;
+        (counts.get(model)==Some(&1)).then(||format!("Cámara Camera2 {id}: {model} (coincidencia única de resolución observada)"))
+    }))
+}
+fn panel_firmware(raw:&str)->Option<String>{
+    // Only named panel/digitizer assets. Do not expose arbitrary display files.
+    let re=Regex::new(r"(?i)(?:^|[_-])(?:lcm|panel|touchpanel|touchscreen)(?:[_-]|[0-9])").ok()?;
+    let mut out=BTreeSet::new();
+    for l in raw.lines().map(str::trim){
+        if !l.starts_with("/vendor/")&&!l.starts_with("/odm/"){continue;}
+        let Some(name)=l.rsplit('/').next()else{continue;};
+        if name.len()<160&&re.is_match(name)&&name.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c)){
+            out.insert(name.to_owned());
+        }
+    }
+    lines_text(out.into_iter().take(100))
+}
+fn panel_nodes(raw:&str)->Option<String>{
+    let mut out=BTreeSet::new();let mut direct=false;
+    for l in raw.lines().map(str::trim){
+        if l.starts_with("WT_PANEL_NODE:"){direct=true;continue;}
+        if l.starts_with("/proc/device-tree/")||l.starts_with("/sys/firmware/devicetree/base/"){
+            direct=false;
+            if let Some(v)=l.rsplit('/').next().filter(|v|v.len()<100&&v.chars().all(|c|c.is_ascii_alphanumeric()||"_.-@,".contains(c))){
+                let lower=v.to_ascii_lowercase();
+                if ["panel","lcm","camera","imgsensor","touchscreen"].iter().any(|key|lower.contains(key)){out.insert(format!("Nodo del árbol de dispositivos: {v}"));}
+            }
+        }else if direct&&l.len()<100&&!l.is_empty()&&l.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c))&&["panel","lcm","mipi","lcd","oled","touch"].iter().any(|k|l.to_ascii_lowercase().contains(k)){
+            out.insert(format!("Nombre del controlador declarado: {l}"));
+        }
+    }
+    lines_text(out)
+}
 fn sensors(raw:&str)->Option<String>{
     let handle=Regex::new(r"^0x[0-9a-fA-F]+\)").ok()?;
     let mut active=false;let mut out=vec![];
@@ -465,6 +647,8 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     let collected_at=chrono::Utc::now().to_rfc3339();
     let r=Reader{path,serial,cancel,start};
     progress("Ficha técnica: plataforma, procesador y memoria".into());
+    // Capture the volatile hardware evidence early, before other dumps.
+    let camera_log=r.read(CAMERA_LOG_SCRIPT,8);
     let props=r.read("getprop",6);
     let sys=r.read(SYS_SCRIPT,10);
     let mut identity=TechnicalSection::new("identity","Identificación y firmware");
@@ -515,6 +699,7 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     graphics.parsed("gles","Fabricante, GPU, controlador y OpenGL ES","dumpsys SurfaceFlinger",&r.read("dumpsys SurfaceFlinger | grep -m 1 'GLES:'",8),gles,"Cadena que declara el controlador en ejecución.");
     graphics.parsed("gpu_sysfs","Relojes, modelo y frecuencias GPU","/sys/class/kgsl y devfreq",&sys,|s|sys_lines(s,&["/sys/class/kgsl/","/sys/class/devfreq/","/sys/devices/platform/"]),"Unidades según el controlador; no todos los fabricantes exponen frecuencias.");
     graphics.parsed("vulkan","Propiedades, límites, capacidades y extensiones Vulkan","cmd gpu vkjson",&r.read("cmd gpu vkjson",8),vulkan,"Se omiten UUID y otros identificadores únicos.");
+    let hardware_files=r.read(HARDWARE_FILES_SCRIPT,8);
     let mut display=TechnicalSection::new("display","Pantallas y digitalizador");
     display.parsed("wm_size_density","Tamaño y densidad principal (físicos y modificados)","wm size; wm density",&r.read("wm size; wm density",5),wm,"La resolución lógica puede no coincidir con la matriz física. No mide ni garantiza tamaño en pulgadas.");
     display.parsed("modes","Pantallas internas, resolución, modo activo, frecuencias, HDR y color","dumpsys display",&r.read("dumpsys display",8),displays,"Modos declarados por Android. No mide brillo ni tecnología del panel; la densidad x/y puede ser aproximada.");
@@ -522,9 +707,20 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     display.optional_parsed("vendor_display_geometry","Dimensiones de pantallas declaradas por el fabricante","getprop ro.tinylcd_*",&props,tiny_display,"Información del firmware, independiente de DisplayManager. No identifica panel, brillo real ni tecnología física.");
     display.optional_parsed("vendor_display","Propiedades técnicas de pantallas del fabricante","getprop (lcm/panel/display/lcd/amoled/tinylcd)",&props,|v|vendor_hardware(v,&["lcm","panel","display","lcd","amoled","oled","tinylcd","touchpanel"]),"Las opciones PQ/HDR y valores de configuración no prueban la tecnología, brillo ni capacidad HDR física.");
     display.parsed("compositor_displays","Pantallas enumeradas por el compositor","dumpsys SurfaceFlinger --display-id",&r.read("dumpsys SurfaceFlinger --display-id",5),physical_display_count,"No se expone el identificador de cada pantalla; la pantalla auxiliar puede pertenecer a un controlador ajeno a SurfaceFlinger.");
+    display.optional_parsed("panel_firmware","Nombres de componentes de pantalla en el firmware","find /vendor /odm (nombres de archivos filtrados)",&hardware_files,panel_firmware,"Indicios de compatibilidad; no acreditan el panel instalado ni su tecnología.");
+    display.optional_parsed("panel_nodes","Controladores de pantalla y nodos de hardware declarados","/proc/devinfo, /sys y árbol de dispositivos",&r.read(PANEL_NODES_SCRIPT,5),panel_nodes,"Solo nombres técnicos disponibles sin privilegios; no se presupone que todo nodo del árbol esté activo.");
     let mut cameras=TechnicalSection::new("cameras","Cámaras y capacidades fotográficas");
+    cameras.parsed("camera_runtime_identification","Identificación de sensores mediante el controlador en ejecución","logcat (NormalPipe, sin iniciar cámara ni borrar registros)",&camera_log,camera_runtime,"Evidencia del controlador en ejecución. No se exportan los registros originales. Si no hay datos, abre la cámara frontal y trasera manualmente y repite la ficha antes de que roten los registros. El índice del fabricante puede diferir del ID Camera2.");
+    cameras.optional_parsed("camera_firmware_models","Sensores con bibliotecas de calibración/procesamiento en el firmware","find /vendor /odm (nombres de bibliotecas)",&hardware_files,camera_firmware,"Los componentes presentes en firmware son indicios de compatibilidad, no prueban instalación física. Las bibliotecas PDAF genéricas se distinguen.");
+    cameras.optional_parsed("camera_kernel_nodes","Sensores y accesibilidad de los nodos del controlador","/proc/driver/camera_info, camsensor*, imgsensor_status_info",&r.read(CAMERA_PROC_SCRIPT,5),camera_proc,"Solo identificadores de modelos y diagnóstico de acceso; no se intenta eludir permisos.");
     cameras.optional_parsed("vendor_camera","Propiedades técnicas de cámaras del fabricante","getprop (camera/sensor/lens)",&props,|v|vendor_hardware(v,&["camera","cam","sensor","lens"]),"Propiedades declaradas; no identifican necesariamente el sensor físico utilizado.");
-    cameras.parsed("camera2","Cámaras HAL, sensores, objetivos, resoluciones, formatos, FPS y estabilización","dumpsys media.camera",&r.read("dumpsys media.camera",12),camera_metadata,"Características estáticas Camera2 publicadas por el HAL, incluidas cámaras físicas expuestas. No mide calidad fotográfica ni garantiza acceso a todos los sensores.");
+    let camera_raw=r.read("dumpsys media.camera",12);
+    cameras.parsed("camera2","Cámaras HAL, sensores, objetivos, resoluciones, formatos, FPS y estabilización","dumpsys media.camera",&camera_raw,camera_metadata,"Características estáticas Camera2 publicadas por el HAL, incluidas cámaras físicas expuestas. No mide calidad fotográfica ni garantiza acceso a todos los sensores.");
+    if let (Some(runtime),Some(metadata))=(camera_log.as_ref().ok().and_then(|v|camera_runtime(v)),camera_raw.as_ref().ok().and_then(|v|camera_metadata(v))){
+        if let Some(alignment)=camera_alignment(&runtime,&metadata){
+            cameras.derived("camera_model_alignment","Correspondencia probable entre Camera2 y sensores","Cruce de logcat y características Camera2",Some(alignment),"Coincidencia única de dimensiones, no una identidad garantizada por el HAL. Si varios sensores presentan el mismo tamaño no se asigna automáticamente.");
+        }
+    }
     progress("Ficha técnica: batería, sensores y conectividad".into());
     let mut power=TechnicalSection::new("power","Batería, carga y temperaturas");
     power.parsed("battery","Estado, nivel, ciclos, tensión, temperatura y carga","dumpsys battery",&r.read("dumpsys battery",5),battery,"Lectura instantánea. Tensión en mV, temperatura en décimas de °C, corriente máxima en µA, charge counter en µAh (cuando se declaran). No es la potencia nominal del cargador.");
@@ -590,6 +786,36 @@ mod tests{
  ABS_MT_POSITION_X : value 999, min 0, max 4095, fuzz 0, flat 0, resolution 10"#;
         let result=input_devices(raw).unwrap();
         assert!(result.contains("max 4095"));assert!(!result.contains("999"));assert!(!result.contains("PRIVATE"));
+    }
+    #[test]fn runtime_camera_models_and_usage_from_mediatek_logs(){
+        let raw=r#"12-17 13:40:52.129 1358 1784 I NormalPipe: [CreateInsatnce] SensorId:0, SensorName=SENSOR_DRVNAME_OV64B40_MIPI_RAW,
+Type=0, DevId=1
+I/NormalPipe(1358): [CreateInsatnce] SensorId:1, SensorName=SENSOR_DRVNAME_GC32E1_MIPI_RAW, Type=0, DevId=2
+I/NormalPipe(1358): [CreateInsatnce] SensorId:2, SensorName=SENSOR_DRVNAME_GC02M1_MIPI_RAW, Type=0, DevId=4
+I/NormalPipe(1358): [queryIQTable] vInData: sensorIdx(0) scenarioId(0) mipi_rate(543895081)
+img_crop_w(4608) img_crop_h(3456) tg_fps(300)
+I/NormalPipe(1358): [queryIQTable] vInData: sensorIdx(1) scenarioId(1) img_crop_w(3264) img_crop_h(2448)
+I/NormalPipe(1358): [CreateInsatnce] SensorId:1, SensorName=SENSOR_DRVNAME_GC32E1_MIPI_RAW, Type=0, DevId=2
+I/SomeApp(123): [CreateInsatnce] SensorId:3, SensorName=SENSOR_DRVNAME_SECRET_MIPI_RAW
+"#;
+        let v=camera_runtime(raw).unwrap();
+        assert!(v.contains("0: OV64B40")&&v.contains("4608 × 3456"));
+        assert!(v.contains("1: GC32E1")&&v.contains("3264 × 2448"));
+        assert!(v.contains("2: GC02M1")&&v.contains("no se observó modo activo"));
+        assert!(!v.contains("SECRET")&&!v.contains("13:40")&&!v.contains("1358"));
+        assert_eq!(v.matches("GC32E1").count(),1);
+        let meta="Cámara HAL 9 (v1.3)\nandroid.sensor.info.pixelArraySize (f0006): int32[2]\n [4608 3456 ]\nCámara HAL 4 (v1.3)\nandroid.sensor.info.pixelArraySize (f0006): int32[2]\n [3264 2448 ]";
+        let joined=camera_alignment(&v,meta).unwrap();
+        assert!(joined.contains("Camera2 9: OV64B40")&&joined.contains("Camera2 4: GC32E1")&&!joined.contains("GC02M1"));
+    }
+    #[test]fn vendor_firmware_does_not_confuse_pdaf_with_camera_tuning(){
+        let raw="/vendor/lib64/gc02m1_mipi_raw_IdxMgr.so\n/vendor/lib64/gc32e1_mipi_raw_tuning.so\n/vendor/lib64/libCamera_ov64b40mipiraw_E2EHDR_Preview.so\n/vendor/lib64/libSonyIMX519PdafLibrary.so\n/data/private/ov12345_mipi_raw_tuning.so";
+        let v=camera_firmware(raw).unwrap();
+        assert!(v.contains("GC02M1")&&v.contains("GC32E1")&&v.contains("OV64B40"));
+        assert!(v.contains("Bibliotecas PDAF genéricas (no prueban instalación): IMX519"));
+        assert!(!v.contains("OV12345")&&!v.contains("/vendor"));
+        let nodes=camera_proc("WT_CAMERA_NODE:/proc/driver/camera_info\nWT_DENIED\nWT_CAMERA_NODE:/proc/driver/camsensor2\nsensor_name: gc32e1_mipi_raw\nserial: SECRET").unwrap();
+        assert!(nodes.contains("acceso de lectura denegado")&&nodes.contains("GC32E1")&&!nodes.contains("SECRET"));
     }
     #[test]fn vendor_displays_are_declarations_and_exclude_private_properties(){
         let raw="[ro.tinylcd_support]: [1]\n[ro.tinylcd_width]: [240]\n[ro.tinylcd_height]: [284]\n[ro.tinylcd_main_screen_width]: [1280]\n[ro.tinylcd_main_screen_height]: [2772]\n[ro.vendor.display.serial]: [SECRET]\n[persist.vendor.sys.pq.mdp.vp.hdr10.panel.dtmo.panelnits.max]: [490]\n[ro.build.display.id]: [FIRMWARE]";
