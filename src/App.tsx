@@ -4,7 +4,7 @@ import { PhoneAuthorization, type PhoneAction } from "./PhoneAuthorization";
 import { AuditBlocked, type Blocker } from "./AuditBlocked";
 import { BatteryWizard } from "./BatteryWizard";
 import { SyncPanel } from "./SyncPanel";
-import { HardwareWizard, VerificationResults, enrichTechnicalProfile, type HardwareVerification } from "./HardwareWizard";
+import { HardwareWizard, VerificationResults, enrichTechnicalProfile, formatHardwareDuration, hardwareCollectionTimings, type HardwareVerification } from "./HardwareWizard";
 import { ThemeControls } from "./ThemeControls";
 import { TestHelp } from "./TestHelp";
 import { invoke } from "@tauri-apps/api/core";
@@ -88,10 +88,10 @@ const technicalStatusLabels={observed:"Detectado",derived:"Deducido",unsupported
 function TechnicalSheet({profile,onExport,exporting,message,standalone,onRefresh,verification,canVerify}:{profile:TechnicalProfile;onExport:()=>void;exporting:boolean;message:string;standalone:boolean;onRefresh:()=>void;verification:HardwareVerification|null;canVerify:boolean}){
   return <section className="panel" aria-label="Ficha técnica del dispositivo">
     <div className="section-title"><h2><Smartphone size={17}/> Ficha técnica del dispositivo</h2><button disabled={exporting} onClick={onExport} title="Exportar solo la ficha técnica como JSON"><FileJson size={15}/> JSON ficha</button></div>
-    <p className="muted">{profile.observed_fields}/{profile.requested_fields} campos o grupos de datos disponibles · {Math.round(profile.elapsed_ms/1000)} s · {new Date(profile.collected_at).toLocaleString()}{profile.cancelled?" · Consulta cancelada; datos parciales":""}{standalone?" · Consulta independiente":""}</p>
-    <p className="muted">Datos declarados por Android y sus controladores; no son mediciones certificadas de hardware. Los campos sin acceso se muestran como no disponibles. No afecta al índice de riesgo.</p>
+    <p className="muted">{profile.observed_fields}/{profile.requested_fields} campos o grupos de datos disponibles · {new Date(profile.collected_at).toLocaleString()}{profile.cancelled?" · Consulta cancelada; datos parciales":""}{standalone?" · Consulta independiente":""}</p>
+    <div className="observation"><span>Tiempo de recopilación estática · fase 1</span><strong>{formatHardwareDuration(profile.elapsed_ms)}</strong></div><p className="muted">Datos declarados por Android y sus controladores; no son mediciones certificadas de hardware. Los campos sin acceso se muestran como no disponibles. No afecta al índice de riesgo.</p>
     <p className="muted">{verification?.complete?"Fase 2 guardada":verification?"Fase 2 iniciada; puede continuar":"Fase 1 automatizada; fase 2 pendiente"}</p><button disabled={!canVerify} onClick={onRefresh}><RefreshCw size={15}/> Repetir fase 1</button>
-    {verification&&<VerificationResults value={verification}/>}
+    {verification?<VerificationResults value={verification}/>:<div className="observation"><span>Tiempo de pruebas activas de cámara · fase 2</span><strong>Pendiente</strong></div>}
     {message&&<p role="status">{message}</p>}
     {profile.sections.map(section=><details className="check-result" key={section.id}><summary><strong>{section.title}</strong><span className="check-status">{section.fields.filter(f=>f.value!==null).length}/{section.fields.length}</span></summary>
       {section.fields.map(f=>f.value?.includes("\n")||((f.value?.length??0)>160)?<details className="check-result" key={f.id}><summary>{f.label}<span className="check-status">{technicalStatusLabels[f.status]??"Disponible"}</span></summary><p className="muted">{f.source}{f.note?" · "+f.note:""}</p><pre>{f.value}</pre></details>:<div className="observation" key={f.id}><span>{f.label}<small>{f.source}{f.note?" · "+f.note:""}</small></span><strong>{f.value??technicalStatusLabels[f.status]}{f.value!==null&&f.status==="derived"&&<small> · Deducido</small>}</strong></div>)}
@@ -277,7 +277,7 @@ export default function App() {
     if(!report||exporting)return;
     setExporting(true);setExportMessage("");
     try {
-      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({...report,technical_profile:report.technical_profile&&verification?.profile_collected_at===report.technical_profile.collected_at?{...enrichTechnicalProfile(report.technical_profile,verification),hardware_verification:verification}:report.technical_profile},null,2)});
+      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({...report,technical_profile:report.technical_profile?{...enrichTechnicalProfile(report.technical_profile,verification),collection_timings:hardwareCollectionTimings(report.technical_profile.elapsed_ms,verification?.profile_collected_at===report.technical_profile.collected_at?verification:null),...(verification?.profile_collected_at===report.technical_profile.collected_at?{hardware_verification:verification}:{})}:undefined},null,2)});
       const message=[result.copied?"Informe copiado al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");
       setExportMessage(message);log(message);
     } catch(e){setExportMessage(String(e));log(String(e));} finally{setExporting(false);}
@@ -285,7 +285,7 @@ export default function App() {
   async function exportTechnicalProfile(){
     if(!profile||exporting)return;
     setExporting(true);setProfileExportMessage("");
-    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({technical_profile:{...profile,...(verification?.profile_collected_at===profile.collected_at?{hardware_verification:verification}:{})}},null,2)});
+    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({technical_profile:{...profile,collection_timings:hardwareCollectionTimings(profile.elapsed_ms,verification?.profile_collected_at===profile.collected_at?verification:null),...(verification?.profile_collected_at===profile.collected_at?{hardware_verification:verification}:{})}},null,2)});
       const message=[result.copied?"Ficha copiada al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");setProfileExportMessage(message);log(message);}
     catch(e){setProfileExportMessage(String(e));log(String(e));}finally{setExporting(false);}
   }

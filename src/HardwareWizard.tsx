@@ -9,9 +9,10 @@ type NominalSensor={model:string;manufacturer:string;mp:number;width:number|null
 type SensorObservation={index:number;models:string[];device_ids:number[];modes:[number,number][];nominal:NominalSensor[]};
 type CameraContext={logical:string;physical:string;frames:number;physical_confirmed:boolean;log_source:string};
 type Evidence={captures:Capture[];runtime:string|null;active_camera_ids:string[];notes:string[];processing_signals:string[];sensors?:SensorObservation[];camera_context?:CameraContext};
+type CameraTiming={active_elapsed_ms:number;attempts:number;prior_unmeasured:boolean};
 type CameraSummary={runtime:string[];nominal:string[];correlation:string[];alignment:string[];interpolation:string[]};
 type Entry={kind:Kind;camera:string;mode:string;status:"observed"|"partial"|"skipped"|"pending";evidence?:Evidence;comparison?:string[];user_eis?:string;skip_reason?:string};
-export type HardwareVerification={schema:1;profile_collected_at:string;completed_at:string;entries:Entry[];panel:{observation:string;declared:string|null;interpretation:string};diagonal:{mm:number;inches:number}|null;panel_status?:"observed"|"skipped"|"pending";diagonal_status?:"observed"|"skipped"|"pending";complete:boolean;camera_inventory?:CameraInfo[];camera_inventory_error?:string;camera_summary?:CameraSummary;camera_evidence_version?:2};
+export type HardwareVerification={schema:1;profile_collected_at:string;completed_at:string;entries:Entry[];panel:{observation:string;declared:string|null;interpretation:string};diagonal:{mm:number;inches:number}|null;panel_status?:"observed"|"skipped"|"pending";diagonal_status?:"observed"|"skipped"|"pending";complete:boolean;camera_inventory?:CameraInfo[];camera_inventory_error?:string;camera_summary?:CameraSummary;camera_evidence_version?:2;camera_timing?:CameraTiming};
 const names:Record<Kind,string>={sensor:"Sensores activos",photo:"Fotografía y procesamiento",video:"Resolución y FPS de vídeo",eis:"Estabilización electrónica"};
 function field(p:Profile,id:string){return p.sections.flatMap(s=>s.fields).find(f=>f.id===id)?.value??null;}
 
@@ -169,8 +170,25 @@ function compare(ev:Evidence,kind:Kind,mode:string):string[]{
  }
  return out;
 }
+export function formatHardwareDuration(ms:number):string{
+ const seconds=Math.round(Math.max(0,ms)/100)/10;
+ const mins=Math.floor(seconds/60);
+ const rest=seconds-mins*60;
+ return (mins?mins+" min ":"")+rest.toLocaleString("es-ES",{minimumFractionDigits:0,maximumFractionDigits:1})+" s";
+}
+export function cameraTimingLabel(value:HardwareVerification|null):string{
+ if(!value)return "Pendiente";
+ const t=value.camera_timing;
+ if(!t)return "No medido (informe anterior)";
+ if(t.attempts===0)return t.prior_unmeasured?"No medido en los intentos anteriores":"Sin pruebas ejecutadas";
+ return formatHardwareDuration(t.active_elapsed_ms)+" · "+t.attempts+(t.attempts===1?" intento":" intentos")+(t.prior_unmeasured?" · medición parcial (intentos anteriores sin cronometraje)":"");
+}
+export function hardwareCollectionTimings(staticMs:number,verification:HardwareVerification|null){
+ const t=verification?.camera_timing;
+ return {static_collection_ms:staticMs,active_camera_ms:t&&(!t.prior_unmeasured||t.attempts>0)?t.active_elapsed_ms:null,active_camera_attempts:t?.attempts??null,active_camera_timing_partial:t?.prior_unmeasured??(verification!==null),active_camera_timing_status:!verification?"pending":!t?"not_measured":t.prior_unmeasured?"partial":"measured"};
+}
 export function VerificationResults({value}:{value:HardwareVerification}){
- return <div className="hardware-results"><h3>Fase 2 · Verificación interactiva</h3><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
+ return <div className="hardware-results"><h3>Fase 2 · Verificación interactiva</h3><div className="observation"><span>Tiempo de pruebas activas de cámara<small>Incluye captura, vídeo, análisis y operaciones de cada intento; excluye los intervalos en pausa y las comprobaciones manuales.</small></span><strong>{cameraTimingLabel(value)}</strong></div><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
  {value.camera_summary&&Object.entries(value.camera_summary).map(([key,lines])=>lines.length>0&&<details className="check-result" key={key}><summary><strong>{({runtime:"Sensores identificados",nominal:"Resolución nominal",correlation:"Modos de lectura observados",alignment:"Correspondencia Camera2",interpolation:"Interpolación y procesamiento"} as Record<string,string>)[key]}</strong></summary>{lines.map((l,i)=><p key={i}>{l}</p>)}</details>)}
  {value.entries.map((e,i)=><details className="check-result" key={i}><summary><strong>{names[e.kind]} · {e.camera} · {e.mode}</strong><span className="check-status">{e.status==="observed"?"Evidencia directa":e.status==="partial"?"Parcial":e.status==="pending"?"Sin comprobar":"Omitido"}</span></summary>
  {e.skip_reason&&<p>{e.skip_reason}</p>}{e.user_eis&&<p>EIS: {e.user_eis} (indicación del usuario).</p>}{e.evidence?.active_camera_ids.length? <p>Identificadores de clientes activos: {e.evidence.active_camera_ids.join(", ")}</p>:null}
@@ -215,6 +233,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  const initialDiagonal:ResolutionStatus=initialPrevious?.diagonal_status??(initialPrevious?.diagonal?"observed":"pending");
  const firstPending=tasks.findIndex(t=>!restored.some(e=>sameTask(e,t)));
  const [entries,setEntries]=useState<Entry[]>(restored);
+ const [cameraTiming,setCameraTiming]=useState<CameraTiming>(()=>initialPrevious?.camera_timing??{active_elapsed_ms:0,attempts:0,prior_unmeasured:!!initialPrevious?.entries.some(e=>e.status!=="pending")});
  const [index,setIndex]=useState(firstPending>=0?firstPending:initialPanel==="pending"?tasks.length:initialDiagonal==="pending"?tasks.length+1:tasks.length+2);
  const [busy,setBusy]=useState(false),[error,setError]=useState(""),[retrying,setRetrying]=useState(false),[installed,setInstalled]=useState(initiallyInstalled);
  const [running,setRunning]=useState(false),[skipping,setSkipping]=useState(false),[pausing,setPausing]=useState(false);
@@ -229,8 +248,8 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  const resolved=tasks.length-pending.length+(panelStatus!=="pending"?1:0)+(diagonalStatus!=="pending"?1:0);
  const numeric=Number(mm.replace(",","."))*(unit==="in"?25.4:1);
  const diag=mm.trim()&&Number.isFinite(numeric)&&numeric>=20&&numeric<=1000?{mm:numeric,inches:numeric/25.4}:null;
- const result=(complete:boolean):HardwareVerification=>({schema:1,camera_evidence_version:2,camera_summary:summarizeCameraEvidence(entries,profile),profile_collected_at:profile.collected_at,completed_at:new Date().toISOString(),entries:[...entries,...pending.map(t=>({kind:t.kind,camera:t.camera,mode:t.mode,status:"pending" as const}))],panel:{observation:panel,declared:field(profile,"panel_technology"),interpretation:panel==="Negro apagado, sin resplandor"?"Compatible con pantalla autoemisiva (OLED/AMOLED); no demuestra la tecnología exacta.":panel==="Resplandor en negro"?"Resplandor observado; compatible con retroiluminación, no concluyente.":"No verificado visualmente."},diagonal:diagonalStatus==="observed"?confirmedDiagonal:null,panel_status:panelStatus,diagonal_status:diagonalStatus,complete:complete&&resolved===total,camera_inventory:inventory,...(inventoryError?{camera_inventory_error:inventoryError}:{})});
- const key=JSON.stringify([entries,panel,panelStatus,diagonalStatus,confirmedDiagonal,inventory]);
+ const result=(complete:boolean):HardwareVerification=>({schema:1,camera_timing:cameraTiming,camera_evidence_version:2,camera_summary:summarizeCameraEvidence(entries,profile),profile_collected_at:profile.collected_at,completed_at:new Date().toISOString(),entries:[...entries,...pending.map(t=>({kind:t.kind,camera:t.camera,mode:t.mode,status:"pending" as const}))],panel:{observation:panel,declared:field(profile,"panel_technology"),interpretation:panel==="Negro apagado, sin resplandor"?"Compatible con pantalla autoemisiva (OLED/AMOLED); no demuestra la tecnología exacta.":panel==="Resplandor en negro"?"Resplandor observado; compatible con retroiluminación, no concluyente.":"No verificado visualmente."},diagonal:diagonalStatus==="observed"?confirmedDiagonal:null,panel_status:panelStatus,diagonal_status:diagonalStatus,complete:complete&&resolved===total,camera_inventory:inventory,...(inventoryError?{camera_inventory_error:inventoryError}:{})});
+ const key=JSON.stringify([entries,panel,panelStatus,diagonalStatus,confirmedDiagonal,inventory,cameraTiming]);
  const last=useRef(key);
  useEffect(()=>{if(last.current!==key){last.current=key;onCheckpoint(result(false));}},[key]);
  function position(n:number){setIndex(Math.max(0,Math.min(tasks.length+2,n)));setError("");setRetrying(false);}
@@ -258,6 +277,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
        position(i);
        const op={id:Date.now().toString(36)+"-"+(++counter.current),skip:false};activeOp.current=op;
        const base={kind:t.kind,camera:t.camera,mode:t.mode};
+       const testStarted=performance.now();
        try{
          const r=await invoke<CameraResult>("hardware_camera_test",{adbPath,serial,request:t.request,operationId:op.id});
          if(op.skip){commit({...base,status:"skipped",skip_reason:"Prueba saltada por el usuario."});continue;}
@@ -271,7 +291,11 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
        }catch(e){
          if(op.skip)commit({...base,status:"skipped",skip_reason:"Prueba saltada por el usuario."});
          else{setError("Secuencia pausada: "+String(e));return;}
-       }finally{activeOp.current=null;setSkipping(false);}
+       }finally{
+         const elapsed=Math.max(0,Math.round(performance.now()-testStarted));
+         setCameraTiming(previous=>({...previous,active_elapsed_ms:previous.active_elapsed_ms+elapsed,attempts:previous.attempts+1}));
+         activeOp.current=null;setSkipping(false);
+       }
        // Allow the browser to paint progress and persist the checkpoint between tests.
        await new Promise<void>(resolve=>window.setTimeout(resolve,0));
      }
@@ -300,7 +324,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
    <div className="guided-progress"><span>{review?"Resumen final":task?"Cámaras · ejecución automática":"Verificación de pantalla"}</span><span>{resolved}/{total} completadas u omitidas</span></div><progress max={total} value={resolved}/><p className="muted">Plan reducido: {tasks.filter(t=>t.kind==="sensor").length} objetivos, {tasks.filter(t=>t.kind==="photo").length} fotografías, {tasks.filter(t=>t.kind==="video"||t.kind==="eis").length} grabaciones y 2 comprobaciones de pantalla. Se conserva el inventario completo sin probar todos sus modos.</p>
    {error&&<p className="battery-warning" role="alert">{error}</p>}
    {inventoryError&&<p className="muted">Cámara no verificada: {inventoryError}</p>}
-   {task&&<article className="guided-card"><div className="guided-heading"><Camera size={28}/><div><h3>{running?"Pruebas automáticas de cámara en curso":"Comprobación automática de cámaras"}</h3><p>{tasks.length-pending.length} de {tasks.length} pruebas resueltas · {pending.length} pendientes</p></div></div>
+   {task&&<article className="guided-card"><div className="guided-heading"><Camera size={28}/><div><h3>{running?"Pruebas automáticas de cámara en curso":"Comprobación automática de cámaras"}</h3><p>{tasks.length-pending.length} de {tasks.length} pruebas resueltas · {pending.length} pendientes</p><p className="muted">Tiempo acumulado de intentos finalizados: {formatHardwareDuration(cameraTiming.active_elapsed_ms)}{cameraTiming.prior_unmeasured?" (medición parcial)":""}</p></div></div>
      {running?<><p role="status"><strong>{kindTitle}</strong> · {task.camera} · {userMode(task)}</p><p>Mantén el teléfono desbloqueado. Las pruebas se ejecutan una tras otra sin que tengas que pulsar ningún botón.</p><div className="guided-actions"><button disabled={skipping} onClick={skipCamera}>{skipping?"Saltando…":"Saltar prueba actual"}</button><button disabled={pausing} onClick={pauseSequence}>{pausing?"Pausando al terminar…":"Pausar al terminar esta prueba"}</button></div></>:<>
        {pending.length>0?<><p>El auxiliar seleccionará los objetivos, hará las fotografías y grabará los vídeos previstos. No necesitas tocar el móvil ni cambiar de cámara.</p><p>Mantén el teléfono desbloqueado y procura que ambas cámaras apunten a escenas no privadas. Se crearán archivos temporales sin sonido para las pruebas de vídeo.</p></>:<p>Todas las pruebas de cámara están resueltas. Revisa los resultados o pasa a la comprobación física de pantalla.</p>}
        <div className="guided-actions"><button className="primary" disabled={busy} onClick={()=>void runSequence()}>{pending.length?(pending.length===tasks.length?"Iniciar ":"Reanudar ")+pending.length+" pruebas automáticas":"Pasar a la verificación de pantalla"} <ArrowRight size={17}/></button>{entry&&<button disabled={busy} onClick={()=>void runSequence(index)}>Repetir prueba seleccionada</button>}</div>
