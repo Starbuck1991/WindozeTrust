@@ -331,7 +331,7 @@ logcat -d -b main -b system -v brief NormalPipe:I af_mgr_v3:I '*:S' 2>/dev/null 
 grep -E 'SensorName=SENSOR_DRVNAME_|queryIQTable|AF-config'
 "#;
 const HARDWARE_FILES_SCRIPT:&str=r#"
-find /vendor /odm -type f 2>/dev/null |
+find /vendor /odm /vendor_dlkm /odm_dlkm /system_dlkm -type f 2>/dev/null |
 grep -Ei '/[^/]*(imgsensor|libCamera_|gc[0-9][0-9]|ov[0-9][0-9]|imx[0-9][0-9]|s5k[0-9a-z]|hi[0-9][0-9]|sc[0-9][0-9]|bf[0-9][0-9]|os[0-9][0-9]|ar[0-9][0-9]|lcm|panel|touchpanel|touchscreen)[^/]*$' 
 "#;
 const CAMERA_PROC_SCRIPT:&str=r#"
@@ -477,12 +477,144 @@ fn camera_alignment(runtime:&str,metadata:&str)->Option<String>{
         (counts.get(model)==Some(&1)).then(||format!("Cámara Camera2 {id}: {model} (coincidencia única de resolución observada)"))
     }))
 }
+// Kernel and bus discovery complement Android property/HAL naming.
+// Do not export physical addresses, EDID serials, bus device IDs or raw logs.
+const HARDWARE_BUS_SCRIPT:&str=r#"
+for bus in mipi-dsi i2c spi platform; do
+  for p in /sys/bus/"$bus"/drivers/*; do
+    [ -d "$p" ] || continue
+    printf 'WT_REGISTERED\t%s\t%s\n' "$bus" "${p##*/}"
+  done
+  for p in /sys/bus/"$bus"/devices/*; do
+    [ -e "$p" ] || continue
+    driver=$(readlink "$p/driver" 2>/dev/null) || { [ -L "$p/driver" ] && driver=$(readlink -f "$p/driver" 2>/dev/null); } || continue
+    [ -n "$driver" ] && printf 'WT_BOUND\t%s\t%s\n' "$bus" "${driver##*/}"
+  done
+done
+for p in /sys/class/drm/card*-*; do
+  [ -d "$p" ] || continue
+  name=${p##*/}
+  printf 'WT_DRM\t%s\n' "$name"
+  for leaf in status enabled modes; do
+    if [ -r "$p/$leaf" ]; then
+      v=$(cat "$p/$leaf" 2>/dev/null)
+      if [ -n "$v" ]; then
+        printf '%s\n' "$v" | while IFS= read -r line; do printf 'WT_DRM_VALUE\t%s\t%s\t%s\n' "$name" "$leaf" "$line"; done
+      fi
+    fi
+  done
+done
+true
+"#;
+const VENDOR_HWINFO_SCRIPT:&str=r#"
+for base in /sys/devices/platform/*hwinfo* /sys/devices/platform/*hardware_info* /sys/class/*hwinfo* /sys/class/*hardware_info* /proc/hwinfo /proc/hardware_info /proc/hct; do
+  [ -d "$base" ] || continue
+  printf 'WT_HWINFO_SOURCE\t%s\n' "$base"
+  entries=$(ls "$base" 2>/dev/null)
+  for key in cam0_name cam1_name cam2_name cam3_name cam4_name camera0_name camera1_name camera2_name fp_name fingerprint_name lcm_name panel_name lcd_name tp_name tiny_tp_name touch_name; do
+    path="$base/$key"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+      if value=$(cat "$path" 2>/dev/null); then
+        printf 'WT_HWINFO_VALUE\t%s\t%s\t%s\n' "$base" "$key" "$value"
+      else
+        printf 'WT_HWINFO_DENIED\t%s\t%s\n' "$base" "$key"
+      fi
+    elif printf "%s\n" "$entries" | grep -Fxq "$key"; then
+      printf 'WT_HWINFO_DENIED\t%s\t%s\n' "$base" "$key"
+    fi
+  done
+done
+true
+"#;
+fn technical_driver_name(v:&str)->bool{
+    !v.is_empty()&&v.len()<=150&&v.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c))&&v.chars().any(|c|c.is_ascii_alphabetic())
+}
+fn display_driver_name(v:&str)->bool{
+    let l=v.to_ascii_lowercase();
+    ["panel","lcm","mipi_dsi","mipi-dsi","dsi","_drm","drm_","touchscreen","touchpanel","goodix","cst0","focaltech","ft5","ft8","novatek","ilitek","himax","backlight"].iter().any(|p|l.contains(p))
+}
+fn kernel_modules(raw:&str,predicate:impl Fn(&str)->bool)->Option<String>{
+    let mut out=BTreeSet::new();
+    for line in raw.lines(){
+        let c=line.split_whitespace().collect::<Vec<_>>();
+        if c.len()<5||!technical_driver_name(c[0])||!predicate(c[0])||c[4]!="Live"{continue;}
+        let (Ok(bytes),Ok(refs))=(c[1].parse::<u64>(),c[2].parse::<i64>())else{continue;};
+        let deps=c[3].trim_end_matches(',').split(',').filter(|v|*v!="-"&&technical_driver_name(v)).collect::<Vec<_>>();
+        let mut v=format!("{} · {} KiB · referencias: {}",c[0],bytes/1024,refs);
+        if !deps.is_empty(){v.push_str(&format!(" · módulos dependientes: {}",deps.join(", ")));}
+        out.insert(v);
+    }
+    lines_text(out)
+}
+fn bus_drivers(raw:&str,only_display:bool)->Option<String>{
+    let mut found=BTreeMap::<(String,String),(bool,usize)>::new();
+    for line in raw.lines(){
+        let c=line.split('\t').collect::<Vec<_>>();
+        if c.len()!=3||!["mipi-dsi","i2c","spi","platform"].contains(&c[1])||!technical_driver_name(c[2]){continue;}
+        if only_display&&c[1]!="mipi-dsi"&&!display_driver_name(c[2]){continue;}
+        match c[0]{
+            "WT_REGISTERED"=>{found.entry((c[1].into(),c[2].into())).or_default().0=true;},
+            "WT_BOUND"=>{found.entry((c[1].into(),c[2].into())).or_default().1+=1;},
+            _=>{}
+        }
+    }
+    lines_text(found.into_iter().map(|((bus,driver),(registered,bound))|{
+        if bound>0{format!("{bus}: {driver} · vinculado a {bound} dispositivo(s)")}
+        else if registered{format!("{bus}: {driver} · registrado; vínculo no comprobado")}
+        else{format!("{bus}: {driver} · estado no determinado")}
+    }))
+}
+fn drm_connectors(raw:&str)->Option<String>{
+    let mode=Regex::new(r"^\d{1,5}x\d{1,5}(?:i|p)?$").ok()?;
+    let connector=Regex::new(r"^card\d+-[a-zA-Z0-9-]{1,60}$").ok()?;
+    let mut found=BTreeMap::<String,BTreeSet<String>>::new();
+    for line in raw.lines(){
+        let c=line.split('\t').collect::<Vec<_>>();
+        if c.len()<2||!connector.is_match(c[1]){continue;}
+        if c[0]=="WT_DRM"&&c.len()==2{found.entry(c[1].to_owned()).or_default();continue;}
+        if c[0]!="WT_DRM_VALUE"||c.len()!=4{continue;}
+        let ok=match c[2]{
+            "status"=>["connected","disconnected","unknown"].contains(&c[3]),
+            "enabled"=>["enabled","disabled"].contains(&c[3]),
+            "modes"=>mode.is_match(c[3]),
+            _=>false,
+        };
+        if ok{found.entry(c[1].to_owned()).or_default().insert(format!("{}: {}",c[2],c[3]));}
+    }
+    lines_text(found.into_iter().map(|(name,v)|if v.is_empty(){format!("{name} · enumerado, atributos no accesibles")}else{format!("{name} · {}",v.into_iter().collect::<Vec<_>>().join(" · "))}))
+}
+fn panel_boot_hints(raw:&str)->Option<String>{
+    let mut found=BTreeSet::new();
+    for token in raw.split_whitespace(){
+        let Some((key,value))=token.split_once('=')else{continue;};
+        let key=key.trim();let value=value.trim_matches('"');
+        if ["lcm","lcm_name","panel","panel_name","panel_id","androidboot.lcm","androidboot.lcm_name","androidboot.panel","androidboot.panel_name","androidboot.panel_id","androidboot.lcd"].contains(&key)
+            &&technical_driver_name(value){found.insert(format!("{key}: {value}"));}
+    }
+    lines_text(found)
+}
+fn vendor_hwinfo(raw:&str)->Option<String>{
+    let bases=["/proc/hwinfo","/proc/hardware_info","/proc/hct"];
+    let keys=["cam0_name","cam1_name","cam2_name","cam3_name","cam4_name","camera0_name","camera1_name","camera2_name","fp_name","fingerprint_name","lcm_name","panel_name","lcd_name","tp_name","tiny_tp_name","touch_name"];
+    let mut out=BTreeSet::new();
+    for l in raw.lines(){
+        let c=l.split('\t').collect::<Vec<_>>();
+        if c.len()<2{continue;}
+        let base_ok=bases.contains(&c[1])||["/sys/devices/platform/","/sys/class/"].iter().any(|prefix|c[1].strip_prefix(*prefix).is_some_and(|v|technical_driver_name(v)&&(v.contains("hwinfo")||v.contains("hardware_info"))));
+        if !base_ok{continue;}
+        if c[0]=="WT_HWINFO_SOURCE"&&c.len()==2{out.insert(format!("Interfaz presente: {}",c[1]));continue;}
+        if c.len()<3||!keys.contains(&c[2]){continue;}
+        if c[0]=="WT_HWINFO_DENIED"&&c.len()==3{out.insert(format!("{}/{}: acceso de lectura denegado o no disponible",c[1],c[2]));}
+        if c[0]=="WT_HWINFO_VALUE"&&c.len()==4&&technical_driver_name(c[3]){out.insert(format!("{}/{}: {}",c[1],c[2],c[3]));}
+    }
+    lines_text(out)
+}
 fn panel_firmware(raw:&str)->Option<String>{
     // Only named panel/digitizer assets. Do not expose arbitrary display files.
     let re=Regex::new(r"(?i)(?:^|[_-])(?:lcm|panel|touchpanel|touchscreen)(?:[_-]|[0-9])").ok()?;
     let mut out=BTreeSet::new();
     for l in raw.lines().map(str::trim){
-        if !l.starts_with("/vendor/")&&!l.starts_with("/odm/"){continue;}
+        if !["/vendor/","/odm/","/vendor_dlkm/","/odm_dlkm/","/system_dlkm/"].iter().any(|p|l.starts_with(p)){continue;}
         let Some(name)=l.rsplit('/').next()else{continue;};
         if name.len()<160&&re.is_match(name)&&name.chars().all(|c|c.is_ascii_alphanumeric()||"_.-".contains(c)){
             out.insert(name.to_owned());
@@ -649,6 +781,9 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     progress("Ficha técnica: plataforma, procesador y memoria".into());
     // Capture the volatile hardware evidence early, before other dumps.
     let camera_log=r.read(CAMERA_LOG_SCRIPT,8);
+    let modules=r.read("cat /proc/modules",5);
+    let bus_evidence=r.read(HARDWARE_BUS_SCRIPT,8);
+    let vendor_info=r.read(VENDOR_HWINFO_SCRIPT,5);
     let props=r.read("getprop",6);
     let sys=r.read(SYS_SCRIPT,10);
     let mut identity=TechnicalSection::new("identity","Identificación y firmware");
@@ -707,6 +842,10 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     display.optional_parsed("vendor_display_geometry","Dimensiones de pantallas declaradas por el fabricante","getprop ro.tinylcd_*",&props,tiny_display,"Información del firmware, independiente de DisplayManager. No identifica panel, brillo real ni tecnología física.");
     display.optional_parsed("vendor_display","Propiedades técnicas de pantallas del fabricante","getprop (lcm/panel/display/lcd/amoled/tinylcd)",&props,|v|vendor_hardware(v,&["lcm","panel","display","lcd","amoled","oled","tinylcd","touchpanel"]),"Las opciones PQ/HDR y valores de configuración no prueban la tecnología, brillo ni capacidad HDR física.");
     display.parsed("compositor_displays","Pantallas enumeradas por el compositor","dumpsys SurfaceFlinger --display-id",&r.read("dumpsys SurfaceFlinger --display-id",5),physical_display_count,"No se expone el identificador de cada pantalla; la pantalla auxiliar puede pertenecer a un controlador ajeno a SurfaceFlinger.");
+    display.parsed("loaded_display_drivers","Controladores de pantalla y táctiles cargados por el kernel","/proc/modules",&modules,|v|kernel_modules(v,display_driver_name),"Un módulo cargado es evidencia del controlador disponible en el kernel; no garantiza el modelo físico exacto del panel. Se clasifican nombres de módulos, no coincidencias en las dependencias.");
+    display.parsed("display_bus_drivers","Controladores registrados y vinculados a buses de pantalla/táctiles","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,true),"Se distingue el registro del controlador de un vínculo verificable a un dispositivo. No se exportan direcciones de bus.");
+    display.parsed("drm_connectors","Conectores gráficos DRM, estado y modos accesibles","/sys/class/drm",&bus_evidence,drm_connectors,"Los conectores Writeback son salidas de captura/composición, no pantallas adicionales. No se consulta EDID ni números de serie.");
+    display.optional_parsed("panel_boot","Identificadores de pantalla en parámetros de arranque","/proc/cmdline y /proc/bootconfig",&r.read("cat /proc/cmdline; cat /proc/bootconfig 2>/dev/null; true",4),panel_boot_hints,"Solo claves explícitas de pantalla; no se exportan parámetros de arranque completos.");
     display.optional_parsed("panel_firmware","Nombres de componentes de pantalla en el firmware","find /vendor /odm (nombres de archivos filtrados)",&hardware_files,panel_firmware,"Indicios de compatibilidad; no acreditan el panel instalado ni su tecnología.");
     display.optional_parsed("panel_nodes","Controladores de pantalla y nodos de hardware declarados","/proc/devinfo, /sys y árbol de dispositivos",&r.read(PANEL_NODES_SCRIPT,5),panel_nodes,"Solo nombres técnicos disponibles sin privilegios; no se presupone que todo nodo del árbol esté activo.");
     let mut cameras=TechnicalSection::new("cameras","Cámaras y capacidades fotográficas");
@@ -749,7 +888,11 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     connectivity.optional_parsed("radio_vendor","Propiedades técnicas de conectividad del fabricante","getprop (wifi/bluetooth/nfc/radio/audio)",&props,|v|vendor_hardware(v,&["wifi","bluetooth","nfc","radio","audio"]),"No incluye redes, direcciones ni identificadores personales.");
     let mut media=TechnicalSection::new("media","Códecs multimedia y perfiles de captura");
     media.parsed("codec_config","Declaraciones de códecs, límites y perfiles de audio/vídeo","media_codecs*.xml / media_profiles*.xml",&r.read(CODEC_SCRIPT,8),codec_files,"Archivos de configuración de firmware; las declaraciones no prueban rendimiento real, aceleración física ni modos que la app de cámara permita seleccionar.");
-    let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media];
+    let mut kernel_devices=TechnicalSection::new("kernel_devices","Controladores del kernel y buses físicos");
+    kernel_devices.parsed("loaded_kernel_modules","Inventario de módulos cargados","/proc/modules",&modules,|v|kernel_modules(v,|_|true),"Incluye los nombres, tamaño, referencias y dependencias declaradas; no se exportan direcciones de memoria. No identifica los controladores compilados directamente en el kernel.");
+    kernel_devices.parsed("registered_bus_drivers","Controladores registrados y vinculados a dispositivos","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,false),"Los controladores registrados sin vínculo comprobado son indicios de compatibilidad; los nombres de dispositivos y direcciones no se exportan.");
+    kernel_devices.optional_parsed("vendor_hwinfo","Identificación de componentes mediante interfaces del fabricante","jzhkhwinfo / hwinfo / proc hct",&vendor_info,vendor_hwinfo,"Solo atributos de identificación técnica conocidos; los nodos protegidos se identifican como no accesibles, sin intentar eludir permisos.");
+    let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media,kernel_devices];
     let requested_fields=sections.iter().map(|s|s.fields.len()).sum();
     let observed_fields=sections.iter().flat_map(|s|s.fields.iter()).filter(|f|f.value.is_some()).count();
     TechnicalProfile{schema:2,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
@@ -786,6 +929,18 @@ mod tests{
  ABS_MT_POSITION_X : value 999, min 0, max 4095, fuzz 0, flat 0, resolution 10"#;
         let result=input_devices(raw).unwrap();
         assert!(result.contains("max 4095"));assert!(!result.contains("999"));assert!(!result.contains("PRIVATE"));
+    }
+    #[test]fn kernel_driver_names_and_bindings_distinguish_loaded_registered_and_bound(){
+        let raw="tiny_lcm 184320 1 - Live 0xDEADBEEF (O)\ncst0xx_ts 450560 2 tiny_lcm, Live 0xDEADBEEF (O)\npanel_alpha_boe_vtdr6115_vdo_120hz_vfp 352256 1 goodix_ber_gt9916r_6789, Live 0xDEADBEEF (O)\nother_module 4096 1 panel_alpha_boe_vtdr6115_vdo_120hz_vfp, Live 0xDEADBEEF";
+        let mods=kernel_modules(raw,display_driver_name).unwrap();
+        assert!(mods.contains("panel_alpha_boe_vtdr6115_vdo_120hz_vfp")&&mods.contains("cst0xx_ts")&&mods.contains("tiny_lcm"));
+        assert!(!mods.contains("other_module")&&!mods.contains("DEADBEEF"));
+        let bus="WT_REGISTERED\tmipi-dsi\tpanel-alpha-boe-vtdr6115-vdo-120hz-vfp\nWT_BOUND\tmipi-dsi\tpanel-alpha-boe-vtdr6115-vdo-120hz-vfp\nWT_REGISTERED\ti2c\tgoodix\nWT_REGISTERED\tplatform\tunrelated\nWT_DRM\tcard0-DSI-1\nWT_DRM\tcard0-Writeback-1\nWT_DRM_VALUE\tcard0-DSI-1\tmodes\t1280x2772\nWT_DRM_VALUE\tcard0-DSI-1\tedid\tPRIVATE";
+        let drv=bus_drivers(bus,true).unwrap();assert!(drv.contains("vinculado a 1")&&drv.contains("vínculo no comprobado")&&!drv.contains("unrelated"));
+        let drm=drm_connectors(bus).unwrap();assert!(drm.contains("1280x2772")&&drm.contains("Writeback-1")&&!drm.contains("PRIVATE"));
+        assert_eq!(panel_boot_hints("serialno=PRIVATE androidboot.panel_name=boe_vtdr6115").unwrap(),"androidboot.panel_name: boe_vtdr6115");
+        let v=vendor_hwinfo("WT_HWINFO_SOURCE\t/sys/devices/platform/jzhkhwinfo\nWT_HWINFO_DENIED\t/sys/devices/platform/jzhkhwinfo\tcam0_name\nWT_HWINFO_VALUE\t/sys/devices/platform/jzhkhwinfo\tlcm_name\tboe_vtdr6115\nWT_HWINFO_VALUE\t/sys/devices/platform/jzhkhwinfo\tserial\tPRIVATE").unwrap();
+        assert!(v.contains("boe_vtdr6115")&&v.contains("acceso de lectura denegado")&&!v.contains("PRIVATE"));
     }
     #[test]fn runtime_camera_models_and_usage_from_mediatek_logs(){
         let raw=r#"12-17 13:40:52.129 1358 1784 I NormalPipe: [CreateInsatnce] SensorId:0, SensorName=SENSOR_DRVNAME_OV64B40_MIPI_RAW,
