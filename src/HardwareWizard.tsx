@@ -5,9 +5,13 @@ type Field={id:string;value:string|null};
 type Profile={collected_at:string;observed_fields?:number;requested_fields?:number;sections:{fields:Field[]}[]};
 type Kind="sensor"|"photo"|"video"|"eis";
 type Capture={width:number;height:number;format:string;fps:number|null;duration_seconds:number|null;source:string};
-type Evidence={captures:Capture[];runtime:string|null;active_camera_ids:string[];notes:string[];processing_signals:string[]};
+type NominalSensor={model:string;manufacturer:string;mp:number;width:number|null;height:number|null;source:string};
+type SensorObservation={index:number;models:string[];device_ids:number[];modes:[number,number][];nominal:NominalSensor[]};
+type CameraContext={logical:string;physical:string;frames:number;physical_confirmed:boolean;log_source:string};
+type Evidence={captures:Capture[];runtime:string|null;active_camera_ids:string[];notes:string[];processing_signals:string[];sensors?:SensorObservation[];camera_context?:CameraContext};
+type CameraSummary={runtime:string[];nominal:string[];correlation:string[];alignment:string[];interpolation:string[]};
 type Entry={kind:Kind;camera:string;mode:string;status:"observed"|"partial"|"skipped"|"pending";evidence?:Evidence;comparison?:string[];user_eis?:string;skip_reason?:string};
-export type HardwareVerification={schema:1;profile_collected_at:string;completed_at:string;entries:Entry[];panel:{observation:string;declared:string|null;interpretation:string};diagonal:{mm:number;inches:number}|null;panel_status?:"observed"|"skipped"|"pending";diagonal_status?:"observed"|"skipped"|"pending";complete:boolean;camera_inventory?:CameraInfo[];camera_inventory_error?:string};
+export type HardwareVerification={schema:1;profile_collected_at:string;completed_at:string;entries:Entry[];panel:{observation:string;declared:string|null;interpretation:string};diagonal:{mm:number;inches:number}|null;panel_status?:"observed"|"skipped"|"pending";diagonal_status?:"observed"|"skipped"|"pending";complete:boolean;camera_inventory?:CameraInfo[];camera_inventory_error?:string;camera_summary?:CameraSummary;camera_evidence_version?:2};
 const names:Record<Kind,string>={sensor:"Sensores activos",photo:"Fotografía y procesamiento",video:"Resolución y FPS de vídeo",eis:"Estabilización electrónica"};
 function field(p:Profile,id:string){return p.sections.flatMap(s=>s.fields).find(f=>f.id===id)?.value??null;}
 
@@ -76,28 +80,98 @@ function plan(cameras:CameraInfo[]):Task[]{
  }
  return tasks;
 }
-function compare(ev:Evidence,p:Profile,kind:Kind,mode:string):string[]{
- const out:string[]=[]; const nominal=field(p,"sensor_nominal_resolution")??"";
- const active=(ev.runtime??"").split("\n").filter(l=>l.includes("Modos de recorte usados:"));
- const cameraModels=[...new Set(active.map(l=>l.match(/fabricante \d+: ([A-Z0-9_]+)/)?.[1]).filter(Boolean))];
+// Combine only evidence generated in this phase, not static camera IDs or library names.
+export function summarizeCameraEvidence(entries:Entry[],profile?:Profile):CameraSummary{
+ const runtime=new Set<string>(),nominal=new Set<string>(),correlation=new Set<string>(),alignment=new Set<string>(),interpolation=new Set<string>();
+ const byIndex=new Map<number,Set<string>>(),specs=new Map<string,NominalSensor>();
+ const firmware=(profile?field(profile,"camera_firmware_models")??"":"").split("\n");
+ for(const e of entries)for(const s of e.evidence?.sensors??[]){
+   const models=byIndex.get(s.index)??new Set<string>();s.models.forEach(m=>models.add(m));byIndex.set(s.index,models);
+   for(const n of s.nominal)specs.set(n.model,n);
+ }
+ for(const [index,models] of byIndex){
+   if(!models.size)continue;
+   runtime.add("Índice HAL del fabricante "+index+": "+[...models].join(" / ")+(models.size>1?" · identificación cambiante, no se asigna a una cámara":" · registrado durante la fase 2"));
+   for(const model of models){
+     const n=specs.get(model);
+     nominal.add(n?model+" · "+n.manufacturer+" · "+n.mp+" Mpx nominales"+(n.width&&n.height?" · "+n.width+" × "+n.height:"")+"\nFuente: "+n.source:model+" · sin ficha en catálogo");
+   }
+ }
+ for(const e of entries){
+   const ev=e.evidence,ctx=ev?.camera_context;if(!ev||!ctx||ctx.frames<=0)continue;
+   const active=(ev.sensors??[]).filter(s=>s.modes.length>0);
+   const name="Camera2 "+ctx.logical+(ctx.physical?" / física "+ctx.physical:"")+" · "+names[e.kind]+" · "+e.mode;
+   for(const s of active){
+     const models=byIndex.get(s.index);
+     const model=models?.size===1?[...models][0]:null;
+     const modes=s.modes.map(([w,h])=>w+" × "+h).join(", ");
+     correlation.add(name+": índice HAL "+s.index+(model?" · "+model:" · modelo no determinado")+" · recortes "+modes+" · "+ctx.log_source+(model&&firmware.some(l=>l.split(":")[0].trim().toUpperCase()===model)?" · corroborado por biblioteca específica del firmware":""));
+   }
+   const candidate=active.length===1?active[0]:null;
+   const models=candidate?byIndex.get(candidate.index):undefined;
+   const model=models?.size===1?[...models][0]:null;
+   const associated=!!model&&!!candidate&&(!ctx.physical||ctx.physical_confirmed);
+   if(associated)alignment.add(name+": "+model+" (correlación temporal: único índice HAL con recorte observado; no equivale a identidad física garantizada)");
+   else if(active.length)alignment.add(name+": "+(active.length>1?"varios índices activos; asignación individual no concluyente":ctx.physical&&!ctx.physical_confirmed?"salida física no confirmada":"modelo no determinado sin ambigüedad"));
+   if(e.kind!=="photo")continue;
+   for(const c of ev.captures){
+     if(!c.source.startsWith("Archivo:")||!c.width||!c.height)continue;
+     const mp=c.width*c.height/1e6;
+     const n=associated&&model?specs.get(model):undefined;
+     const limit=n?(n.width&&n.height?n.width*n.height/1e6:n.mp):null;
+     const prefix=name+" · archivo "+c.width+" × "+c.height+" ("+mp.toFixed(2)+" Mpx)";
+     if(limit===null||!n){interpolation.add(prefix+" · no se puede evaluar interpolación sin correlación y resolución nominal del sensor.");continue;}
+     if(mp>limit*1.05)interpolation.add(prefix+" · supera los "+n.mp+" Mpx nominales de "+n.model+": indicio de interpolación/escalado; no prueba de calidad.");
+     else if(mp<limit*.55)interpolation.add(prefix+" · inferior a los "+n.mp+" Mpx nominales de "+n.model+": compatible con binning, recorte o escalado; mecanismo no demostrado.");
+     else interpolation.add(prefix+" · compatible con la resolución nominal de "+n.model+"; no demuestra lectura nativa.");
+     const maxCrop=Math.max(...(candidate?.modes??[]).map(([w,h])=>w*h));
+     if(maxCrop>0&&c.width*c.height>maxCrop*1.05)interpolation.add(prefix+" · supera el mayor recorte registrado ("+(maxCrop/1e6).toFixed(2)+" Mpx); posible escalado o modo de lectura no registrado.");
+   }
+ }
+ return {runtime:[...runtime],nominal:[...nominal],correlation:[...correlation],alignment:[...alignment],interpolation:[...interpolation]};
+}
+type SheetField={id:string;label:string;source:string;value:string|null;status:"observed"|"derived"|"unsupported"|"unavailable";note?:string};
+type SheetProfile={collected_at:string;observed_fields:number;requested_fields:number;sections:{id:string;title:string;fields:SheetField[]}[]};
+export function enrichTechnicalProfile<P extends SheetProfile>(profile:P,verification:HardwareVerification|null):P{
+ if(!verification||verification.profile_collected_at!==profile.collected_at)return profile;
+ const s=verification.camera_summary??summarizeCameraEvidence(verification.entries);
+ const rows:[string,string,string[]][]=[
+   ["camera_runtime_identification","Identificación de sensores mediante el controlador en ejecución",s.runtime],
+   ["sensor_nominal_resolution","Sensores en ejecución: fabricante y resolución nominal",s.nominal],
+   ["sensor_evidence_correlation","Correlación de sensores fotográficos",s.correlation],
+   ["camera_model_alignment","Correspondencia probable entre Camera2 y sensores",s.alignment],
+   ["photo_interpolation","Análisis de interpolación y procesamiento fotográfico",s.interpolation]
+ ];
+ const sections=profile.sections.map(section=>{
+   if(section.id!=="cameras")return section;
+   const fields=[...section.fields];
+   for(const [id,label,lines] of rows){
+      if(!lines.length)continue;
+      const i=fields.findIndex(f=>f.id===id),old=fields[i];
+      const value=[...(old?.value?[old.value]:[]),...lines.filter(l=>!old?.value?.includes(l))].join("\n");
+      const next:SheetField={id,label:old?.label??label,source:"Fase 2 · Camera2 + registros del controlador + catálogo"+(old?.value?" · también evidencia de fase 1":""),value,status:"derived",note:"Identificación y correlación con grados de confianza; las dimensiones del archivo no demuestran calidad de imagen."};
+      if(i>=0)fields[i]=next;else fields.push(next);
+   }
+   return {...section,fields};
+ });
+ const fields=sections.flatMap(s=>s.fields);
+ return {...profile,sections,observed_fields:fields.filter(f=>f.value!==null).length,requested_fields:fields.length};
+}
+function compare(ev:Evidence,kind:Kind,mode:string):string[]{
+ const out:string[]=[];
  for(const c of ev.captures){
   if(!c.source.startsWith("Archivo:")||!c.width||!c.height)continue;
   const pixels=c.width*c.height;const expected=mode.match(/(\d+)\s*×\s*(\d+)(?:\s*@\s*(\d+)\s*FPS)?/);
   if(expected){const match=(c.width===Number(expected[1])&&c.height===Number(expected[2]))||(c.height===Number(expected[1])&&c.width===Number(expected[2]));out.push(match?"La resolución del archivo coincide con el modo indicado (independientemente de la orientación).":"La resolución del archivo no coincide con el modo indicado.");if(expected[3]&&c.fps!=null){const target=Number(expected[3]);out.push(Math.abs(c.fps-target)<=Math.max(1,target*.05)?"FPS medios compatibles con el modo indicado.":"FPS medios diferentes del modo indicado; puede deberse a frecuencia variable.");}}
   if(kind!=="photo")continue;
   out.push("Salida del archivo: "+(pixels/1e6).toFixed(2)+" Mpx ("+c.width+" × "+c.height+").");
-  if(cameraModels.length===1){
-   const model=cameraModels[0];const line=nominal.split("\n").find(l=>l.includes(": "+model+" ·"));
-   const m=line?.match(/(\d+(?:[.,]\d+)?) Mpx nominales/);
-   if(m){const mp=Number(m[1].replace(",","."));if(pixels/1e6>mp*1.05)out.push("La salida supera la resolución nominal de "+model+" ("+mp+" Mpx): indicio de escalado/interpolación, no prueba concluyente.");
-    else if(pixels/1e6<mp*.55)out.push("La salida es inferior a la resolución nominal de "+model+" ("+mp+" Mpx): compatible con binning, recorte o reescalado; no distingue los mecanismos.");
-    else out.push("La salida es compatible con la resolución nominal de "+model+"; no demuestra lectura nativa.");}
-  }
+
  }
  return out;
 }
 export function VerificationResults({value}:{value:HardwareVerification}){
  return <div className="hardware-results"><h3>Fase 2 · Verificación interactiva</h3><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
+ {value.camera_summary&&Object.entries(value.camera_summary).map(([key,lines])=>lines.length>0&&<details className="check-result" key={key}><summary><strong>{({runtime:"Sensores identificados",nominal:"Resolución nominal",correlation:"Modos de lectura observados",alignment:"Correspondencia Camera2",interpolation:"Interpolación y procesamiento"} as Record<string,string>)[key]}</strong></summary>{lines.map((l,i)=><p key={i}>{l}</p>)}</details>)}
  {value.entries.map((e,i)=><details className="check-result" key={i}><summary><strong>{names[e.kind]} · {e.camera} · {e.mode}</strong><span className="check-status">{e.status==="observed"?"Evidencia directa":e.status==="partial"?"Parcial":e.status==="pending"?"Sin comprobar":"Omitido"}</span></summary>
  {e.skip_reason&&<p>{e.skip_reason}</p>}{e.user_eis&&<p>EIS: {e.user_eis} (indicación del usuario).</p>}{e.evidence?.active_camera_ids.length? <p>Identificadores de clientes activos: {e.evidence.active_camera_ids.join(", ")}</p>:null}
  {e.evidence?.runtime&&<pre>{e.evidence.runtime}</pre>}{e.evidence?.captures.map((c,j)=><p key={j}>{c.width&&c.height?c.width+" × "+c.height:"Dimensiones no disponibles"} · {c.format}{c.fps!=null?" · "+c.fps.toFixed(2)+" FPS medios":""}{c.duration_seconds!=null?" · "+c.duration_seconds.toFixed(2)+" s":""}<br/><small>{c.source}</small></p>)}
@@ -136,7 +210,7 @@ export function HardwareWizard(props:WizardProps){
 function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inventory,inventoryError,initiallyInstalled}:WizardProps&{inventory:CameraInfo[];inventoryError:string;initiallyInstalled:boolean}){
  const initialPrevious=useRef(previous).current;
  const tasks=useRef(plan(inventory)).current;
- const restored=initialPrevious?.entries.filter(e=>e.status!=="pending")??[];
+ const restored=initialPrevious?.entries.filter(e=>e.status!=="pending"&&(initialPrevious?.camera_evidence_version===2||e.status==="skipped"||!!e.evidence?.camera_context))??[];
  const initialPanel:ResolutionStatus=initialPrevious?.panel_status??(initialPrevious?.panel.observation&&initialPrevious.panel.observation!=="No comprobado"?"observed":"pending");
  const initialDiagonal:ResolutionStatus=initialPrevious?.diagonal_status??(initialPrevious?.diagonal?"observed":"pending");
  const firstPending=tasks.findIndex(t=>!restored.some(e=>sameTask(e,t)));
@@ -155,7 +229,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  const resolved=tasks.length-pending.length+(panelStatus!=="pending"?1:0)+(diagonalStatus!=="pending"?1:0);
  const numeric=Number(mm.replace(",","."))*(unit==="in"?25.4:1);
  const diag=mm.trim()&&Number.isFinite(numeric)&&numeric>=20&&numeric<=1000?{mm:numeric,inches:numeric/25.4}:null;
- const result=(complete:boolean):HardwareVerification=>({schema:1,profile_collected_at:profile.collected_at,completed_at:new Date().toISOString(),entries:[...entries,...pending.map(t=>({kind:t.kind,camera:t.camera,mode:t.mode,status:"pending" as const}))],panel:{observation:panel,declared:field(profile,"panel_technology"),interpretation:panel==="Negro apagado, sin resplandor"?"Compatible con pantalla autoemisiva (OLED/AMOLED); no demuestra la tecnología exacta.":panel==="Resplandor en negro"?"Resplandor observado; compatible con retroiluminación, no concluyente.":"No verificado visualmente."},diagonal:diagonalStatus==="observed"?confirmedDiagonal:null,panel_status:panelStatus,diagonal_status:diagonalStatus,complete:complete&&resolved===total,camera_inventory:inventory,...(inventoryError?{camera_inventory_error:inventoryError}:{})});
+ const result=(complete:boolean):HardwareVerification=>({schema:1,camera_evidence_version:2,camera_summary:summarizeCameraEvidence(entries,profile),profile_collected_at:profile.collected_at,completed_at:new Date().toISOString(),entries:[...entries,...pending.map(t=>({kind:t.kind,camera:t.camera,mode:t.mode,status:"pending" as const}))],panel:{observation:panel,declared:field(profile,"panel_technology"),interpretation:panel==="Negro apagado, sin resplandor"?"Compatible con pantalla autoemisiva (OLED/AMOLED); no demuestra la tecnología exacta.":panel==="Resplandor en negro"?"Resplandor observado; compatible con retroiluminación, no concluyente.":"No verificado visualmente."},diagonal:diagonalStatus==="observed"?confirmedDiagonal:null,panel_status:panelStatus,diagonal_status:diagonalStatus,complete:complete&&resolved===total,camera_inventory:inventory,...(inventoryError?{camera_inventory_error:inventoryError}:{})});
  const key=JSON.stringify([entries,panel,panelStatus,diagonalStatus,confirmedDiagonal,inventory]);
  const last=useRef(key);
  useEffect(()=>{if(last.current!==key){last.current=key;onCheckpoint(result(false));}},[key]);
@@ -188,7 +262,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
          const r=await invoke<CameraResult>("hardware_camera_test",{adbPath,serial,request:t.request,operationId:op.id});
          if(op.skip){commit({...base,status:"skipped",skip_reason:"Prueba saltada por el usuario."});continue;}
          if(!r.available||!r.evidence){commit({...base,status:"partial",comparison:[r.detail]});continue;}
-         const ev=r.evidence,comparison=compare(ev,profile,t.kind,t.mode);
+         const ev=r.evidence,comparison=compare(ev,t.kind,t.mode);
          const physicalMismatch=!!t.request.physical&&!r.physical_ids.includes(t.request.physical);
          const modeMismatch=comparison.some(c=>c.startsWith("La resolución del archivo no coincide")||c.startsWith("FPS medios diferentes"));
          const direct=t.kind==="sensor"?r.frames>0&&!physicalMismatch:ev.captures.some(c=>c.source.startsWith("Archivo:"));

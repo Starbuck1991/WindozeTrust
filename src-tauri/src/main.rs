@@ -258,7 +258,8 @@ async fn hardware_camera_test(app:tauri::AppHandle,adb_path:String,serial:String
         let _guard=guard;
         let state=app.state::<CameraOwner>();let owner=state.0.lock().map_err(|_|"Estado del auxiliar inválido")?;
         if !owner.as_ref().is_some_and(|(p,s)|p==&adb_path&&s==&serial){return Err("El auxiliar no pertenece al terminal seleccionado.".into());}
-        hardware_verification::camera_test(&adb_path,&serial,&request,&cancel)
+        let catalog_root=managed_root(&app)?;
+        hardware_verification::camera_test(&adb_path,&serial,&request,&cancel,&catalog_root)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]

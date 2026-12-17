@@ -1,7 +1,7 @@
 //! Interactive hardware verification. Only new captures are read; nothing is deleted from the media library.
 use crate::{adb,technical_profile};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeSet,io::Read,process::{Command,Stdio},time::{Duration,Instant},thread,sync::atomic::{AtomicBool,Ordering}};
+use std::{collections::BTreeSet,io::{Read,BufRead,BufReader},process::{Child,Command,Stdio},time::{Duration,Instant},thread,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 use regex::Regex;
 const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
 const PKG:&str="org.windozetrust.batterytest";
@@ -11,7 +11,7 @@ pub struct Baseline{serial:String,kind:String,start:i64,ids:Vec<u64>,media_avail
 #[derive(Serialize,Deserialize)]
 pub struct Capture{pub width:u32,pub height:u32,pub format:String,pub fps:Option<f64>,pub duration_seconds:Option<f64>,pub source:String}
 #[derive(Serialize)]
-pub struct Evidence{pub captures:Vec<Capture>,pub runtime:Option<String>,pub active_camera_ids:Vec<String>,pub notes:Vec<String>,pub processing_signals:Vec<String>}
+pub struct Evidence{pub captures:Vec<Capture>,pub runtime:Option<String>,pub active_camera_ids:Vec<String>,pub notes:Vec<String>,pub processing_signals:Vec<String>,#[serde(skip_serializing_if="Vec::is_empty")] pub sensors:Vec<technical_profile::SensorObservation>,#[serde(skip_serializing_if="Option::is_none")] pub camera_context:Option<CameraContext>}
 #[derive(Clone)]
 struct Row{id:u64,width:u32,height:u32,size:u64,date:i64,duration:Option<f64>}
 fn shell(path:&str,serial:&str,cmd:&str)->Result<String,String>{adb::run(path,&["-s",serial,"shell",cmd])}
@@ -116,7 +116,7 @@ fn active_ids(raw:&str)->Vec<String>{
 fn filtered_logs(raw:&str,start:i64)->String{raw.lines().filter(|l|l.split_whitespace().next().and_then(|s|s.parse::<f64>().ok()).is_some_and(|v|v>=start as f64)).collect::<Vec<_>>().join("\n")}
 pub fn finish(path:&str,serial:&str,base:Baseline)->Result<Evidence,String>{
     if base.serial!=serial||!matches!(base.kind.as_str(),"sensor"|"photo"|"video"|"eis"){return Err("La prueba no corresponde al dispositivo seleccionado".into());}
-    let mut ev=Evidence{captures:Vec::new(),runtime:None,active_camera_ids:Vec::new(),notes:Vec::new(),processing_signals:Vec::new()};
+    let mut ev=Evidence{captures:Vec::new(),runtime:None,active_camera_ids:Vec::new(),notes:Vec::new(),processing_signals:Vec::new(),sensors:vec![],camera_context:None};
     let raw=shell(path,serial,"dumpsys media.camera").unwrap_or_default();ev.active_camera_ids=active_ids(&raw);
     let logs=shell(path,serial,"logcat -d -b main -b system -v epoch -t 30000 | grep -iE 'NormalPipe|binning|remosaic|videoStabilizationMode|sensor.pixelMode'").unwrap_or_default();
     let logs=filtered_logs(&logs,base.start);ev.runtime=technical_profile::camera_runtime(&logs);
@@ -199,22 +199,69 @@ pub fn camera_inventory(path:&str,serial:&str)->Result<Vec<CameraInfo>,String>{
     if raw["status"]!="ok"{return Err(raw["detail"].as_str().unwrap_or("No se pudo inventariar Camera2").to_owned());}
     serde_json::from_value(raw["cameras"].clone()).map_err(|e|format!("Inventario Camera2 inválido: {e}"))
 }
-pub fn camera_test(path:&str,serial:&str,request:&CameraRequest,cancel:&AtomicBool)->Result<CameraTestResult,String>{
-    let start=shell(path,serial,"date +%s")?.trim().parse::<i64>().map_err(|_|"No se pudo obtener la hora del teléfono")?;
+#[derive(Serialize)]
+pub struct CameraContext{pub logical:String,pub physical:String,pub frames:u32,pub physical_confirmed:bool,pub log_source:String}
+fn camera_log_line(s:&str)->bool{
+    s.contains("NormalPipe")&&(s.contains("SensorName")||s.contains("queryIQTable"))
+}
+struct LiveCameraLog{child:Child,lines:Arc<Mutex<Vec<String>>>}
+impl LiveCameraLog{
+    fn start(path:&str,serial:&str)->Option<Self>{
+        let mut cmd=Command::new(if path.is_empty(){"adb"}else{path});
+        cmd.args(["-s",serial,"logcat","-b","main","-b","system","-v","epoch","-T","1","NormalPipe:V","*:S"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        #[cfg(windows)] {use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);}
+        let mut child=cmd.spawn().ok()?;let stdout=child.stdout.take()?;
+        let lines=Arc::new(Mutex::new(Vec::new()));let target=lines.clone();
+        thread::spawn(move||{
+            for line in BufReader::new(stdout).lines().map_while(Result::ok){
+                if !camera_log_line(&line)||line.len()>8192{continue;}
+                if let Ok(mut dst)=target.lock(){if dst.len()<12000{dst.push(line);}}
+            }
+        });
+        Some(Self{child,lines})
+    }
+    fn finish(mut self)->String{
+        let _=self.child.kill();let _=self.child.wait();
+        thread::sleep(Duration::from_millis(100));
+        let result=self.lines.lock().map(|v|v.join("\n")).unwrap_or_default();result
+    }
+}
+impl Drop for LiveCameraLog{fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}}
+fn scoped_camera_logs(raw:&str,start:f64,end:f64)->String{
+    raw.lines().filter(|l|camera_log_line(l)&&l.split_whitespace().next().and_then(|s|s.parse::<f64>().ok()).is_some_and(|v|v>=start&&v<=end)).collect::<Vec<_>>().join("\n")
+}
+pub fn camera_test(path:&str,serial:&str,request:&CameraRequest,cancel:&AtomicBool,catalog_root:&std::path::Path)->Result<CameraTestResult,String>{
+    let live=LiveCameraLog::start(path,serial);
+    let precise=shell(path,serial,"date +%s.%N").ok().and_then(|s|s.trim().parse::<f64>().ok()).filter(|v|v.is_finite()&&*v>0.0);
+    let start=match precise{Some(v)=>v,None=>shell(path,serial,"date +%s")?.trim().parse::<f64>().map_err(|_|"No se pudo obtener la hora del teléfono")?};
+    thread::sleep(Duration::from_millis(200));
     let raw=helper_request(path,serial,Some(request),Some(cancel))?;
+    let end=shell(path,serial,"date +%s.%N").ok().and_then(|s|s.trim().parse::<f64>().ok()).filter(|v|v.is_finite()&&*v>=start).or_else(||shell(path,serial,"date +%s").ok().and_then(|s|s.trim().parse::<f64>().ok()).map(|v|v+0.999)).unwrap_or(start+45.0);
+    let streamed=live.map(LiveCameraLog::finish).unwrap_or_default();
     if raw["status"]!="ok"{return Ok(CameraTestResult{available:false,detail:raw["detail"].as_str().unwrap_or("El HAL no permitió la prueba").to_owned(),evidence:None,frames:0,eis_mode:None,physical_ids:vec![]});}
     if raw["logical"].as_str()!=Some(request.logical.as_str())||raw["physical"].as_str()!=Some(request.physical.as_str()){return Err("El resultado no corresponde a la cámara solicitada.".into());}
     let frames=raw["frames"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
     let physical_ids:Vec<String>=serde_json::from_value(raw["active"].clone()).unwrap_or_default();
-    let mut ev=Evidence{captures:serde_json::from_value(raw["captures"].clone()).map_err(|e|e.to_string())?,runtime:None,active_camera_ids:vec![request.logical.clone()],notes:vec![],processing_signals:serde_json::from_value(raw["signals"].clone()).unwrap_or_default()};
+    let mut ev=Evidence{captures:serde_json::from_value(raw["captures"].clone()).map_err(|e|e.to_string())?,runtime:None,active_camera_ids:vec![request.logical.clone()],notes:vec![],processing_signals:serde_json::from_value(raw["signals"].clone()).unwrap_or_default(),sensors:vec![],camera_context:None};
     ev.active_camera_ids.extend(physical_ids.iter().cloned());
     let eis_mode=raw["eis_mode"].as_i64().filter(|v|*v>=0&&*v<=2).map(|v|v as i32);
     if let Some(mode)=eis_mode{ev.processing_signals.push(format!("Camera2 CaptureResult CONTROL_VIDEO_STABILIZATION_MODE={mode}"));}
     ev.notes.push(format!("Camera2: cámara lógica {}; {}. Fotogramas con CaptureResult: {frames}.",request.logical,if request.physical.is_empty(){"salida lógica".to_owned()}else{format!("salida solicitada explícitamente al sensor físico {}",request.physical)}));
     if !request.physical.is_empty(){ev.notes.push(if physical_ids.contains(&request.physical){"El sensor físico solicitado aparece en los resultados de captura.".into()}else{"La salida física fue solicitada, pero el HAL no facilitó una identificación física explícita en CaptureResult.".into()});}
     if matches!(request.kind.as_str(),"video"|"eis"){ev.notes.push("El vídeo se generó mediante Camera2 y MediaRecorder, sin audio. EIS informado no demuestra la eficacia óptica ni los modos exclusivos de la cámara del fabricante.".into());}
-    let logs=shell(path,serial,"logcat -d -b main -b system -v epoch -t 30000 | grep -iE 'NormalPipe|binning|remosaic'").unwrap_or_default();
-    ev.runtime=technical_profile::camera_runtime(&filtered_logs(&logs,start));
+    let (catalog,_)=crate::hardware_catalog::load(catalog_root);
+    let mut scoped=scoped_camera_logs(&streamed,start,end);
+    let mut log_source="Captura continua de NormalPipe durante la operación".to_owned();
+    if technical_profile::camera_observations(&scoped,&catalog).iter().all(|s|s.models.is_empty()||s.modes.is_empty()){
+        let dump=shell(path,serial,"logcat -d -b main -b system -v epoch NormalPipe:V '*:S' | grep -E 'SensorName|queryIQTable'").unwrap_or_default();
+        let fallback=scoped_camera_logs(&dump,start,end);
+        if !fallback.is_empty(){scoped.push('\n');scoped.push_str(&fallback);log_source.push_str(" + recuperación del búfer");}
+    }
+    if precise.is_none(){log_source.push_str(" · límite temporal con precisión de un segundo");}
+    ev.runtime=technical_profile::camera_runtime(&scoped);
+    ev.sensors=technical_profile::camera_observations(&scoped,&catalog);
+    ev.camera_context=Some(CameraContext{logical:request.logical.clone(),physical:request.physical.clone(),frames,physical_confirmed:!request.physical.is_empty()&&physical_ids.contains(&request.physical),log_source});
+    if ev.sensors.is_empty(){ev.notes.push("El controlador no publicó identificadores o modos de lectura accesibles en el intervalo de esta prueba; no se atribuye un sensor por su índice Camera2.".into());}
     Ok(CameraTestResult{available:frames>0||!ev.captures.is_empty(),detail:"Prueba Camera2 finalizada.".into(),evidence:Some(ev),frames,eis_mode,physical_ids})
 }
 pub fn pattern_start(path:&str,serial:&str)->Result<(),String>{
@@ -244,6 +291,7 @@ mod tests{
         let v=mp4(&bx(b"moov",&bx(b"trak",&bx(b"mdia",&mdia)))).unwrap();
         assert_eq!((v.width,v.height),(1920,1080));assert_eq!(v.fps,Some(30.0));assert_eq!(v.duration_seconds,Some(3.0));
     }
+    #[test]fn scoped_logs_exclude_prior_or_nonhardware_lines(){let raw="100.1 I NormalPipe: SensorName=old\n100.9 I NormalPipe: SensorName=new\n101.0 I Other: SECRET\n101.2 I NormalPipe: [queryIQTable] sensorIdx(0)";let v=scoped_camera_logs(raw,100.8,101.5);assert!(!v.contains("old"));assert!(!v.contains("SECRET"));assert!(v.contains("new"));assert!(v.contains("queryIQTable"));}
     #[test]fn new_logs_only(){assert_eq!(filtered_logs("100.23 old\n101.2 new\nother",101),"101.2 new");}
     #[test]fn malformed_containers(){assert!(mp4(&[0,0,0,1,109,111,111,118]).is_none());assert!(jpeg(&[255,216,255,192,255,255]).is_none());}
 }

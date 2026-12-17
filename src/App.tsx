@@ -4,7 +4,7 @@ import { PhoneAuthorization, type PhoneAction } from "./PhoneAuthorization";
 import { AuditBlocked, type Blocker } from "./AuditBlocked";
 import { BatteryWizard } from "./BatteryWizard";
 import { SyncPanel } from "./SyncPanel";
-import { HardwareWizard, VerificationResults, type HardwareVerification } from "./HardwareWizard";
+import { HardwareWizard, VerificationResults, enrichTechnicalProfile, type HardwareVerification } from "./HardwareWizard";
 import { ThemeControls } from "./ThemeControls";
 import { TestHelp } from "./TestHelp";
 import { invoke } from "@tauri-apps/api/core";
@@ -138,10 +138,11 @@ export default function App() {
   const [report,setReport]=useState<Report|null>(null);
   const [standaloneProfile,setStandaloneProfile]=useState<TechnicalProfile|null>(null);
   const [profileExportMessage,setProfileExportMessage]=useState("");
-  const profile=standaloneProfile??(report?.stored_at?undefined:report?.technical_profile);
+  const baseProfile=standaloneProfile??(report?.stored_at?undefined:report?.technical_profile);
   const [hardwareOpen,setHardwareOpen]=useState(false);
   const [hardwarePhase,setHardwarePhase]=useState<"inventory"|"verification">("inventory");
   const [verification,setVerification]=useState<HardwareVerification|null>(null);
+  const profile=baseProfile?enrichTechnicalProfile(baseProfile,verification):undefined;
   const [history,setHistory]=useState<DeviceHistory|null>(null);
   const [historyLoading,setHistoryLoading]=useState(false);
   const [storageError,setStorageError]=useState("");
@@ -276,7 +277,7 @@ export default function App() {
     if(!report||exporting)return;
     setExporting(true);setExportMessage("");
     try {
-      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({...report,technical_profile:report.technical_profile&&verification?.profile_collected_at===report.technical_profile.collected_at?{...report.technical_profile,hardware_verification:verification}:report.technical_profile},null,2)});
+      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({...report,technical_profile:report.technical_profile&&verification?.profile_collected_at===report.technical_profile.collected_at?{...enrichTechnicalProfile(report.technical_profile,verification),hardware_verification:verification}:report.technical_profile},null,2)});
       const message=[result.copied?"Informe copiado al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");
       setExportMessage(message);log(message);
     } catch(e){setExportMessage(String(e));log(String(e));} finally{setExporting(false);}

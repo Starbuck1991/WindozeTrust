@@ -318,6 +318,37 @@ for t in /sys/class/thermal/thermal_zone*; do
 done
 true
 "#;
+const UFS_SCRIPT:&str=r#"
+emit_ufs() { v=$(cat "$2" 2>/dev/null) && [ -n "$v" ] && printf 'WT_UFS\t%s\t%s\n' "$1" "$v"; }
+for base in /sys/bus/platform/devices/*ufs* /sys/bus/platform/drivers/ufshcd*/* /sys/class/ufs/*; do
+  for key in manufacturer_name product_name product_revision; do emit_ufs "$key" "$base/string_descriptors/$key"; done
+  for key in specification_version manufacturer_id; do emit_ufs "$key" "$base/device_descriptor/$key"; done
+  emit_ufs raw_device_capacity "$base/geometry_descriptor/raw_device_capacity"
+done
+# Only classify SCSI LUNs whose sysfs path demonstrably belongs to UFS.
+for p in /sys/block/sd[a-z]/device; do
+  target=$(readlink -f "$p" 2>/dev/null)
+  case "$target" in *ufs*|*UFS*)
+    emit_ufs scsi_vendor "$p/vendor"; emit_ufs scsi_model "$p/model"; emit_ufs scsi_revision "$p/rev";;
+  esac
+done
+true
+"#;
+fn ufs_fields(raw:&str,keys:&[&str])->Option<String>{
+    let mut out=BTreeSet::new();
+    for l in raw.lines(){
+        let mut c=l.splitn(3,'\t');if c.next()!=Some("WT_UFS"){continue;}
+        let (Some(k),Some(v))=(c.next(),c.next())else{continue;};let v=v.trim();
+        if !keys.contains(&k)||v.is_empty()||v.len()>100||!v.chars().all(|c|c.is_ascii_alphanumeric()||" ._-+/".contains(c)){continue;}
+        if k=="specification_version"{
+            let n=if let Some(h)=v.strip_prefix("0x").or_else(||v.strip_prefix("0X")){u32::from_str_radix(h,16).ok()}else{v.parse::<u32>().ok()};
+            if let Some(n)=n.filter(|n|(0x100..=0x9ff).contains(n)&&(n&0xf)<=9&&((n>>4)&0xf)<=9){out.insert(format!("UFS {}.{}{} · descriptor {v}",n>>8,(n>>4)&0xf,if n&0xf==0{String::new()}else{format!(".{}",n&0xf)}));}
+            else if Regex::new(r"^[1-9]\.[0-9](?:\.[0-9])?$").unwrap().is_match(v){out.insert(format!("UFS {v} · descriptor de dispositivo"));}
+            else{out.insert(format!("Versión bruta no interpretada: {v}"));}
+        }else{out.insert(format!("{k}: {v}"));}
+    }
+    lines_text(out)
+}
 fn sys_lines(raw:&str,prefixes:&[&str])->Option<String>{
     lines_text(raw.lines().filter_map(|line|{
         let (path,value)=line.split_once('\t')?;
@@ -575,7 +606,7 @@ fn media_video_profiles(raw:&str)->Option<String>{
 // Read-only, bounded enumeration. Do not copy binaries, dump full logs, clear
 // logcat, or start a camera without the user's intervention.
 const CAMERA_LOG_SCRIPT:&str=r#"
-logcat -d -b main -b system -v brief NormalPipe:I af_mgr_v3:I '*:S' 2>/dev/null |
+logcat -d -b main -b system -v brief NormalPipe:V af_mgr_v3:V '*:S' 2>/dev/null |
 grep -E 'SensorName=SENSOR_DRVNAME_|queryIQTable|AF-config'
 "#;
 const HARDWARE_FILES_SCRIPT:&str=r#"
@@ -647,11 +678,11 @@ struct RuntimeCamera {
     device_ids:BTreeSet<u32>,
     modes:BTreeSet<(u32,u32)>,
 }
-pub(crate) fn camera_runtime(raw:&str)->Option<String>{
-    let create=Regex::new(r"(?i)\bSensorId\s*:\s*(\d{1,4})\s*,\s*SensorName\s*=\s*SENSOR_DRVNAME_([A-Z0-9_]{3,64})\b").ok()?;
-    let dev=Regex::new(r"\bDevId\s*=\s*(\d{1,4})\b").ok()?;
-    let mode=Regex::new(r"\bsensorIdx\((\d{1,4})\)").ok()?;
-    let dims=Regex::new(r"\bimg_crop_w\((\d{1,5})\)\s+img_crop_h\((\d{1,5})\)").ok()?;
+fn runtime_map(raw:&str)->BTreeMap<u32,RuntimeCamera>{
+    let create=Regex::new(r"(?i)\bSensorId\s*:\s*(\d{1,4})\s*,\s*SensorName\s*=\s*SENSOR_DRVNAME_([A-Z0-9_]{3,64})\b").unwrap();
+    let dev=Regex::new(r"\bDevId\s*=\s*(\d{1,4})\b").unwrap();
+    let mode=Regex::new(r"\bsensorIdx\((\d{1,4})\)").unwrap();
+    let dims=Regex::new(r"\bimg_crop_w\((\d{1,5})\)\s+img_crop_h\((\d{1,5})\)").unwrap();
     let mut by_idx=BTreeMap::<u32,RuntimeCamera>::new();
     let lines=raw.lines().collect::<Vec<_>>();
     for (i,l) in lines.iter().enumerate(){
@@ -676,6 +707,10 @@ pub(crate) fn camera_runtime(raw:&str)->Option<String>{
             }
         }
     }
+    by_idx
+}
+pub(crate) fn camera_runtime(raw:&str)->Option<String>{
+    let by_idx=runtime_map(raw);
     lines_text(by_idx.iter().filter(|(_,r)|!r.models.is_empty()).map(|(idx,r)|{
         let mut line=format!("Índice HAL del fabricante {idx}: {}",r.models.iter().cloned().collect::<Vec<_>>().join(" / "));
         if r.models.len()>1{line.push_str(" (identificación cambiante: revisar)");}
@@ -684,6 +719,20 @@ pub(crate) fn camera_runtime(raw:&str)->Option<String>{
         else{line.push_str(" · Enumerado por el controlador; no se observó modo activo en el registro disponible");}
         line
     }))
+}
+#[derive(Serialize)]
+pub(crate) struct SensorObservation{
+    pub index:u32,pub models:Vec<String>,pub device_ids:Vec<u32>,pub modes:Vec<(u32,u32)>,pub nominal:Vec<Value>,
+}
+pub(crate) fn camera_observations(raw:&str,catalog:&Value)->Vec<SensorObservation>{
+    runtime_map(raw).into_iter().map(|(index,r)|{
+        let nominal=r.models.iter().filter_map(|m|{
+            let rec=catalog["sensors"].get(m.as_str())?;
+            if rec["mp"].as_u64().is_none(){return None;}
+            Some(serde_json::json!({"model":m,"manufacturer":rec["manufacturer"],"mp":rec["mp"],"width":rec["width"],"height":rec["height"],"source":rec["source"]}))
+        }).collect();
+        SensorObservation{index,models:r.models.into_iter().collect(),device_ids:r.device_ids.into_iter().collect(),modes:r.modes.into_iter().collect(),nominal}
+    }).collect()
 }
 // Compare fingerprints of actual modes with Camera2 static resolutions;
 // never assume vendor index == Camera2 camera ID.
@@ -728,17 +777,44 @@ fn camera_alignment(runtime:&str,metadata:&str)->Option<String>{
 // Kernel and bus discovery complement Android property/HAL naming.
 // Do not export physical addresses, EDID serials, bus device IDs or raw logs.
 const HARDWARE_BUS_SCRIPT:&str=r#"
+mipi_found=0
 for bus in mipi-dsi i2c spi platform; do
   for p in /sys/bus/"$bus"/drivers/*; do
     [ -d "$p" ] || continue
     printf 'WT_REGISTERED\t%s\t%s\n' "$bus" "${p##*/}"
   done
   for p in /sys/bus/"$bus"/devices/*; do
-    [ -e "$p" ] || continue
-    driver=$(readlink "$p/driver" 2>/dev/null) || { [ -L "$p/driver" ] && driver=$(readlink -f "$p/driver" 2>/dev/null); } || continue
-    [ -n "$driver" ] && printf 'WT_BOUND\t%s\t%s\n' "$bus" "${driver##*/}"
+    driver=$(readlink "$p/driver" 2>/dev/null)
+    if [ -z "$driver" ]; then driver=$(readlink -f "$p/driver" 2>/dev/null); fi
+    case "$driver" in */driver|*/drivers|*\*) continue;; esac
+    if [ -n "$driver" ]; then
+      printf 'WT_BOUND\t%s\t%s\n' "$bus" "${driver##*/}"
+      [ "$bus" = mipi-dsi ] && mipi_found=1
+    fi
   done
 done
+# Some vendor kernels expose the binding through the driver directory only.
+if [ "$mipi_found" = 0 ]; then
+# Derive DSI peripheral names from platform DSI hosts when device enumeration is restricted.
+for host in /sys/bus/platform/devices/*dsi*; do
+  name=${host##*/}
+  case "$name" in *\*) continue;; esac
+  for n in 0 1; do
+    driver=$(readlink -f "/sys/bus/mipi-dsi/devices/$name.$n/driver" 2>/dev/null)
+    case "$driver" in /sys/bus/mipi-dsi/drivers/*) printf 'WT_BOUND\t%s\t%s\n' mipi-dsi "${driver##*/}"; mipi_found=1;; esac
+  done
+done
+fi
+if [ "$mipi_found" = 0 ]; then
+for p in /sys/bus/mipi-dsi/drivers/*/*; do
+  case "$p" in */bind|*/unbind|*/uevent|*/module|*/new_id|*/remove_id) continue;; esac
+  target=$(readlink -f "$p" 2>/dev/null)
+  case "$target" in /sys/devices/*)
+    driver=$(readlink -f "$target/driver" 2>/dev/null)
+    case "$driver" in /sys/bus/mipi-dsi/drivers/*) printf 'WT_BOUND\t%s\t%s\n' mipi-dsi "${driver##*/}";; esac;;
+  esac
+done
+fi
 for p in /sys/class/drm/card*-*; do
   [ -d "$p" ] || continue
   name=${p##*/}
@@ -1084,6 +1160,10 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     memory.parsed("zram_runtime","Uso y compresión zRAM","dumpsys meminfo",&r.read("dumpsys meminfo | grep -m 1 'ZRAM:'",6),zram_meminfo,"Si Android publica esta línea; no representa RAM física adicional.");
     memory.optional_parsed("memory_vendor","Configuración de memoria del fabricante","getprop (propiedades técnicas filtradas)",&props,|v|vendor_hardware(v,&["ram","dram","zram","swap","memory"]),"Configuración declarada por el firmware; no equivale a una medición.");
     let mut storage=TechnicalSection::new("storage","Almacenamiento");
+    let ufs=r.read(UFS_SCRIPT,7);
+    storage.parsed("ufs_chip","Identificación del chip UFS","Descriptores UFS y LUN SCSI vinculados a UFS",&ufs,|v|ufs_fields(v,&["manufacturer_name","manufacturer_id","product_name","product_revision","scsi_vendor","scsi_model","scsi_revision"]),"Los datos SCSI son identificación del LUN; no equivalen necesariamente al modelo comercial del chip.");
+    storage.parsed("ufs_generation","Versión de la especificación UFS","device_descriptor/specification_version",&ufs,|v|ufs_fields(v,&["specification_version"]),"Versión del dispositivo, no del controlador anfitrión ni velocidad medida.");
+    storage.optional_parsed("ufs_geometry","Geometría UFS declarada","geometry_descriptor/raw_device_capacity",&ufs,|v|ufs_fields(v,&["raw_device_capacity"]),"Valor bruto de descriptor; no se confunde con capacidad de /data.");
     storage.alternative(&props,"boot_storage","Dispositivo/controlador de arranque",&["ro.boot.bootdevice","ro.boot.boot_devices"]);
     let data=r.read("df -k /data",5);
     if data.as_ref().ok().and_then(|v|data_capacity(v)).is_some(){
@@ -1127,7 +1207,7 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     display.optional_parsed("panel_firmware","Nombres de componentes de pantalla en el firmware","find /vendor /odm (nombres de archivos filtrados)",&hardware_files,panel_firmware,"Indicios de compatibilidad; no acreditan el panel instalado ni su tecnología.");
     display.optional_parsed("panel_nodes","Controladores de pantalla y nodos de hardware declarados","/proc/devinfo, /sys y árbol de dispositivos",&r.read(PANEL_NODES_SCRIPT,5),panel_nodes,"Solo nombres técnicos disponibles sin privilegios; no se presupone que todo nodo del árbol esté activo.");
     let mut cameras=TechnicalSection::new("cameras","Cámaras y capacidades fotográficas");
-    cameras.parsed("camera_runtime_identification","Identificación de sensores mediante el controlador en ejecución","logcat (NormalPipe, sin iniciar cámara ni borrar registros)",&camera_log,camera_runtime,"Evidencia del controlador en ejecución. No se exportan los registros originales. Si no hay datos, abre la cámara frontal y trasera manualmente y repite la ficha antes de que roten los registros. El índice del fabricante puede diferir del ID Camera2.");
+    cameras.parsed("camera_runtime_identification","Identificación de sensores mediante el controlador en ejecución","logcat (NormalPipe, sin iniciar cámara ni borrar registros)",&camera_log,camera_runtime,"Evidencia del controlador en ejecución. No se exportan los registros originales. Si no hay datos, la fase 2 captura registros al activar cada cámara automáticamente. El índice del fabricante puede diferir del ID Camera2.");
     cameras.optional_parsed("camera_firmware_models","Sensores con bibliotecas de calibración/procesamiento en el firmware","find /vendor /odm (nombres de bibliotecas)",&hardware_files,camera_firmware,"Los componentes presentes en firmware son indicios de compatibilidad, no prueban instalación física. Las bibliotecas PDAF genéricas se distinguen.");
     cameras.optional_parsed("camera_kernel_nodes","Sensores y accesibilidad de los nodos del controlador","/proc/driver/camera_info, camsensor*, imgsensor_status_info",&r.read(CAMERA_PROC_SCRIPT,5),camera_proc,"Solo identificadores de modelos y diagnóstico de acceso; no se intenta eludir permisos.");
     cameras.optional_parsed("vendor_camera","Propiedades técnicas de cámaras del fabricante","getprop (camera/sensor/lens)",&props,|v|vendor_hardware(v,&["camera","cam","sensor","lens"]),"Propiedades declaradas; no identifican necesariamente el sensor físico utilizado.");
@@ -1190,6 +1270,21 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn ufs_descriptor_versions_and_context(){
+        let raw="WT_UFS\tspecification_version\t0x0310\nWT_UFS\tproduct_name\tKLUDG4UH\nWT_UFS\tserial_number\tPRIVATE";
+        assert!(ufs_fields(raw,&["specification_version"]).unwrap().contains("UFS 3.1"));
+        assert!(ufs_fields(raw,&["product_name"]).unwrap().contains("KLUDG4UH"));
+        assert!(ufs_fields("WT_UFS\tspecification_version\t0x0400",&["specification_version"]).unwrap().contains("UFS 4.0"));
+        assert!(ufs_fields("WT_UFS\tspecification_version\t3.1",&["specification_version"]).unwrap().contains("UFS 3.1"));
+    }
+    #[test]fn runtime_keeps_mode_without_local_model(){
+        let raw="I NormalPipe: [queryIQTable] sensorIdx(1) img_crop_w(3264) img_crop_h(2448)";
+        let obs=camera_observations(raw,&component_catalog());
+        assert_eq!(obs.len(),1);assert_eq!(obs[0].index,1);assert!(obs[0].models.is_empty());assert_eq!(obs[0].modes,vec![(3264,2448)]);
+        let raw="I NormalPipe: SensorId:1, SensorName=SENSOR_DRVNAME_GC32E1_MIPI_RAW, DevId=2";
+        let obs=camera_observations(raw,&component_catalog());
+        assert_eq!(obs[0].models,vec!["GC32E1"]);assert_eq!(obs[0].nominal[0]["mp"].as_u64(),Some(32));
+    }
     #[test]fn no_unique_identifiers_in_properties_or_cpu(){
         let raw="[ro.soc.model]: [MT6789]\n[ro.serialno]: [SECRET]\n[ro.product.model]: [Test]";
         let mut section=TechnicalSection::new("cpu","CPU");
