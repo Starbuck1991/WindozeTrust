@@ -4,7 +4,7 @@ use serde_json::Value;
 use regex::Regex;
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicBool,Ordering},time::{Duration,Instant}};
 
-pub const PROFILE_SCHEMA:u8=2;
+pub const PROFILE_SCHEMA:u8=3;
 
 /// Informational only: nothing here participates in either risk index.
 /// Never export full service dumps, device serials, MACs, IMEIs or user data.
@@ -13,6 +13,8 @@ pub struct TechnicalProfile{
     schema:u8,
     collected_at:String,
     elapsed_ms:u64,
+    inventory_elapsed_ms:u64,
+    storage_benchmark:crate::storage_bench::StorageBenchmark,
     observed_fields:usize,
     requested_fields:usize,
     cancelled:bool,
@@ -320,7 +322,7 @@ true
 "#;
 const UFS_SCRIPT:&str=r#"
 emit_ufs() { v=$(cat "$2" 2>/dev/null) && [ -n "$v" ] && printf 'WT_UFS\t%s\t%s\n' "$1" "$v"; }
-for base in /sys/bus/platform/devices/*ufs* /sys/bus/platform/drivers/ufshcd*/* /sys/class/ufs/*; do
+for base in /sys/bus/platform/devices/*ufs* /sys/bus/platform/drivers/ufshcd*/* /sys/class/ufs/* /sys/class/scsi_host/host*/device /sys/class/scsi_host/host*/device/../; do
   for key in manufacturer_name product_name product_revision; do emit_ufs "$key" "$base/string_descriptors/$key"; done
   for key in specification_version manufacturer_id; do emit_ufs "$key" "$base/device_descriptor/$key"; done
   emit_ufs raw_device_capacity "$base/geometry_descriptor/raw_device_capacity"
@@ -345,6 +347,35 @@ fn ufs_fields(raw:&str,keys:&[&str])->Option<String>{
             if let Some(n)=n.filter(|n|(0x100..=0x9ff).contains(n)&&(n&0xf)<=9&&((n>>4)&0xf)<=9){out.insert(format!("UFS {}.{}{} · descriptor {v}",n>>8,(n>>4)&0xf,if n&0xf==0{String::new()}else{format!(".{}",n&0xf)}));}
             else if Regex::new(r"^[1-9]\.[0-9](?:\.[0-9])?$").unwrap().is_match(v){out.insert(format!("UFS {v} · descriptor de dispositivo"));}
             else{out.insert(format!("Versión bruta no interpretada: {v}"));}
+        }else{out.insert(format!("{k}: {v}"));}
+    }
+    lines_text(out)
+}
+const EMMC_SCRIPT:&str=r#"
+emit_mmc() { v=$(cat "$2" 2>/dev/null) && [ -n "$v" ] && printf 'WT_MMC\t%s\t%s\n' "$1" "$v"; }
+for b in /sys/block/mmcblk[0-9] /sys/block/mmcblk[0-9][0-9]; do
+  [ "$(cat "$b/removable" 2>/dev/null)" = 0 ] || continue
+  [ "$(cat "$b/device/type" 2>/dev/null)" = MMC ] || continue
+  for key in type manfid name fwrev hwrev ext_csd_rev ext_csd_revision; do emit_mmc "$key" "$b/device/$key"; done
+done
+true
+"#;
+fn emmc_fields(raw:&str,keys:&[&str])->Option<String>{
+    let mut out=BTreeSet::new();
+    for line in raw.lines(){
+        let mut c=line.splitn(3,'\t');
+        if c.next()!=Some("WT_MMC"){continue;}
+        let (Some(k),Some(v))=(c.next(),c.next())else{continue;};
+        let v=v.trim();
+        if !keys.contains(&k)||v.is_empty()||v.len()>80||!v.chars().all(|c|c.is_ascii_alphanumeric()||" ._-+".contains(c)){continue;}
+        if k=="manfid"{
+            let n=v.strip_prefix("0x").or_else(||v.strip_prefix("0X")).and_then(|h|u32::from_str_radix(h,16).ok()).or_else(||v.parse().ok());
+            let name=match n{Some(0x11)=>Some("Toshiba/Kioxia"),Some(0x15)=>Some("Samsung"),Some(0x45)=>Some("SanDisk"),Some(0x90)=>Some("SK hynix"),_=>None};
+            out.insert(name.map(|n|format!("{n} · manfid {v}")).unwrap_or_else(||format!("manfid {v}")));
+        }else if matches!(k,"ext_csd_rev"|"ext_csd_revision"){
+            let n=v.strip_prefix("0x").and_then(|h|u32::from_str_radix(h,16).ok()).or_else(||v.parse::<u32>().ok());
+            let spec=match n{Some(5)=>Some("4.41"),Some(6)=>Some("4.5"),Some(7)=>Some("5.0"),Some(8)=>Some("5.1"),_=>None};
+            out.insert(spec.map(|n|format!("eMMC {n} · EXT_CSD_REV {v}")).unwrap_or_else(||format!("EXT_CSD_REV sin interpretar: {v}")));
         }else{out.insert(format!("{k}: {v}"));}
     }
     lines_text(out)
@@ -1161,6 +1192,15 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     memory.optional_parsed("memory_vendor","Configuración de memoria del fabricante","getprop (propiedades técnicas filtradas)",&props,|v|vendor_hardware(v,&["ram","dram","zram","swap","memory"]),"Configuración declarada por el firmware; no equivale a una medición.");
     let mut storage=TechnicalSection::new("storage","Almacenamiento");
     let ufs=r.read(UFS_SCRIPT,7);
+    let emmc=r.read(EMMC_SCRIPT,6);
+    let ufs_detected=ufs.as_ref().ok().and_then(|v|ufs_fields(v,&["manufacturer_name","manufacturer_id","product_name","specification_version","scsi_vendor","scsi_model"])).is_some();
+    let emmc_detected=emmc.as_ref().ok().and_then(|v|emmc_fields(v,&["type"])).is_some();
+    storage.field("storage_detected_type","Tecnología de almacenamiento detectada","Descriptores UFS y dispositivos MMC internos",match (ufs_detected,emmc_detected){(true,false)=>Some("UFS".into()),(false,true)=>Some("eMMC".into()),(true,true)=>Some("UFS y eMMC detectados; no se atribuye automáticamente /data a uno de ellos".into()),_=>None},Some("Identificación de interfaces; nunca se deduce de la velocidad.".into()));
+    storage.parsed("ufs_manufacturer","Fabricante del almacenamiento UFS","Descriptores UFS / proveedor de LUN SCSI",&ufs,|v|ufs_fields(v,&["manufacturer_name","manufacturer_id","scsi_vendor"]),"Proveedor SCSI no equivale necesariamente al fabricante físico.");
+    storage.parsed("ufs_model","Modelo del almacenamiento UFS","Descriptores UFS / modelo SCSI",&ufs,|v|ufs_fields(v,&["product_name","scsi_model"]),"Modelo declarado; los datos SCSI identifican un LUN.");
+    storage.parsed("emmc_manufacturer","Fabricante del almacenamiento eMMC","sysfs mmcblk no extraíble de tipo MMC",&emmc,|v|emmc_fields(v,&["manfid"]),"Identificador del fabricante; nombres conocidos según identificadores CID del kernel Linux.");
+    storage.parsed("emmc_model","Modelo y revisión del almacenamiento eMMC","sysfs mmcblk no extraíble de tipo MMC",&emmc,|v|emmc_fields(v,&["name","fwrev","hwrev"]),"Revisión de producto/firmware, no versión de la especificación.");
+    storage.parsed("emmc_generation","Versión de la especificación eMMC","EXT_CSD_REV (si el kernel lo publica)",&emmc,|v|emmc_fields(v,&["ext_csd_rev","ext_csd_revision"]),"No se infiere a partir de velocidades ni revisiones de firmware.");
     storage.parsed("ufs_chip","Identificación del chip UFS","Descriptores UFS y LUN SCSI vinculados a UFS",&ufs,|v|ufs_fields(v,&["manufacturer_name","manufacturer_id","product_name","product_revision","scsi_vendor","scsi_model","scsi_revision"]),"Los datos SCSI son identificación del LUN; no equivalen necesariamente al modelo comercial del chip.");
     storage.parsed("ufs_generation","Versión de la especificación UFS","device_descriptor/specification_version",&ufs,|v|ufs_fields(v,&["specification_version"]),"Versión del dispositivo, no del controlador anfitrión ni velocidad medida.");
     storage.optional_parsed("ufs_geometry","Geometría UFS declarada","geometry_descriptor/raw_device_capacity",&ufs,|v|ufs_fields(v,&["raw_device_capacity"]),"Valor bruto de descriptor; no se confunde con capacidad de /data.");
@@ -1261,15 +1301,29 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     kernel_devices.parsed("loaded_kernel_modules","Inventario de módulos cargados","/proc/modules",&modules,|v|kernel_modules(v,|_|true),"Incluye los nombres, tamaño, referencias y dependencias declaradas; no se exportan direcciones de memoria. No identifica los controladores compilados directamente en el kernel.");
     kernel_devices.parsed("registered_bus_drivers","Controladores registrados y vinculados a dispositivos","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,false),"Los controladores registrados sin vínculo comprobado son indicios de compatibilidad; los nombres de dispositivos y direcciones no se exportan.");
     kernel_devices.optional_parsed("vendor_hwinfo","Identificación de componentes mediante interfaces del fabricante","jzhkhwinfo / hwinfo / proc hct",&vendor_info,vendor_hwinfo,"Solo atributos de identificación técnica conocidos; los nodos protegidos se identifican como no accesibles, sin intentar eludir permisos.");
+    let inventory_elapsed_ms=start.elapsed().as_millis() as u64;
+    progress("Auditoría de hardware: midiendo almacenamiento interno (E/S directa; hasta 3 minutos)".into());
+    let abi_primary=props.as_ref().ok().and_then(|v|parse_props(v).get("ro.product.cpu.abi").cloned());
+    let storage_benchmark=crate::storage_bench::run(path,serial,abi.as_deref().or(abi_primary.as_deref()),cancel);
+    for (kind,label) in [("seq_read","Lectura secuencial"),("seq_write","Escritura secuencial"),("rand_read","Lectura aleatoria 4 KiB"),("rand_write","Escritura aleatoria 4 KiB")]{
+        storage.field(&format!("benchmark_{kind}"),label,"WT-STORAGE-1.0 · E/S directa en /data/local/tmp",storage_benchmark.summary(kind),Some("Mediana de tres ensayos válidos; latencia media por operación. Consultar resultados individuales en la prueba de almacenamiento.".into()));
+    }
     let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media,kernel_devices];
     let requested_fields=sections.iter().map(|s|s.fields.len()).sum();
     let observed_fields=sections.iter().flat_map(|s|s.fields.iter()).filter(|f|f.value.is_some()).count();
-    TechnicalProfile{schema:PROFILE_SCHEMA,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
+    TechnicalProfile{schema:PROFILE_SCHEMA,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),inventory_elapsed_ms,storage_benchmark,sections}
 }
 
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn emmc_identification_uses_only_reported_descriptor(){
+        let v="WT_MMC\tmanfid\t0x000015\nWT_MMC\tname\tABC123\nWT_MMC\text_csd_rev\t8\nWT_MMC\tfwrev\t5.1\nWT_MMC\tserial\tSECRET";
+        assert!(emmc_fields(v,&["manfid"]).unwrap().contains("Samsung"));
+        assert!(emmc_fields(v,&["ext_csd_rev"]).unwrap().contains("eMMC 5.1"));
+        assert!(emmc_fields(v,&["name"]).unwrap().contains("ABC123"));
+        assert!(emmc_fields("WT_MMC\tfwrev\t5.1",&["ext_csd_rev"]).is_none());
+    }
     #[test]fn ufs_descriptor_versions_and_context(){
         let raw="WT_UFS\tspecification_version\t0x0310\nWT_UFS\tproduct_name\tKLUDG4UH\nWT_UFS\tserial_number\tPRIVATE";
         assert!(ufs_fields(raw,&["specification_version"]).unwrap().contains("UFS 3.1"));

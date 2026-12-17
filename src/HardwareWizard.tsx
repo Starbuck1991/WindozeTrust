@@ -1,8 +1,9 @@
+import { StorageBenchmarkResults, type StorageBenchmark } from "./StorageBenchmarkResults";
 import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {Smartphone,Camera,CheckCircle2,ArrowLeft,ArrowRight,Monitor, Ruler} from "lucide-react";
 type Field={id:string;value:string|null};
-type Profile={collected_at:string;observed_fields?:number;requested_fields?:number;sections:{fields:Field[]}[]};
+type Profile={collected_at:string;storage_benchmark?:StorageBenchmark;observed_fields?:number;requested_fields?:number;sections:{fields:Field[]}[]};
 type Kind="sensor"|"photo"|"video"|"eis";
 type Capture={width:number;height:number;format:string;fps:number|null;duration_seconds:number|null;source:string};
 type NominalSensor={model:string;manufacturer:string;mp:number;width:number|null;height:number|null;source:string};
@@ -183,9 +184,9 @@ export function cameraTimingLabel(value:HardwareVerification|null):string{
  if(t.attempts===0)return t.prior_unmeasured?"No medido en los intentos anteriores":"Sin pruebas ejecutadas";
  return formatHardwareDuration(t.active_elapsed_ms)+" · "+t.attempts+(t.attempts===1?" intento":" intentos")+(t.prior_unmeasured?" · medición parcial (intentos anteriores sin cronometraje)":"");
 }
-export function hardwareCollectionTimings(staticMs:number,verification:HardwareVerification|null){
+export function hardwareCollectionTimings(staticMs:number,verification:HardwareVerification|null,storageMs?:number){
  const t=verification?.camera_timing;
- return {static_collection_ms:staticMs,active_camera_ms:t&&(!t.prior_unmeasured||t.attempts>0)?t.active_elapsed_ms:null,active_camera_attempts:t?.attempts??null,active_camera_timing_partial:t?.prior_unmeasured??(verification!==null),active_camera_timing_status:!verification?"pending":!t?"not_measured":t.prior_unmeasured?"partial":"measured"};
+ return {static_collection_ms:staticMs,active_storage_ms:storageMs??null,active_camera_ms:t&&(!t.prior_unmeasured||t.attempts>0)?t.active_elapsed_ms:null,active_camera_attempts:t?.attempts??null,active_camera_timing_partial:t?.prior_unmeasured??(verification!==null),active_camera_timing_status:!verification?"pending":!t?"not_measured":t.prior_unmeasured?"partial":"measured"};
 }
 export function VerificationResults({value}:{value:HardwareVerification}){
  return <div className="hardware-results"><h3>Fase 2 · Verificación interactiva</h3><div className="observation"><span>Tiempo de pruebas activas de cámara<small>Incluye captura, vídeo, análisis y operaciones de cada intento; excluye los intervalos en pausa y las comprobaciones manuales.</small></span><strong>{cameraTimingLabel(value)}</strong></div><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
@@ -321,6 +322,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  return <section className="panel battery-wizard hardware-wizard guided-hardware">
    <div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2><button disabled={busy} onClick={()=>void close(false)}>Guardar y salir</button></div>
    <div className="guided-phase"><span><CheckCircle2 size={16}/> Fase 1 · Inventario recopilado</span><strong>Fase 2 · Verificación interactiva</strong></div>
+   {profile.storage_benchmark&&<StorageBenchmarkResults value={profile.storage_benchmark}/>}
    <div className="guided-progress"><span>{review?"Resumen final":task?"Cámaras · ejecución automática":"Verificación de pantalla"}</span><span>{resolved}/{total} completadas u omitidas</span></div><progress max={total} value={resolved}/><p className="muted">Plan reducido: {tasks.filter(t=>t.kind==="sensor").length} objetivos, {tasks.filter(t=>t.kind==="photo").length} fotografías, {tasks.filter(t=>t.kind==="video"||t.kind==="eis").length} grabaciones y 2 comprobaciones de pantalla. Se conserva el inventario completo sin probar todos sus modos.</p>
    {error&&<p className="battery-warning" role="alert">{error}</p>}
    {inventoryError&&<p className="muted">Cámara no verificada: {inventoryError}</p>}

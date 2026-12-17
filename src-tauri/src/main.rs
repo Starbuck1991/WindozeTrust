@@ -2,6 +2,7 @@
 mod adb;
 mod audit;
 mod technical_profile;
+mod storage_bench;
 mod hardware_catalog;
 mod battery_test;
 mod hardware_verification;

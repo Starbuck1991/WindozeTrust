@@ -34,6 +34,9 @@ jobs:
           }
           ./scripts/build-battery-helper.ps1
           if (-not (Test-Path ./src-tauri/battery-helper.apk)) { throw 'Missing battery helper APK' }
+      - name: Build native Android storage benchmark
+        shell: powershell
+        run: ./scripts/build-storage-bench.ps1
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
       - name: Generate application icons

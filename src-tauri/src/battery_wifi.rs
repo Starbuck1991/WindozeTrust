@@ -54,16 +54,17 @@ impl Drop for Server{
     }
 }
 fn serve(mut s:TcpStream,request:&str,payload:&[u8],sent:&AtomicU64,stop:&AtomicBool,last:&mut Option<Instant>)->std::io::Result<()>{
-    // Accepted sockets may inherit the listener's nonblocking mode on Windows.
-    // Use bounded blocking I/O, retrying transient backpressure until the deadline.
-    s.set_nonblocking(false)?;
-    s.set_read_timeout(Some(Duration::from_millis(500)))?;
-    s.set_write_timeout(Some(Duration::from_millis(500)))?;
+    // Nonblocking send reports the actual bytes accepted or WouldBlock. A
+    // Windows blocking send timeout can have transferred bytes before error;
+    // retrying such a write can duplicate part of the HTTP body.
+    s.set_nonblocking(true)?;
+    s.set_read_timeout(None)?;
+    s.set_write_timeout(None)?;
     let begun=Instant::now();let mut header=Vec::new();let mut buf=[0u8;1024];
     while header.len()<8192 && !stop.load(Ordering::Relaxed)&&begun.elapsed()<Duration::from_secs(2){
         let n=match s.read(&mut buf){
             Ok(n)=>n,
-            Err(e) if transient(&e)=>continue,
+            Err(e) if transient(&e)=>{thread::sleep(Duration::from_millis(2));continue;},
             Err(e)=>return Err(e),
         };if n==0{return Ok(());}
         header.extend_from_slice(&buf[..n]);if header.windows(4).any(|w|w==b"\r\n\r\n"){break;}
@@ -74,24 +75,34 @@ fn serve(mut s:TcpStream,request:&str,payload:&[u8],sent:&AtomicU64,stop:&Atomic
     if line!=format!("{request}0")&&line!=format!("{request}1"){return Ok(());}
     if last.is_some_and(|t|t.elapsed()<Duration::from_secs(7)){return Ok(());}
     *last=Some(Instant::now());
-    write!(s,"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BURST_BYTES}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n")?;
-    let mut remaining=BURST_BYTES;
+    let header=format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {BURST_BYTES}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
     let deadline=Instant::now()+Duration::from_secs(9);
-    while remaining>0&&!stop.load(Ordering::Relaxed)&&Instant::now()<deadline{
-        let n=match s.write(&payload[..remaining.min(payload.len() as u64) as usize]){
-            Ok(n)=>n,
-            Err(e) if transient(&e)=>continue,
-            Err(e)=>return Err(e),
-        };
-        if n==0{return Err(std::io::Error::new(std::io::ErrorKind::WriteZero,"segment socket closed"));}
-        remaining-=n as u64;sent.fetch_add(n as u64,Ordering::Relaxed);
+    send_exact(&mut s,header.as_bytes(),None,stop,deadline)?;
+    let mut remaining=BURST_BYTES;
+    while remaining>0{
+        let n=remaining.min(payload.len() as u64) as usize;
+        send_exact(&mut s,&payload[..n],Some(sent),stop,deadline)?;
+        remaining-=n as u64;
     }
-    if remaining>0&&!stop.load(Ordering::Relaxed){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"segment deadline exceeded"));}
+    s.shutdown(std::net::Shutdown::Write)?;
+    Ok(())
+}
+fn send_exact(s:&mut TcpStream,mut bytes:&[u8],sent:Option<&AtomicU64>,stop:&AtomicBool,deadline:Instant)->std::io::Result<()>{
+    while !bytes.is_empty(){
+        if stop.load(Ordering::Relaxed)||Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"segment deadline exceeded"));}
+        match s.write(bytes){
+            Ok(0)=>return Err(std::io::Error::new(std::io::ErrorKind::WriteZero,"segment socket closed")),
+            Ok(n)=>{bytes=&bytes[n..];if let Some(counter)=sent{counter.fetch_add(n as u64,Ordering::Relaxed);}},
+            Err(e) if transient(&e)=>thread::sleep(Duration::from_millis(2)),
+            Err(e)=>return Err(e),
+        }
+    }
     Ok(())
 }
 fn transient(e:&std::io::Error)->bool{
-    matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)
+    matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::Interrupted)
 }
+
 #[cfg(test)]
 mod tests{
     use super::*;
