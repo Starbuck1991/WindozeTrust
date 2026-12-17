@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
-import {Smartphone,Camera,Video,CheckCircle2,ArrowLeft,ArrowRight,Monitor, Ruler} from "lucide-react";
+import {Smartphone,Camera,CheckCircle2,ArrowLeft,ArrowRight,Monitor, Ruler} from "lucide-react";
 type Field={id:string;value:string|null};
 type Profile={collected_at:string;observed_fields?:number;requested_fields?:number;sections:{fields:Field[]}[]};
 type Kind="sensor"|"photo"|"video"|"eis";
@@ -143,6 +143,8 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  const [entries,setEntries]=useState<Entry[]>(restored);
  const [index,setIndex]=useState(firstPending>=0?firstPending:initialPanel==="pending"?tasks.length:initialDiagonal==="pending"?tasks.length+1:tasks.length+2);
  const [busy,setBusy]=useState(false),[error,setError]=useState(""),[retrying,setRetrying]=useState(false),[installed,setInstalled]=useState(initiallyInstalled);
+ const [running,setRunning]=useState(false),[skipping,setSkipping]=useState(false),[pausing,setPausing]=useState(false);
+ const runningRef=useRef(false),pauseRef=useRef(false),activeOp=useRef<{id:string;skip:boolean}|null>(null),counter=useRef(0);
  const [pattern,setPattern]=useState(false),[panel,setPanel]=useState(initialPrevious?.panel.observation??"No comprobado"),[panelStatus,setPanelStatus]=useState<ResolutionStatus>(initialPanel);
  const [mm,setMm]=useState(initialPrevious?.diagonal?.mm.toString()??""),[unit,setUnit]=useState("mm"),[diagonalStatus,setDiagonalStatus]=useState<ResolutionStatus>(initialDiagonal);
  const [confirmedDiagonal,setConfirmedDiagonal]=useState<HardwareVerification["diagonal"]>(initialPrevious?.diagonal??null);
@@ -168,38 +170,68 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  function next(){void move(index+1);}
  async function close(complete:boolean){setBusy(true);try{if(await removePattern()&&await stopCamera())onClose(result(complete||!!initialPrevious?.complete));else setBusy(false);}catch(e){setError(String(e));setBusy(false);}}
  function saveEntry(e:Entry){setEntries(old=>[...old.filter(x=>!sameTask(x,e)),e]);setRetrying(false);}
- async function launch(){
-   if(!task)return;setBusy(true);setError("");
+ function afterCameras(){return panelStatus==="pending"?tasks.length:diagonalStatus==="pending"?tasks.length+1:tasks.length+2;}
+ async function runSequence(repeat?:number){
+   if(runningRef.current)return;
+   runningRef.current=true;pauseRef.current=false;setPausing(false);setRunning(true);setBusy(true);setError("");setRetrying(false);
+   let working=[...entries];
+   const todo=repeat===undefined?tasks.map((t,i)=>({t,i})).filter(({t})=>!working.some(e=>sameTask(e,t))):[{t:tasks[repeat],i:repeat}];
+   function commit(e:Entry){working=[...working.filter(x=>!sameTask(x,e)),e];setEntries([...working]);}
    try{
-     if(!installed){await invoke("hardware_camera_inventory",{adbPath,serial});setInstalled(true);}
-     const r=await invoke<CameraResult>("hardware_camera_test",{adbPath,serial,request:task.request});
-     if(!r.available||!r.evidence){saveEntry({kind:task.kind,camera:task.camera,mode:task.mode,status:"partial",comparison:[r.detail]});return;}
-     const ev=r.evidence,comparison=compare(ev,profile,task.kind,task.mode);
-     const physicalMismatch=!!task.request.physical&&!r.physical_ids.includes(task.request.physical);
-     const modeMismatch=comparison.some(c=>c.startsWith("La resolución del archivo no coincide")||c.startsWith("FPS medios diferentes"));
-     const direct=task.kind==="sensor"?r.frames>0&&!physicalMismatch:ev.captures.some(c=>c.source.startsWith("Archivo:"));
-     if(task.kind==="eis")comparison.push(r.eis_mode===1?"Camera2 confirma EIS ON en CaptureResult. No mide la eficacia.":"El resultado de captura no confirma EIS ON.");
-     saveEntry({kind:task.kind,camera:task.camera,mode:task.mode,status:direct&&!modeMismatch&&(task.kind!=="eis"||r.eis_mode===1)?"observed":"partial",evidence:ev,comparison});
-   }catch(e){setError(String(e));}finally{setBusy(false);}
+     if(todo.length&&!installed){await invoke("hardware_camera_inventory",{adbPath,serial});setInstalled(true);}
+     for(const {t,i} of todo){
+       if(pauseRef.current)break;
+       position(i);
+       const op={id:Date.now().toString(36)+"-"+(++counter.current),skip:false};activeOp.current=op;
+       const base={kind:t.kind,camera:t.camera,mode:t.mode};
+       try{
+         const r=await invoke<CameraResult>("hardware_camera_test",{adbPath,serial,request:t.request,operationId:op.id});
+         if(op.skip){commit({...base,status:"skipped",skip_reason:"Prueba saltada por el usuario."});continue;}
+         if(!r.available||!r.evidence){commit({...base,status:"partial",comparison:[r.detail]});continue;}
+         const ev=r.evidence,comparison=compare(ev,profile,t.kind,t.mode);
+         const physicalMismatch=!!t.request.physical&&!r.physical_ids.includes(t.request.physical);
+         const modeMismatch=comparison.some(c=>c.startsWith("La resolución del archivo no coincide")||c.startsWith("FPS medios diferentes"));
+         const direct=t.kind==="sensor"?r.frames>0&&!physicalMismatch:ev.captures.some(c=>c.source.startsWith("Archivo:"));
+         if(t.kind==="eis")comparison.push(r.eis_mode===1?"Camera2 confirma EIS ON en CaptureResult. No mide la eficacia.":"El resultado de captura no confirma EIS ON.");
+         commit({...base,status:direct&&!modeMismatch&&(t.kind!=="eis"||r.eis_mode===1)?"observed":"partial",evidence:ev,comparison});
+       }catch(e){
+         if(op.skip)commit({...base,status:"skipped",skip_reason:"Prueba saltada por el usuario."});
+         else{setError("Secuencia pausada: "+String(e));return;}
+       }finally{activeOp.current=null;setSkipping(false);}
+       // Allow the browser to paint progress and persist the checkpoint between tests.
+       await new Promise<void>(resolve=>window.setTimeout(resolve,0));
+     }
+     const nextPending=tasks.findIndex(t=>!working.some(e=>sameTask(e,t)));
+     if(repeat!==undefined){position(repeat);return;}
+     if(nextPending>=0){position(nextPending);}
+     else if(await stopCamera()){position(afterCameras());}
+   }catch(e){setError("Secuencia pausada: "+String(e));}
+   finally{activeOp.current=null;runningRef.current=false;setSkipping(false);setPausing(false);setRunning(false);setBusy(false);}
  }
- function skipCamera(){if(!task)return;if(!entry||retrying)saveEntry({kind:task.kind,camera:task.camera,mode:task.mode,status:"skipped",skip_reason:"Prueba saltada por el usuario."});next();}
+ function skipCamera(){
+   if(runningRef.current){const op=activeOp.current;if(!op||op.skip)return;op.skip=true;setSkipping(true);void invoke("hardware_camera_cancel",{serial,operationId:op.id}).catch(()=>{/* The current result will still be discarded. */});return;}
+   if(!task)return;
+   if(!entry||retrying)saveEntry({kind:task.kind,camera:task.camera,mode:task.mode,status:"skipped",skip_reason:"Prueba saltada por el usuario."});
+   const i=tasks.findIndex(t=>!sameTask(t,task)&&!entries.some(e=>sameTask(e,t)));
+   void move(i>=0?i:afterCameras());
+ }
+ function pauseSequence(){pauseRef.current=true;setPausing(true);}
  async function showPattern(){setBusy(true);setError("");try{if(!await stopCamera())return;await invoke("hardware_pattern_start",{adbPath,serial});setPattern(true);}catch(e){setError(String(e));}finally{setBusy(false);}}
- async function finishPanel(skip=false){setBusy(true);try{if(await removePattern()&&await stopCamera()){setPanel(skip?"No comprobado":panelChoice);setPanelStatus(skip?"skipped":"observed");position(index+1);}}finally{setBusy(false);}}
+ async function finishPanel(skip=false){setBusy(true);try{if(await removePattern()&&await stopCamera()){setPanel(skip?"No comprobado":panelChoice);setPanelStatus(skip?"skipped":"observed");position(diagonalStatus==="pending"?tasks.length+1:tasks.length+2);}}finally{setBusy(false);}}
  function finishDiagonal(skip=false){if(!skip&&!diag)return;setDiagonalStatus(skip?"skipped":"observed");setConfirmedDiagonal(skip?null:diag);if(skip)setMm("");position(index+1);}
  const kindTitle=task?({sensor:"Identificar sensor activo",photo:"Comprobar resolución fotográfica máxima",video:"Comprobar modo habitual de vídeo",eis:"Comprobar vídeo y estabilización electrónica"} as const)[task.kind]:"";
- const hasResult=!!entry&&!retrying;
  return <section className="panel battery-wizard hardware-wizard guided-hardware">
    <div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2><button disabled={busy} onClick={()=>void close(false)}>Guardar y salir</button></div>
    <div className="guided-phase"><span><CheckCircle2 size={16}/> Fase 1 · Inventario recopilado</span><strong>Fase 2 · Verificación interactiva</strong></div>
-   <div className="guided-progress"><span>{review?"Resumen final":"Prueba "+(index+1)+" de "+total}</span><span>{resolved}/{total} completadas u omitidas</span></div><progress max={total} value={resolved}/><p className="muted">Plan reducido: {tasks.filter(t=>t.kind==="sensor").length} objetivos, {tasks.filter(t=>t.kind==="photo").length} fotografías, {tasks.filter(t=>t.kind==="video"||t.kind==="eis").length} grabaciones y 2 comprobaciones de pantalla. Se conserva el inventario completo sin probar todos sus modos.</p>
+   <div className="guided-progress"><span>{review?"Resumen final":task?"Cámaras · ejecución automática":"Verificación de pantalla"}</span><span>{resolved}/{total} completadas u omitidas</span></div><progress max={total} value={resolved}/><p className="muted">Plan reducido: {tasks.filter(t=>t.kind==="sensor").length} objetivos, {tasks.filter(t=>t.kind==="photo").length} fotografías, {tasks.filter(t=>t.kind==="video"||t.kind==="eis").length} grabaciones y 2 comprobaciones de pantalla. Se conserva el inventario completo sin probar todos sus modos.</p>
    {error&&<p className="battery-warning" role="alert">{error}</p>}
    {inventoryError&&<p className="muted">Cámara no verificada: {inventoryError}</p>}
-   {task&&<article className="guided-card"><div className="guided-heading">{task.kind==="video"||task.kind==="eis"?<Video size={28}/>:<Camera size={28}/>}<div><h3>{kindTitle}</h3><p>{task.camera} · {userMode(task)}</p></div></div>
-     {hasResult&&entry?<div role="status" className="guided-result"><h4>{entry.status==="observed"?"Evidencia recogida":entry.status==="partial"?"Resultado parcial":"Prueba omitida"}</h4><p>{evidenceSummary(entry)}</p>{entry.evidence?.captures.map((c,i)=><p key={i}><strong>{c.width} × {c.height}{c.fps!=null?" · "+c.fps.toFixed(2)+" FPS":""}</strong> · {c.source}</p>)}{entry.evidence?.notes.map((n,i)=><p className="muted" key={i}>{n}</p>)}{entry.comparison?.map((n,i)=><p key={i}>{n}</p>)}{entry.evidence?.runtime&&<details><summary>Registros del controlador</summary><pre>{entry.evidence.runtime}</pre></details>}<div className="guided-actions"><button className="primary" disabled={busy} onClick={next}>Continuar <ArrowRight size={17}/></button><button disabled={busy} onClick={()=>{setRetrying(true);setError("");}}>Repetir prueba</button></div></div>:<>
-       <p>WindozeTrust seleccionará automáticamente {task.request.physical?"el sensor físico "+task.request.physical+" a través de la cámara lógica "+task.request.logical:"la cámara Camera2 "+task.request.logical}. No tienes que identificar el objetivo ni tocar los ajustes del móvil.</p>
-       <p>{task.kind==="sensor"?"Mantén el teléfono desbloqueado. El auxiliar abrirá el objetivo y comprobará los fotogramas.":task.kind==="photo"?"Apunta el teléfono a una escena no privada. Se tomará y analizará una fotografía temporal automáticamente.":"Apunta el teléfono a una escena no privada. Se grabarán unos cuatro segundos sin sonido y se analizará el archivo automáticamente."}</p>
-       <button className="primary" disabled={busy} onClick={()=>void launch()}>{busy?"Ejecutando prueba Camera2…":"Iniciar prueba"} <ArrowRight size={17}/></button>
+   {task&&<article className="guided-card"><div className="guided-heading"><Camera size={28}/><div><h3>{running?"Pruebas automáticas de cámara en curso":"Comprobación automática de cámaras"}</h3><p>{tasks.length-pending.length} de {tasks.length} pruebas resueltas · {pending.length} pendientes</p></div></div>
+     {running?<><p role="status"><strong>{kindTitle}</strong> · {task.camera} · {userMode(task)}</p><p>Mantén el teléfono desbloqueado. Las pruebas se ejecutan una tras otra sin que tengas que pulsar ningún botón.</p><div className="guided-actions"><button disabled={skipping} onClick={skipCamera}>{skipping?"Saltando…":"Saltar prueba actual"}</button><button disabled={pausing} onClick={pauseSequence}>{pausing?"Pausando al terminar…":"Pausar al terminar esta prueba"}</button></div></>:<>
+       {pending.length>0?<><p>El auxiliar seleccionará los objetivos, hará las fotografías y grabará los vídeos previstos. No necesitas tocar el móvil ni cambiar de cámara.</p><p>Mantén el teléfono desbloqueado y procura que ambas cámaras apunten a escenas no privadas. Se crearán archivos temporales sin sonido para las pruebas de vídeo.</p></>:<p>Todas las pruebas de cámara están resueltas. Revisa los resultados o pasa a la comprobación física de pantalla.</p>}
+       <div className="guided-actions"><button className="primary" disabled={busy} onClick={()=>void runSequence()}>{pending.length?(pending.length===tasks.length?"Iniciar ":"Reanudar ")+pending.length+" pruebas automáticas":"Pasar a la verificación de pantalla"} <ArrowRight size={17}/></button>{entry&&<button disabled={busy} onClick={()=>void runSequence(index)}>Repetir prueba seleccionada</button>}</div>
      </>}
+     {entries.length>0&&<details><summary>Resultados de cámara ({entries.length})</summary>{entries.map((e,i)=><details className="check-result" key={i}><summary>{names[e.kind]} · {e.camera} · {e.mode} · {e.status==="observed"?"Verificada":e.status==="partial"?"Parcial":"Omitida"}</summary><p>{evidenceSummary(e)}</p>{e.comparison?.map((n,j)=><p key={j}>{n}</p>)}{e.evidence?.notes.map((n,j)=><p key={j}>{n}</p>)}</details>)}</details>}
    </article>}
    {panelStep&&<article className="guided-card"><div className="guided-heading"><Monitor size={28}/><div><h3>Comprobar la tecnología de pantalla</h3><p>Patrón negro y un pequeño cuadrado blanco</p></div></div>
      {panelStatus!=="pending"&&!pattern&&!retrying?<><p>Resultado anterior: {panelStatus==="skipped"?"Omitida":panel}</p><div className="guided-actions"><button className="primary" disabled={busy} onClick={next}>Continuar <ArrowRight size={17}/></button><button disabled={busy} onClick={()=>{setRetrying(true);setPanelChoice("No comprobado");}}>Repetir prueba</button></div></>:<>
@@ -215,6 +247,6 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
      </>}
    </article>}
    {review&&<article className="guided-card"><h3>Resultados de la auditoría</h3><VerificationResults value={result(true)}/>{resolved<total?<button className="primary" onClick={()=>{const i=tasks.findIndex(t=>!entries.some(e=>sameTask(e,t)));position(i>=0?i:panelStatus==="pending"?tasks.length:tasks.length+1);}}>Ir a la siguiente prueba pendiente</button>:<button className="primary" disabled={busy} onClick={()=>void close(true)}><CheckCircle2 size={17}/> Finalizar y guardar auditoría</button>}</article>}
-   <div className="guided-navigation"><button disabled={busy||index===0} onClick={()=>void move(index-1)}><ArrowLeft size={17}/> Anterior</button>{!review&&<button disabled={busy} onClick={()=>task?skipCamera():panelStep?void finishPanel(true):finishDiagonal(true)}>Saltar prueba <ArrowRight size={17}/></button>}</div>
+   <div className="guided-navigation"><button disabled={busy||index===0} onClick={()=>void move(index-1)}><ArrowLeft size={17}/> Anterior</button>{!review&&!running&&<button disabled={busy} onClick={()=>task?skipCamera():panelStep?void finishPanel(true):finishDiagonal(true)}>Saltar prueba <ArrowRight size={17}/></button>}</div>
  </section>;
 }

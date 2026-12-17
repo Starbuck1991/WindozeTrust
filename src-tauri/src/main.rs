@@ -211,6 +211,10 @@ async fn hardware_step_finish(adb_path:String,serial:String,baseline:hardware_ve
 }
 #[derive(Default)]
 struct CameraOwner(Mutex<Option<(String,String)>>);
+#[derive(Default)]
+struct CameraRun(Mutex<Option<(String,String,Arc<AtomicBool>)>>);
+struct CameraRunGuard(tauri::AppHandle,String);
+impl Drop for CameraRunGuard{fn drop(&mut self){let state=self.0.state::<CameraRun>();if let Ok(mut running)=state.0.lock(){if running.as_ref().is_some_and(|(_,id,_)|id==&self.1){*running=None;}};}}
 #[tauri::command]
 async fn hardware_camera_inventory(app:tauri::AppHandle,adb_path:String,serial:String)->Result<Vec<hardware_verification::CameraInfo>,String>{
     tauri::async_runtime::spawn_blocking(move||{
@@ -222,12 +226,22 @@ async fn hardware_camera_inventory(app:tauri::AppHandle,adb_path:String,serial:S
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn hardware_camera_test(app:tauri::AppHandle,adb_path:String,serial:String,request:hardware_verification::CameraRequest)->Result<hardware_verification::CameraTestResult,String>{
+async fn hardware_camera_test(app:tauri::AppHandle,adb_path:String,serial:String,operation_id:String,request:hardware_verification::CameraRequest)->Result<hardware_verification::CameraTestResult,String>{
+    if operation_id.is_empty()||operation_id.len()>128{return Err("Identificador de prueba inválido.".into());}
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<CameraRun>();let mut running=state.0.lock().map_err(|_|"Estado de prueba inválido")?;if running.is_some(){return Err("Ya hay una prueba de cámara activa.".into());}*running=Some((serial.clone(),operation_id.clone(),cancel.clone()));}
+    let guard=CameraRunGuard(app.clone(),operation_id);
     tauri::async_runtime::spawn_blocking(move||{
+        let _guard=guard;
         let state=app.state::<CameraOwner>();let owner=state.0.lock().map_err(|_|"Estado del auxiliar inválido")?;
         if !owner.as_ref().is_some_and(|(p,s)|p==&adb_path&&s==&serial){return Err("El auxiliar no pertenece al terminal seleccionado.".into());}
-        hardware_verification::camera_test(&adb_path,&serial,&request)
+        hardware_verification::camera_test(&adb_path,&serial,&request,&cancel)
     }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+fn hardware_camera_cancel(app:tauri::AppHandle,serial:String,operation_id:String)->Result<bool,String>{
+    let state=app.state::<CameraRun>();let running=state.0.lock().map_err(|_|"Estado de prueba inválido")?;
+    if let Some((s,id,cancel))=running.as_ref(){if s==&serial&&id==&operation_id{cancel.store(true,Ordering::Relaxed);return Ok(true);}}Ok(false)
 }
 #[tauri::command]
 async fn hardware_camera_stop(app:tauri::AppHandle)->Result<(),String>{
@@ -262,8 +276,9 @@ fn main() {
         .manage(BatteryActive::default())
         .manage(PatternOwner::default())
         .manage(CameraOwner::default())
+        .manage(CameraRun::default())
         .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}else if window.state::<PatternOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true)||window.state::<CameraOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true){api.prevent_close();let _=window.emit("hardware-pattern-close-blocked",());}}})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }

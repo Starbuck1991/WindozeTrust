@@ -1,7 +1,7 @@
 //! Interactive hardware verification. Only new captures are read; nothing is deleted from the media library.
 use crate::{adb,technical_profile};
 use serde::{Deserialize,Serialize};
-use std::{collections::BTreeSet,io::Read,process::{Command,Stdio},time::{Duration,Instant},thread};
+use std::{collections::BTreeSet,io::Read,process::{Command,Stdio},time::{Duration,Instant},thread,sync::atomic::{AtomicBool,Ordering}};
 use regex::Regex;
 const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
 const PKG:&str="org.windozetrust.batterytest";
@@ -161,7 +161,9 @@ pub fn camera_grant(path:&str,serial:&str)->Result<(),String>{
     let out=shell(path,serial,&format!("pm grant {PKG} android.permission.CAMERA"))?;
     if out.contains("Exception")||out.contains("Error"){return Err("Android no concedió el permiso de cámara al auxiliar.".into());}Ok(())
 }
-fn helper_request(path:&str,serial:&str,request:Option<&CameraRequest>)->Result<serde_json::Value,String>{
+fn helper_request(path:&str,serial:&str,request:Option<&CameraRequest>,cancel:Option<&AtomicBool>)->Result<serde_json::Value,String>{
+    let cancelled=||cancel.is_some_and(|c|c.load(Ordering::Relaxed));
+    if cancelled(){return Err("Prueba saltada".into());}
     let temp=tempfile::tempdir().map_err(|e|e.to_string())?;
     let token=format!("wt{}{}",chrono::Utc::now().timestamp_millis(),temp.path().file_name().and_then(|v|v.to_str()).unwrap_or("probe").replace('.',""));
     if token.len()>80||!token.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'){return Err("Identificador de prueba inválido.".into());}
@@ -174,10 +176,12 @@ fn helper_request(path:&str,serial:&str,request:Option<&CameraRequest>)->Result<
         if !r.physical.is_empty(){command.push_str(&format!(" --es wt_physical {}",r.physical));}
     }
     shell(path,serial,&format!("am force-stop {PKG}"))?;
+    if cancelled(){return Err("Prueba saltada".into());}
     let launch=shell(path,serial,&command)?;
     if launch.contains("Error")||launch.contains("Exception"){return Err("No se pudo iniciar el auxiliar Camera2.".into());}
     let began=Instant::now();
     loop{
+        if cancelled(){let _=shell(path,serial,&format!("am force-stop {PKG}"));let _=shell(path,serial,&format!("run-as {PKG} rm -f files/{token}.json files/{token}.tmp cache/wt-{token}.mp4"));return Err("Prueba saltada".into());}
         let poll=format!("run-as {PKG} cat files/{token}.json");
         if let Ok(raw)=shell(path,serial,&poll){
             if let Ok(value)=serde_json::from_str::<serde_json::Value>(&raw){
@@ -191,13 +195,13 @@ fn helper_request(path:&str,serial:&str,request:Option<&CameraRequest>)->Result<
     }
 }
 pub fn camera_inventory(path:&str,serial:&str)->Result<Vec<CameraInfo>,String>{
-    let raw=helper_request(path,serial,None)?;
+    let raw=helper_request(path,serial,None,None)?;
     if raw["status"]!="ok"{return Err(raw["detail"].as_str().unwrap_or("No se pudo inventariar Camera2").to_owned());}
     serde_json::from_value(raw["cameras"].clone()).map_err(|e|format!("Inventario Camera2 inválido: {e}"))
 }
-pub fn camera_test(path:&str,serial:&str,request:&CameraRequest)->Result<CameraTestResult,String>{
+pub fn camera_test(path:&str,serial:&str,request:&CameraRequest,cancel:&AtomicBool)->Result<CameraTestResult,String>{
     let start=shell(path,serial,"date +%s")?.trim().parse::<i64>().map_err(|_|"No se pudo obtener la hora del teléfono")?;
-    let raw=helper_request(path,serial,Some(request))?;
+    let raw=helper_request(path,serial,Some(request),Some(cancel))?;
     if raw["status"]!="ok"{return Ok(CameraTestResult{available:false,detail:raw["detail"].as_str().unwrap_or("El HAL no permitió la prueba").to_owned(),evidence:None,frames:0,eis_mode:None,physical_ids:vec![]});}
     if raw["logical"].as_str()!=Some(request.logical.as_str())||raw["physical"].as_str()!=Some(request.physical.as_str()){return Err("El resultado no corresponde a la cámara solicitada.".into());}
     let frames=raw["frames"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;

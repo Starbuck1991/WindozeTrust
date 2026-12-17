@@ -164,9 +164,13 @@ export default function App() {
     return()=>{disposed=true};
   },[selected,adbPath,detecting,selectedAuthorized]);
   async function reloadHistory(){try{const h=await fetchHistory();applyHistory(h,false);return h;}catch(e){setStorageError(String(e));return null;}}
+  const verificationQueue=useRef<Promise<void>>(Promise.resolve());
   async function saveVerification(result:HardwareVerification,token:string|null|undefined){
     if(!token){setStorageError("Verificación conservada en memoria; no hay una identidad persistente disponible.");return;}
-    try{await invoke("save_hardware_verification",{...historyArgs,token,verification:result});}catch(e){setStorageError(String(e));throw e;}
+    const args={...historyArgs,token,verification:result};
+    const write=verificationQueue.current.catch(()=>{}).then(()=>invoke<void>("save_hardware_verification",args));
+    verificationQueue.current=write;
+    try{await write;}catch(e){setStorageError(String(e));throw e;}
   }
   async function finishHardware(result:HardwareVerification){
     setVerification(result);
