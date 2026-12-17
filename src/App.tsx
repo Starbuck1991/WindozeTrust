@@ -22,7 +22,7 @@ type Destination = {uid:number|null;host_evidence:string[];package:string;scope:
 type Analysis = {engine_times_ms:Record<string,number>;cancelled:boolean;cache_hits:number;transfers_reused:number;packages:PackageResult[];engines:EngineResult[];network:{status:string;detail:string;destinations:Destination[]};unprocessed:number;elapsed_seconds:number};
 type AppExposure = {package:string;scope:string;granted:string[];privileged:boolean|null;app_id:number|null;fixed_runtime:string[];behavior:string[];trackers:string[];code_complete:boolean;trackers_complete:boolean;code_coverage?:number;trackers_coverage?:number;special_access:string[];permissions_observed?:boolean;control?:"uninstallable"|"disableable"|"integrated"|"unknown";control_reason?:string;launcher_visible?:boolean|null;enabled_state?:number|null};
 type AppRecommendation = {package:string;action:"uninstall"|"disable"|"review";reasons:string[];relevance:number;control_reason:string};
-type TechnicalField = {id:string;label:string;source:string;value:string|null;status:"observed"|"unavailable";note?:string};
+type TechnicalField = {id:string;label:string;source:string;value:string|null;status:"observed"|"derived"|"unsupported"|"unavailable";note?:string};
 type TechnicalProfile = {schema:number;collected_at:string;elapsed_ms:number;observed_fields:number;requested_fields:number;cancelled:boolean;sections:{id:string;title:string;fields:TechnicalField[]}[]};
 type Report = { technical_profile?:TechnicalProfile;app_recommendations?:AppRecommendation[];application_exposure:AppExposure[];historical?:boolean;blocker:Blocker|null;partial_mode:boolean; analysis:Analysis; checks: Check[]; security: DomainAssessment; privacy: DomainAssessment; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[] };
 const groups = [
@@ -77,6 +77,7 @@ function AppRecommendations({items}:{items:AppRecommendation[]}){
     {review.length>0&&<details><summary>Otras aplicaciones que conviene revisar ({review.length})</summary><p className="muted">Componentes protegidos, en uso o sin control suficientemente determinado. No se recomienda eliminarlos.</p>{review.map(renderItem)}</details>}
   </section>;
 }
+const technicalStatusLabels={observed:"Detectado",derived:"Deducido",unsupported:"No compatible",unavailable:"No disponible"} as const;
 function TechnicalSheet({profile,onExport,exporting,message,standalone}:{profile:TechnicalProfile;onExport:()=>void;exporting:boolean;message:string;standalone:boolean}){
   return <section className="panel" aria-label="Ficha técnica del dispositivo">
     <div className="section-title"><h2><Smartphone size={17}/> Ficha técnica del dispositivo</h2><button disabled={exporting} onClick={onExport} title="Exportar solo la ficha técnica como JSON"><FileJson size={15}/> JSON ficha</button></div>
@@ -84,7 +85,7 @@ function TechnicalSheet({profile,onExport,exporting,message,standalone}:{profile
     <p className="muted">Datos declarados por Android y sus controladores; no son mediciones certificadas de hardware. Los campos sin acceso se muestran como no disponibles. No afecta al índice de riesgo.</p>
     {message&&<p role="status">{message}</p>}
     {profile.sections.map(section=><details className="check-result" key={section.id}><summary><strong>{section.title}</strong><span className="check-status">{section.fields.filter(f=>f.value!==null).length}/{section.fields.length}</span></summary>
-      {section.fields.map(f=>f.value?.includes("\n")||((f.value?.length??0)>160)?<details className="check-result" key={f.id}><summary>{f.label}<span className="check-status">Disponible</span></summary><p className="muted">{f.source}{f.note?" · "+f.note:""}</p><pre>{f.value}</pre></details>:<div className="observation" key={f.id}><span>{f.label}<small>{f.source}{f.note?" · "+f.note:""}</small></span><strong>{f.value??"No disponible"}</strong></div>)}
+      {section.fields.map(f=>f.value?.includes("\n")||((f.value?.length??0)>160)?<details className="check-result" key={f.id}><summary>{f.label}<span className="check-status">{technicalStatusLabels[f.status]??"Disponible"}</span></summary><p className="muted">{f.source}{f.note?" · "+f.note:""}</p><pre>{f.value}</pre></details>:<div className="observation" key={f.id}><span>{f.label}<small>{f.source}{f.note?" · "+f.note:""}</small></span><strong>{f.value??technicalStatusLabels[f.status]}{f.value!==null&&f.status==="derived"&&<small> · Deducido</small>}</strong></div>)}
     </details>)}
   </section>;
 }

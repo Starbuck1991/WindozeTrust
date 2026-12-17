@@ -53,6 +53,24 @@ impl TechnicalSection{
             else if !note.is_empty(){Some(note.into())}else{None};
         self.field(id,label,source,value,message);
     }
+    fn optional_parsed(&mut self,id:&str,label:&str,source:&str,raw:&Output,parse:impl FnOnce(&str)->Option<String>,note:&str){
+        if let Some(value)=raw.as_ref().ok().and_then(|v|parse(v)){
+            self.field(id,label,source,Some(value),Some(note.into()));
+        }
+    }
+    fn alternative(&mut self,props:&Output,id:&str,label:&str,keys:&[&str]){
+        let values=props.as_ref().ok().map(|s|parse_props(s)).unwrap_or_default();
+        let found=keys.iter().filter_map(|k|values.get(*k).map(|v|(*k,v))).collect::<Vec<_>>();
+        let source=if found.is_empty(){format!("getprop: {}",keys.join(", "))}else{format!("getprop: {}",found.iter().map(|(k,_)|*k).collect::<Vec<_>>().join(", "))};
+        let unique=found.iter().map(|(_,v)|v.as_str()).collect::<BTreeSet<_>>();
+        let value=if unique.len()==1{unique.iter().next().map(|v|v.to_string())}else{lines_text(found.iter().map(|(k,v)|format!("{k}: {v}")))};
+        let note=if value.is_none(){Some("Ninguna de las propiedades alternativas contiene un valor publicado.".into())}else if unique.len()>1{Some("Las fuentes declaran valores distintos; se conservan ambos.".into())}else{None};
+        self.field(id,label,&source,value,note);
+    }
+    fn derived(&mut self,id:&str,label:&str,source:&str,value:Option<String>,note:&str){
+        self.field(id,label,source,value,Some(note.into()));
+        if let Some(f)=self.fields.last_mut(){if f.value.is_some(){f.status="derived";}}
+    }
     fn properties(&mut self,props:&Output,keys:&[(&str,&str)]){
         let parsed=props.as_ref().ok().map(|s|parse_props(s)).unwrap_or_default();
         for &(key,label) in keys{
@@ -79,6 +97,37 @@ fn selected_colon(raw:&str,keys:&[&str])->Option<String>{
         let (k,v)=line.trim().split_once(':')?;
         keys.contains(&k.trim()).then(||format!("{}: {}",k.trim(),v.trim()))
     }))
+}
+// Vendor property discovery complements explicit fields. Only technical
+// namespaces, tightly filtered keys/values, never full getprop in the report.
+fn vendor_hardware(raw:&str,terms:&[&str])->Option<String>{
+    let numeric=Regex::new(r"^-?\d{1,9}(?:\.\d{1,4})?$").ok()?;
+    let model=Regex::new(r"^(?i:[a-z][a-z0-9._-]{0,40})$").ok()?;
+    lines_text(parse_props(raw).into_iter().filter_map(|(k,v)|{
+        if !["ro.","persist.vendor.","vendor."].iter().any(|p|k.starts_with(p)){return None;}
+        let lower=k.to_ascii_lowercase();
+        if ["serial","imei","imsi","iccid","uuid","macaddr","mac_address","ssid","bssid","account","fingerprint","build.display","release_or_preview","password","secret","token","key","path","deviceid","device_id","address","hostname","subscriber"].iter().any(|p|lower.contains(p)){return None;}
+        let parts=lower.split(|c:char|!c.is_ascii_alphanumeric()).collect::<Vec<_>>();
+        if !terms.iter().any(|term|parts.contains(term)){return None;}
+        let is_model=["model","name","sensor","panel","lcm","chip","platform","type","vendor","manufacturer","driver"].iter().any(|t|parts.contains(t));
+        if !(numeric.is_match(&v)||["true","false","yes","no"].contains(&v.as_str())||(is_model&&model.is_match(&v))){return None;}
+        Some(format!("{k}: {v}"))
+    }))
+}
+fn tiny_display(raw:&str)->Option<String>{
+    let p=parse_props(raw);
+    let read=|key:&str|p.get(key)?.parse::<u32>().ok().filter(|n|(1..=20000).contains(n));
+    let mut out=vec![];
+    if let (Some(w),Some(h))=(read("ro.tinylcd_main_screen_width"),read("ro.tinylcd_main_screen_height")){
+        out.push(format!("Pantalla principal declarada: {w} × {h} píxeles"));
+    }
+    if let (Some(w),Some(h))=(read("ro.tinylcd_width"),read("ro.tinylcd_height")){
+        out.push(format!("Pantalla auxiliar declarada: {w} × {h} píxeles"));
+    }
+    if let Some(v)=p.get("ro.tinylcd_support").filter(|v|v.as_str()=="1"||v.as_str()=="0"){
+        out.push(format!("Soporte de pantalla auxiliar declarado: {}",if v=="1"{"sí"}else{"no"}));
+    }
+    lines_text(out)
 }
 fn cpu_info(raw:&str)->Option<String>{
     let allowed=["processor","Processor","Hardware","model name","BogoMIPS","Features","CPU implementer","CPU architecture","CPU variant","CPU part","CPU revision","Revision"];
@@ -110,10 +159,10 @@ done
 for c in /sys/devices/system/cpu/cpu[0-9]*; do
   for x in cpu_capacity topology/core_id topology/physical_package_id cpufreq/cpuinfo_max_freq; do emit "$c/$x"; done
 done
-for c in /sys/class/kgsl/kgsl-3d0 /sys/class/devfreq/*gpu* /sys/class/devfreq/*mali*; do
+for c in /sys/class/kgsl/kgsl-3d0 /sys/class/devfreq/*gpu* /sys/class/devfreq/*mali* /sys/devices/platform/*mali*/devfreq/* /sys/devices/platform/*gpu*/devfreq/*; do
   for x in gpu_model gpuclk max_gpuclk available_frequencies min_freq max_freq cur_freq governor; do emit "$c/$x"; done
 done
-for b in /sys/block/mmcblk[0-9] /sys/block/sd[a-z] /sys/block/nvme[0-9]n[0-9] /sys/block/zram[0-9]*; do
+for b in /sys/block/mmcblk[0-9] /sys/block/sd[a-z] /sys/block/nvme[0-9]n[0-9] /sys/block/zram[0-9]* /sys/class/block/zram[0-9]*; do
   for x in size removable ro queue/logical_block_size queue/physical_block_size queue/rotational queue/discard_max_bytes device/vendor device/model device/name device/type device/rev disksize comp_algorithm; do emit "$b/$x"; done
 done
 for b in /sys/class/power_supply/battery /sys/class/power_supply/bms; do
@@ -214,7 +263,7 @@ fn vulkan(raw:&str)->Option<String>{
         for key in ["deviceName","deviceType","vendorID","deviceID","apiVersion","driverVersion","limits","sparseProperties"]{
             if let Some(v)=p.get(key){selected.insert(key.into(),v.clone());}
         }
-        if let Some(n)=p.get("apiVersion").and_then(Value::as_u64){
+        if let Some(n)=p.get("apiVersion").and_then(|v|v.as_u64().or_else(||v.as_f64().filter(|n|n.is_finite()&&*n>=0.0&&*n<=u32::MAX as f64&&n.fract()==0.0).map(|n|n as u64))){
             selected.insert("apiVersionDecoded".into(),Value::String(format!("{}.{}.{}",(n>>22)&127,(n>>12)&1023,n&4095)));
         }
         // Only standard public Vulkan capabilities, never UUID/LUID/PCI/serial metadata.
@@ -302,12 +351,17 @@ fn wifi_features(raw:&str)->Option<String>{
 }
 fn codec_files(raw:&str)->Option<String>{
     // Keep only device-side codec/profile declarations, not media use.
-    let mut out=vec![];let mut count=0;
+    let mut out=vec![];let mut count=0;let mut sample=false;
     for line in raw.lines().map(str::trim){
         if let Some(path)=line.strip_prefix("WT_CODEC_FILE:"){
             if ["/vendor/etc/","/odm/etc/","/system/etc/","/product/etc/"].iter().any(|p|path.starts_with(*p))&&path.ends_with(".xml"){
                 out.push(format!("\n{path}"));continue;
             }
+        }
+        if sample{if line.contains("</MediaCodec>"){sample=false;}continue;}
+        if line.contains("OMX.foo.bar")||line.contains("something/interesting"){
+            if line.starts_with("<MediaCodec ")&&!line.contains("/>")&&!line.contains("</MediaCodec>"){sample=true;}
+            continue;
         }
         if ["<MediaCodec ","<Type ","<Limit ","<Feature ","<EncoderProfile ","<Video ","<Audio ","<VideoEncoderCap ","<AudioEncoderCap "].iter().any(|p|line.starts_with(*p))&&line.len()<4096{
             count+=1;out.push(line.to_owned());
@@ -324,21 +378,83 @@ done
 true
 "#;
 fn input_devices(raw:&str)->Option<String>{
-    // getevent -lp may name paired peripherals and print the current axis
-    // value. Keep only the declared multitouch ranges, never those values.
-    let axis=Regex::new(r"^(ABS_MT_POSITION_X|ABS_MT_POSITION_Y|ABS_MT_TRACKING_ID|ABS_MT_PRESSURE|ABS_MT_TOUCH_MAJOR)\s*:").ok()?;
+    let axis=Regex::new(r"^(ABS_MT_POSITION_X|ABS_MT_POSITION_Y|ABS_MT_TRACKING_ID|ABS_MT_SLOT|ABS_MT_PRESSURE|ABS_MT_TOUCH_MAJOR)\s*:").ok()?;
     let limits=Regex::new(r"(min|max|fuzz|flat|resolution)\s+(-?\d+)").ok()?;
-    lines_text(raw.lines().filter_map(|line|{
-        let l=line.trim();let name=axis.captures(l)?.get(1)?.as_str();
+    let mut groups=Vec::<Vec<String>>::new();let mut current=Vec::<String>::new();
+    for line in raw.lines(){
+        let l=line.trim();
+        if l.starts_with("add device ")||l.starts_with("add device:"){
+            if !current.is_empty(){groups.push(std::mem::take(&mut current));}
+            continue;
+        }
+        let Some(c)=axis.captures(l)else{continue;};
+        let name=c.get(1)?.as_str();
         let range=limits.captures_iter(l).map(|c|format!("{} {}",&c[1],&c[2])).collect::<Vec<_>>().join(", ");
-        (!range.is_empty()).then(||format!("{name}: {range}"))
+        if !range.is_empty(){current.push(format!("{name}: {range}"));}
+    }
+    if !current.is_empty(){groups.push(current);}
+    lines_text(groups.iter().enumerate().map(|(i,g)|format!("Dispositivo táctil {}\n{}",i+1,g.join("\n"))))
+}
+fn swap_devices(raw:&str)->Option<String>{
+    let mut n=0;
+    lines_text(raw.lines().filter_map(|line|{
+        let cols=line.split_whitespace().collect::<Vec<_>>();
+        if cols.len()<5{return None;}
+        let size=cols[2].parse::<u64>().ok()?;let used=cols[3].parse::<u64>().ok()?;
+        let kind=if cols[0].rsplit('/').next().is_some_and(|v|v.starts_with("zram")&&v[4..].chars().all(|c|c.is_ascii_digit())){"zRAM"}else if cols[1]=="file"{"Archivo de intercambio"}else if cols[1]=="partition"{"Partición de intercambio"}else{return None;};
+        n+=1;Some(format!("{kind} {n}: {size} KiB ({:.2} GiB), {used} KiB usados",size as f64/1048576.0))
     }))
+}
+fn zram_meminfo(raw:&str)->Option<String>{
+    lines_text(raw.lines().map(str::trim).filter(|l|l.starts_with("ZRAM:")&&l.len()<512).map(str::to_owned))
+}
+fn data_capacity(raw:&str)->Option<String>{
+    for line in raw.lines(){
+        let c=line.split_whitespace().collect::<Vec<_>>();
+        if c.len()<6{continue;}
+        if let (Ok(total),Ok(used),Ok(free))=(c[1].parse::<u64>(),c[2].parse::<u64>(),c[3].parse::<u64>()){
+            return Some(format!("{total} KiB totales ({:.2} GiB), {used} KiB ocupados, {free} KiB disponibles",total as f64/1048576.0));
+        }
+    }
+    None
+}
+fn mounts_types(raw:&str)->Option<String>{
+    let mut seen=BTreeSet::new();
+    lines_text(raw.lines().filter_map(|l|{
+        let c=l.split_whitespace().collect::<Vec<_>>();
+        if c.len()<3||!["/data","/","/system","/vendor","/product","/system_ext","/odm","/metadata"].contains(&c[1])||!seen.insert(c[1])||!c[2].chars().all(|x|x.is_ascii_alphanumeric()||x=='_'||x=='-'){return None;}
+        Some(format!("{}: {}",c[1],c[2]))
+    }))
+}
+fn declared_radio(raw:&str,features:&[&str])->Option<String>{
+    let found=raw.lines().filter_map(|l|l.trim().strip_prefix("feature:")).filter(|v|features.contains(v)).collect::<BTreeSet<_>>();
+    lines_text(found.into_iter().map(str::to_owned))
+}
+fn wifi_dump_features(raw:&str)->Option<String>{
+    let re=Regex::new(r"^\s*(?:mSupportedFeatureSet|mSupportedFeatures|mSupportedWifiFeatures|Supported feature set|Supported features)\s*[:=]\s*(?:0[xX][0-9a-fA-F]+|[0-9]+)\s*$").ok()?;
+    lines_text(raw.lines().filter(|l|re.is_match(l)).map(|l|l.trim().to_owned()))
+}
+fn physical_display_count(raw:&str)->Option<String>{
+    let p=Regex::new(r"^\s*Display\s+([0-9]+)\s+\(").ok()?;
+    let ids=raw.lines().filter_map(|l|p.captures(l)).filter_map(|c|c.get(1).map(|m|m.as_str())).collect::<BTreeSet<_>>();
+    (!ids.is_empty()).then(||format!("{} pantallas físicas enumeradas por SurfaceFlinger",ids.len()))
 }
 fn battery(raw:&str)->Option<String>{
     selected_colon(raw,&["AC powered","USB powered","Wireless powered","Dock powered","Max charging current","Max charging voltage","Charge counter","status","health","present","level","scale","voltage","temperature","technology","cycle count","charging state","charging policy","battery capacity level"])
 }
 fn thermal(raw:&str)->Option<String>{
-    lines_text(raw.lines().map(str::trim).filter(|l|(l.starts_with("Temperature{")||l.starts_with("CoolingDevice{"))&&l.ends_with('}')&&l.len()<512).map(str::to_owned))
+    let mut seen=BTreeSet::new();let mut out=vec![];let mut heading="";
+    for line in raw.lines().map(str::trim){
+        if ["Cached temperatures:","Current temperatures from HAL:","Current cooling devices from HAL:"].contains(&line){heading=line;continue;}
+        if !(line.starts_with("Temperature{")||line.starts_with("CoolingDevice{"))||!line.ends_with('}')||line.len()>=512{continue;}
+        if line.starts_with("Temperature{"){
+            let Some(v)=line.split("mValue=").nth(1).and_then(|x|x.split(',').next()).and_then(|x|x.parse::<f64>().ok())else{continue;};
+            if !v.is_finite()||v<=-100.0||v>250.0{continue;}
+        }
+        let value=if heading.is_empty(){line.to_owned()}else{format!("{heading} {line}")};
+        if seen.insert(value.clone()){out.push(value);}
+    }
+    lines_text(out)
 }
 fn estimated_capacity(raw:&str)->Option<String>{
     lines_text(raw.lines().map(str::trim).filter(|l|l.starts_with("Estimated battery capacity:")&&l.len()<128).map(str::to_owned))
@@ -353,35 +469,61 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     let sys=r.read(SYS_SCRIPT,10);
     let mut identity=TechnicalSection::new("identity","Identificación y firmware");
     identity.properties(&props,&[
-        ("ro.product.manufacturer","Fabricante"),("ro.product.brand","Marca"),("ro.product.model","Modelo"),("ro.product.name","Producto"),("ro.product.device","Dispositivo"),("ro.product.marketname","Nombre comercial declarado"),("ro.product.vendor.model","Modelo del firmware vendor"),("ro.product.odm.model","Modelo del firmware ODM"),
-        ("ro.product.board","Placa"),("ro.board.platform","Plataforma"),("ro.hardware","Hardware"),("ro.boot.hardware.revision","Revisión de hardware"),("ro.boot.hwversion","Versión de hardware"),
+        ("ro.product.manufacturer","Fabricante"),("ro.product.brand","Marca"),("ro.product.model","Modelo"),("ro.product.name","Producto"),("ro.product.device","Dispositivo"),("ro.product.vendor.model","Modelo del firmware vendor"),("ro.product.odm.model","Modelo del firmware ODM"),
+        ("ro.product.board","Placa"),("ro.board.platform","Plataforma"),("ro.hardware","Hardware"),
         ("ro.build.fingerprint","Huella de compilación"),("ro.build.id","ID de compilación"),("ro.build.display.id","Versión de firmware visible"),("ro.build.version.incremental","Compilación incremental"),("ro.build.date","Fecha de compilación"),("ro.build.date.utc","Fecha de compilación UTC (epoch)"),
-        ("ro.build.version.release","Android"),("ro.build.version.sdk","API Android"),("ro.build.version.security_patch","Parche Android"),("ro.vendor.build.security_patch","Parche vendor"),("ro.bootimage.build.fingerprint","Firmware de arranque"),("ro.vendor.build.fingerprint","Firmware vendor"),("ro.system.build.fingerprint","Firmware system"),("ro.product.build.fingerprint","Firmware product"),("ro.odm.build.fingerprint","Firmware ODM"),("ro.product.first_api_level","API original del producto"),("ro.vendor.api_level","API vendor"),("ro.build.type","Tipo de compilación"),("ro.build.tags","Etiquetas de compilación"),("ro.bootloader","Bootloader"),("gsm.version.baseband","Firmware de radio"),("ro.vndk.version","VNDK"),("ro.treble.enabled","Project Treble"),("ro.build.ab_update","Actualizaciones A/B"),("ro.virtual_ab.enabled","Virtual A/B"),("ro.boot.verifiedbootstate","Verified Boot"),("ro.boot.flash.locked","Bootloader bloqueado"),("ro.crypto.state","Cifrado"),("ro.crypto.type","Tipo de cifrado"),
+        ("ro.build.version.release","Android"),("ro.build.version.sdk","API Android"),("ro.build.version.security_patch","Parche Android"),("ro.vendor.build.security_patch","Parche vendor"),("ro.bootimage.build.fingerprint","Firmware de arranque"),("ro.vendor.build.fingerprint","Firmware vendor"),("ro.system.build.fingerprint","Firmware system"),("ro.product.build.fingerprint","Firmware product"),("ro.odm.build.fingerprint","Firmware ODM"),("ro.product.first_api_level","API original del producto"),("ro.vendor.api_level","API vendor"),("ro.build.type","Tipo de compilación"),("ro.build.tags","Etiquetas de compilación"),("gsm.version.baseband","Firmware de radio"),("ro.vndk.version","VNDK"),("ro.treble.enabled","Project Treble"),("ro.build.ab_update","Actualizaciones A/B"),("ro.virtual_ab.enabled","Virtual A/B"),("ro.boot.verifiedbootstate","Verified Boot"),("ro.boot.flash.locked","Bootloader bloqueado"),("ro.crypto.state","Cifrado"),("ro.crypto.type","Tipo de cifrado"),
     ]);
+    identity.optional_parsed("ro.product.marketname","Nombre comercial declarado","getprop ro.product.marketname",&props,|v|parse_props(v).get("ro.product.marketname").cloned(),"Nombre publicado por el firmware.");
+    identity.alternative(&props,"hardware_revision","Revisión de hardware",&["ro.boot.hardware.revision","ro.boot.hwversion","ro.hardware.revision"]);
+    identity.alternative(&props,"bootloader","Bootloader",&["ro.bootloader","ro.boot.bootloader","ro.vendor.bootloader"]);
     identity.parsed("kernel","Versión del kernel","uname -r",&r.read("uname -r",4),safe_kernel,"Versión declarada por el kernel en ejecución.");
     identity.parsed("architecture","Arquitectura del kernel","uname -m",&r.read("uname -m",4),safe_kernel,"");
     let mut cpu=TechnicalSection::new("cpu","Procesador y arquitectura");
-    cpu.properties(&props,&[("ro.soc.manufacturer","Fabricante del SoC"),("ro.soc.model","Modelo del SoC"),("ro.mediatek.platform","Plataforma MediaTek"),("ro.vendor.mediatek.platform","Plataforma MediaTek vendor"),("ro.vendor.soc.model","Modelo SoC vendor"),("ro.vendor.soc.manufacturer","Fabricante SoC vendor"),("ro.chipname","Nombre de chipset"),("ro.product.cpu.abi","ABI principal"),("ro.product.cpu.abilist","ABI disponibles"),("ro.product.cpu.abilist32","ABI de 32 bits"),("ro.product.cpu.abilist64","ABI de 64 bits")]);
+    cpu.alternative(&props,"soc_manufacturer","Fabricante del SoC",&["ro.soc.manufacturer","ro.vendor.soc.manufacturer"]);
+    cpu.alternative(&props,"soc_model","Modelo del SoC",&["ro.soc.model","ro.vendor.soc.model","ro.chipname"]);
+    cpu.alternative(&props,"soc_platform","Plataforma del SoC",&["ro.board.platform","ro.mediatek.platform","ro.vendor.mediatek.platform"]);
+    cpu.properties(&props,&[("ro.product.cpu.abi","ABI principal"),("ro.product.cpu.abilist","ABI disponibles")]);
+    let abi=props.as_ref().ok().map(|v|parse_props(v)).and_then(|p|p.get("ro.product.cpu.abilist").cloned());
+    cpu.derived("abi32","Compatibilidad ABI de 32 bits","getprop ro.product.cpu.abilist",abi.as_ref().map(|v|if v.split(',').any(|a|matches!(a.trim(),"armeabi"|"armeabi-v7a"|"x86"|"mips")){"Sí".into()}else{"No declarada".into()}),"ABI disponibles declaradas por Android; no describe todas las capacidades físicas del procesador.");
+    if let Some(f)=cpu.fields.iter_mut().find(|f|f.id=="abi32"){
+        if abi.as_deref().is_some_and(|v|!v.is_empty()&&v.split(',').all(|a|matches!(a.trim(),"arm64-v8a"|"x86_64"|"riscv64"|"mips64"))){f.status="unsupported";f.value=Some("No compatible con ABI de aplicaciones de 32 bits según Android".into());}
+    }
     cpu.parsed("cpuinfo","Núcleos, arquitectura, implementador, modelo y extensiones","/proc/cpuinfo",&r.read("cat /proc/cpuinfo",5),cpu_info,"Los identificadores CPU part/implementer describen los núcleos; no se inventa el nombre comercial ni la litografía.");
     cpu.parsed("cpu_sysfs","Núcleos disponibles, agrupaciones, topología y frecuencias","/sys/devices/system/cpu",&sys,|s|sys_lines(s,&["/sys/devices/system/cpu/"]),"Frecuencias Linux cpufreq en kHz; cur_freq refleja el instante de consulta.");
     let mut memory=TechnicalSection::new("memory","Memoria RAM y expansión");
     memory.parsed("meminfo","Memoria utilizable, disponible, cachés y swap","/proc/meminfo",&r.read("cat /proc/meminfo",5),mem_info,"MemTotal es lo que ve Linux, no la capacidad comercial de los chips físicos. kB de /proc/meminfo son KiB.");
-    memory.parsed("zram","Dispositivos zRAM y algoritmos de compresión","/sys/block/zram*",&sys,|s|sys_lines(s,&["/sys/block/zram"]),"El tamaño de zRAM no equivale a RAM física adicional.");
+    memory.parsed("zram","Dispositivos zRAM y algoritmos de compresión","/sys/block/zram*",&sys,|s|sys_lines(s,&["/sys/block/zram","/sys/class/block/zram"]),"El tamaño de zRAM no equivale a RAM física adicional.");
+    memory.parsed("swap_devices","Tipo y tamaño de los dispositivos de intercambio","/proc/swaps",&r.read("cat /proc/swaps",4),swap_devices,"No se exportan rutas de archivos de intercambio.");
+    memory.parsed("zram_runtime","Uso y compresión zRAM","dumpsys meminfo",&r.read("dumpsys meminfo | grep -m 1 'ZRAM:'",6),zram_meminfo,"Si Android publica esta línea; no representa RAM física adicional.");
+    memory.optional_parsed("memory_vendor","Configuración de memoria del fabricante","getprop (propiedades técnicas filtradas)",&props,|v|vendor_hardware(v,&["ram","dram","zram","swap","memory"]),"Configuración declarada por el firmware; no equivale a una medición.");
     let mut storage=TechnicalSection::new("storage","Almacenamiento");
-    storage.properties(&props,&[("ro.boot.bootdevice","Dispositivo de arranque"),("ro.boot.boot_devices","Controladores de arranque"),("ro.hardware.fstype","Sistema de archivos declarado")]);
+    storage.alternative(&props,"boot_storage","Dispositivo/controlador de arranque",&["ro.boot.bootdevice","ro.boot.boot_devices"]);
+    let data=r.read("df -k /data",5);
+    if data.as_ref().ok().and_then(|v|data_capacity(v)).is_some(){
+        storage.parsed("data_capacity","Capacidad utilizable de datos internos","df -k /data",&data,data_capacity,"Capacidad del sistema de archivos, no capacidad nominal del chip.");
+    }else{
+        storage.parsed("data_capacity","Capacidad utilizable del almacenamiento compartido","df -k /storage/emulated/0",&r.read("df -k /storage/emulated/0",5),data_capacity,"Fuente alternativa: almacenamiento compartido; no capacidad nominal del chip.");
+    }
+    storage.parsed("filesystem_types","Tipos de sistemas de archivos","/proc/mounts",&r.read("cat /proc/mounts",5),mounts_types,"Solo puntos de montaje y tipos, no rutas de dispositivos ni opciones privadas.");
+    storage.optional_parsed("storage_vendor","Configuración de almacenamiento del fabricante","getprop (propiedades técnicas filtradas)",&props,|v|vendor_hardware(v,&["ufs","emmc","storage","nand"]),"Configuración declarada; no garantiza tipo ni capacidad nominal.");
     storage.parsed("filesystems","Capacidad utilizable y espacio libre por partición","df -k",&r.read("df -k /data /system /vendor /product /system_ext /metadata /odm 2>/dev/null; true",6),filesystems,"Las particiones lógicas no deben sumarse como almacenamiento físico.");
     storage.parsed("block","Dispositivos de almacenamiento, fabricante, modelo y geometría","/sys/block",&sys,|s|sys_lines(s,&["/sys/block/mmcblk","/sys/block/sd","/sys/block/nvme"]),"Pueden ser varios LUN, memorias extraíbles o almacenamiento externo; no se suman automáticamente ni se presume UFS/eMMC sin evidencia.");
     progress("Ficha técnica: GPU, pantallas y cámaras".into());
     let mut graphics=TechnicalSection::new("graphics","GPU y gráficos");
     graphics.properties(&props,&[("ro.hardware.egl","Controlador EGL"),("ro.hardware.vulkan","Controlador Vulkan"),("ro.opengles.version","Versión OpenGL ES codificada"),("ro.gfx.driver.0","Controlador gráfico alternativo")]);
     graphics.parsed("gles","Fabricante, GPU, controlador y OpenGL ES","dumpsys SurfaceFlinger",&r.read("dumpsys SurfaceFlinger | grep -m 1 'GLES:'",8),gles,"Cadena que declara el controlador en ejecución.");
-    graphics.parsed("gpu_sysfs","Relojes, modelo y frecuencias GPU","/sys/class/kgsl y devfreq",&sys,|s|sys_lines(s,&["/sys/class/kgsl/","/sys/class/devfreq/"]),"Unidades según el controlador; no todos los fabricantes exponen frecuencias.");
+    graphics.parsed("gpu_sysfs","Relojes, modelo y frecuencias GPU","/sys/class/kgsl y devfreq",&sys,|s|sys_lines(s,&["/sys/class/kgsl/","/sys/class/devfreq/","/sys/devices/platform/"]),"Unidades según el controlador; no todos los fabricantes exponen frecuencias.");
     graphics.parsed("vulkan","Propiedades, límites, capacidades y extensiones Vulkan","cmd gpu vkjson",&r.read("cmd gpu vkjson",8),vulkan,"Se omiten UUID y otros identificadores únicos.");
     let mut display=TechnicalSection::new("display","Pantallas y digitalizador");
     display.parsed("wm_size_density","Tamaño y densidad principal (físicos y modificados)","wm size; wm density",&r.read("wm size; wm density",5),wm,"La resolución lógica puede no coincidir con la matriz física. No mide ni garantiza tamaño en pulgadas.");
     display.parsed("modes","Pantallas internas, resolución, modo activo, frecuencias, HDR y color","dumpsys display",&r.read("dumpsys display",8),displays,"Modos declarados por Android. No mide brillo ni tecnología del panel; la densidad x/y puede ser aproximada.");
     display.parsed("touch","Rangos táctiles y resolución del digitalizador","getevent -lp",&r.read("getevent -lp",5),input_devices,"Solo rangos de ejes; no se registran nombres de dispositivos externos, posiciones actuales, pulsaciones ni gestos.");
+    display.optional_parsed("vendor_display_geometry","Dimensiones de pantallas declaradas por el fabricante","getprop ro.tinylcd_*",&props,tiny_display,"Información del firmware, independiente de DisplayManager. No identifica panel, brillo real ni tecnología física.");
+    display.optional_parsed("vendor_display","Propiedades técnicas de pantallas del fabricante","getprop (lcm/panel/display/lcd/amoled/tinylcd)",&props,|v|vendor_hardware(v,&["lcm","panel","display","lcd","amoled","oled","tinylcd","touchpanel"]),"Las opciones PQ/HDR y valores de configuración no prueban la tecnología, brillo ni capacidad HDR física.");
+    display.parsed("compositor_displays","Pantallas enumeradas por el compositor","dumpsys SurfaceFlinger --display-id",&r.read("dumpsys SurfaceFlinger --display-id",5),physical_display_count,"No se expone el identificador de cada pantalla; la pantalla auxiliar puede pertenecer a un controlador ajeno a SurfaceFlinger.");
     let mut cameras=TechnicalSection::new("cameras","Cámaras y capacidades fotográficas");
+    cameras.optional_parsed("vendor_camera","Propiedades técnicas de cámaras del fabricante","getprop (camera/sensor/lens)",&props,|v|vendor_hardware(v,&["camera","cam","sensor","lens"]),"Propiedades declaradas; no identifican necesariamente el sensor físico utilizado.");
     cameras.parsed("camera2","Cámaras HAL, sensores, objetivos, resoluciones, formatos, FPS y estabilización","dumpsys media.camera",&r.read("dumpsys media.camera",12),camera_metadata,"Características estáticas Camera2 publicadas por el HAL, incluidas cámaras físicas expuestas. No mide calidad fotográfica ni garantiza acceso a todos los sensores.");
     progress("Ficha técnica: batería, sensores y conectividad".into());
     let mut power=TechnicalSection::new("power","Batería, carga y temperaturas");
@@ -394,14 +536,27 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     sensors_section.parsed("sensor_list","Inventario de sensores: nombre, fabricante, tipo y frecuencias","dumpsys sensorservice",&r.read("dumpsys sensorservice",8),sensors,"Solo tabla estática de sensores; sin historial de lecturas, movimiento ni aplicaciones activas.");
     let mut connectivity=TechnicalSection::new("connectivity","Conectividad, telefonía, audio y funciones");
     connectivity.properties(&props,&[("ro.radio.noril","Radio ausente (declarado)"),("ro.telephony.default_network","Modos de red configurados (códigos Android)"),("ro.multisim.simslotcount","Ranuras SIM"),("persist.radio.multisim.config","Configuración multi-SIM"),("ro.hardware.wifi","Hardware Wi-Fi"),("ro.bluetooth.library_name","Biblioteca Bluetooth"),("ro.hardware.nfc","Hardware NFC"),("ro.hardware.audio.primary","Controlador de audio"),("ro.audio.silent","Audio silencioso declarado"),("ro.config.media_vol_steps","Pasos de volumen multimedia")]);
-    connectivity.parsed("features","Todas las funciones declaradas: telefonía, radios, NFC, GNSS, USB, audio, biometría, cámaras y sensores","pm list features",&r.read("pm list features",6),features,"Funciones de Android, no pruebas físicas de bandas 5G/Wi-Fi, versiones Bluetooth o accesorios.");
+    let feature_raw=r.read("pm list features",6);
+    connectivity.parsed("features","Todas las funciones declaradas: telefonía, radios, NFC, GNSS, USB, audio, biometría, cámaras y sensores","pm list features",&feature_raw,features,"Funciones de Android, no pruebas físicas de bandas 5G/Wi-Fi, versiones Bluetooth o accesorios.");
     connectivity.parsed("wifi_features","Funciones Wi-Fi y punto de acceso compatibles","cmd wifi get-wifi-supported-features / get-softap-supported-features",&r.read("cmd wifi get-wifi-supported-features; cmd wifi get-softap-supported-features",6),wifi_features,"Solo capacidades identificadas; sin redes guardadas, SSID, BSSID ni dirección MAC.");
+    for (id,label,keys) in [
+        ("wifi_declared","Funciones Wi-Fi declaradas",&["android.hardware.wifi","android.hardware.wifi.direct","android.hardware.wifi.passpoint"][..]),
+        ("bluetooth_declared","Funciones Bluetooth declaradas",&["android.hardware.bluetooth","android.hardware.bluetooth_le"][..]),
+        ("nfc_declared","Funciones NFC declaradas",&["android.hardware.nfc","android.hardware.nfc.any","android.hardware.nfc.hce","android.hardware.nfc.uicc"][..])
+    ]{connectivity.parsed(id,label,"pm list features",&feature_raw,|v|declared_radio(v,keys),"No identifica versión del estándar ni componente físico.");}
+    if connectivity.fields.iter().find(|f|f.id=="wifi_features").is_some_and(|f|f.value.is_none()){
+        let raw=r.read("dumpsys wifi | grep -iE 'SupportedFeatureSet|SupportedWifiFeatures|Supported feature set|Supported features'",6);
+        if let Some(v)=raw.as_ref().ok().and_then(|v|wifi_dump_features(v)){
+            if let Some(f)=connectivity.fields.iter_mut().find(|f|f.id=="wifi_features"){f.value=Some(v);f.status="observed";f.source="dumpsys wifi (máscara de capacidades)".into();f.note=Some("Máscara declarada, sin interpretar como una versión Wi-Fi.".into());}
+        }
+    }
+    connectivity.optional_parsed("radio_vendor","Propiedades técnicas de conectividad del fabricante","getprop (wifi/bluetooth/nfc/radio/audio)",&props,|v|vendor_hardware(v,&["wifi","bluetooth","nfc","radio","audio"]),"No incluye redes, direcciones ni identificadores personales.");
     let mut media=TechnicalSection::new("media","Códecs multimedia y perfiles de captura");
     media.parsed("codec_config","Declaraciones de códecs, límites y perfiles de audio/vídeo","media_codecs*.xml / media_profiles*.xml",&r.read(CODEC_SCRIPT,8),codec_files,"Archivos de configuración de firmware; las declaraciones no prueban rendimiento real, aceleración física ni modos que la app de cámara permita seleccionar.");
     let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media];
     let requested_fields=sections.iter().map(|s|s.fields.len()).sum();
     let observed_fields=sections.iter().flat_map(|s|s.fields.iter()).filter(|f|f.value.is_some()).count();
-    TechnicalProfile{schema:1,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
+    TechnicalProfile{schema:2,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),sections}
 }
 
 #[cfg(test)]
@@ -435,6 +590,26 @@ mod tests{
  ABS_MT_POSITION_X : value 999, min 0, max 4095, fuzz 0, flat 0, resolution 10"#;
         let result=input_devices(raw).unwrap();
         assert!(result.contains("max 4095"));assert!(!result.contains("999"));assert!(!result.contains("PRIVATE"));
+    }
+    #[test]fn vendor_displays_are_declarations_and_exclude_private_properties(){
+        let raw="[ro.tinylcd_support]: [1]\n[ro.tinylcd_width]: [240]\n[ro.tinylcd_height]: [284]\n[ro.tinylcd_main_screen_width]: [1280]\n[ro.tinylcd_main_screen_height]: [2772]\n[ro.vendor.display.serial]: [SECRET]\n[persist.vendor.sys.pq.mdp.vp.hdr10.panel.dtmo.panelnits.max]: [490]\n[ro.build.display.id]: [FIRMWARE]";
+        let g=tiny_display(raw).unwrap();assert!(g.contains("240 × 284")&&g.contains("1280 × 2772"));
+        let p=vendor_hardware(raw,&["tinylcd","display","panel"]).unwrap();assert!(p.contains("490")&&!p.contains("SECRET")&&!p.contains("FIRMWARE"));
+    }
+    #[test]fn touchscreen_groups_and_swap_and_storage(){
+        let g=input_devices("add device 1: /dev/input/event1\n ABS_MT_POSITION_X : value 999, min 0, max 240\nadd device 2: /dev/input/event2\n ABS_MT_POSITION_X : value 999, min 0, max 1280").unwrap();
+        assert!(g.contains("Dispositivo táctil 2")&&!g.contains("event1")&&!g.contains("999"));
+        let sw=swap_devices("Filename Type Size Used Priority\n/dev/block/zram0 partition 4345184 100 32767\n/private/file file 100 20 -1").unwrap();
+        assert!(sw.contains("4.14 GiB")&&sw.contains("Archivo de intercambio")&&!sw.contains("/private"));
+        let data=data_capacity("Filesystem 1K-blocks Used Available Use% Mounted on\n/dev/block/dm-1 100000 20000 80000 20% /mnt/other").unwrap();
+        assert!(data.contains("100000")&&!data.contains("/mnt"));
+        let fs=mounts_types("/dev/block/dm-4 /data f2fs rw 0 0\n/private /private ext4 rw 0 0").unwrap();assert_eq!(fs,"/data: f2fs");
+    }
+    #[test]fn vulkan_float_version_and_thermal_sentinel(){
+        let v=vulkan(r#"{"devices":[{"properties":{"deviceName":"GPU","apiVersion":4206895.0}}]}"#).unwrap();
+        assert!(v.contains("apiVersionDecoded"));
+        let t=thermal("Temperature{mValue=-127.0, mType=4, mName=USB_PORT, mStatus=0}\nTemperature{mValue=45.2, mType=0, mName=CPU, mStatus=0}").unwrap();
+        assert!(t.contains("45.2")&&!t.contains("-127"));
     }
     #[test]fn storage_and_battery_units_and_vulkan_filter(){
         let body="/sys/block/sda/size\t500000000\n/sys/block/sda/device/serial\tSECRET\n/sys/class/power_supply/battery/charge_full_design\t10000000";
