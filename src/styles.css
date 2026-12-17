@@ -114,3 +114,12 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .battery-plot{display:block;width:100%;margin-top:8px;height:auto}
 .battery-wizard pre{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:850px){.battery-modes,.battery-summary,.battery-plots{grid-template-columns:1fr}}
+
+.hardware-steps{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.hardware-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}
+.hardware-fields label,.hardware-wizard label{display:flex;flex-direction:column;gap:6px;margin:8px 0}
+.hardware-wizard select,.hardware-fields input{width:100%;padding:9px;border-radius:6px;border:1px solid currentColor;background:var(--panel,Canvas);color:inherit}
+.hardware-badge{font-size:.85rem;border:1px solid currentColor;border-radius:5px;padding:4px 8px;opacity:.8}
+.hardware-results{margin:18px 0}
+.hardware-results pre{white-space:pre-wrap;overflow-wrap:anywhere}
+@media(max-width:850px){.hardware-fields{grid-template-columns:1fr}}

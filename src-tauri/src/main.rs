@@ -4,6 +4,7 @@ mod audit;
 mod technical_profile;
 mod hardware_catalog;
 mod battery_test;
+mod hardware_verification;
 mod audit_gate;
 mod audit_session;
 mod privacy;
@@ -127,14 +128,40 @@ async fn export_report(app:tauri::AppHandle,json:String)->Result<export::ExportR
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
     tauri::async_runtime::spawn_blocking(move||export::run(&dir,&json)).await.map_err(|e|e.to_string())?
 }
+#[tauri::command]
+async fn hardware_step_start(adb_path:String,serial:String,kind:String)->Result<hardware_verification::Baseline,String>{
+    tauri::async_runtime::spawn_blocking(move||hardware_verification::start(&adb_path,&serial,&kind)).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn hardware_step_finish(adb_path:String,serial:String,baseline:hardware_verification::Baseline)->Result<hardware_verification::Evidence,String>{
+    tauri::async_runtime::spawn_blocking(move||hardware_verification::finish(&adb_path,&serial,baseline)).await.map_err(|e|e.to_string())?
+}
+#[derive(Default)]
+struct PatternOwner(Mutex<Option<(String,String)>>);
+#[tauri::command]
+async fn hardware_pattern_start(app:tauri::AppHandle,adb_path:String,serial:String)->Result<(),String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<PatternOwner>();let mut owner=state.0.lock().map_err(|_|"Estado del patrón inválido")?;
+        if owner.is_some(){return Err("Ya hay un patrón activo".into());}
+        hardware_verification::pattern_start(&adb_path,&serial)?;*owner=Some((adb_path,serial));Ok(())
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn hardware_pattern_stop(app:tauri::AppHandle)->Result<(),String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<PatternOwner>();let mut owner=state.0.lock().map_err(|_|"Estado del patrón inválido")?;
+        if let Some((path,serial))=owner.as_ref(){hardware_verification::pattern_stop(path,serial)?;*owner=None;}Ok(())
+    }).await.map_err(|e|e.to_string())?
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
         .manage(SessionControl::default())
         .manage(BatteryActive::default())
-        .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}}})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .manage(PatternOwner::default())
+        .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}else if window.state::<PatternOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true){api.prevent_close();let _=window.emit("hardware-pattern-close-blocked",());}}})
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, hardware_step_start, hardware_step_finish, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }

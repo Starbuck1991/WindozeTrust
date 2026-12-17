@@ -645,7 +645,7 @@ struct RuntimeCamera {
     device_ids:BTreeSet<u32>,
     modes:BTreeSet<(u32,u32)>,
 }
-fn camera_runtime(raw:&str)->Option<String>{
+pub(crate) fn camera_runtime(raw:&str)->Option<String>{
     let create=Regex::new(r"(?i)\bSensorId\s*:\s*(\d{1,4})\s*,\s*SensorName\s*=\s*SENSOR_DRVNAME_([A-Z0-9_]{3,64})\b").ok()?;
     let dev=Regex::new(r"\bDevId\s*=\s*(\d{1,4})\b").ok()?;
     let mode=Regex::new(r"\bsensorIdx\((\d{1,4})\)").ok()?;
