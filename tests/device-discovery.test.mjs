@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {selectDevice,needsUsbAuthorization,discoverDevices} from "../src/deviceDiscovery.ts";
+import {selectDevice,needsUsbAuthorization,discoverDevices,reconcileDeviceSelection,sameDeviceList} from "../src/deviceDiscovery.ts";
 const authorized={serial:"a",state:"device",model:"Phone"};
 const unauthorized={serial:"a",state:"unauthorized",model:""};
 const second={serial:"b",state:"device",model:"Other"};
@@ -46,4 +46,13 @@ test("ADB failure clears the notice",async()=>{
   f.opts.sleep=async()=>{throw new Error("ADB failed");};
   await assert.rejects(discoverDevices(f.opts),/ADB failed/);
   assert.equal(f.notices.at(-1),false);
+});
+
+test("reconnection preserves a temporarily absent selection and avoids identical updates",()=>{
+  assert.equal(reconcileDeviceSelection([],"a"),"a");
+  assert.equal(reconcileDeviceSelection([unauthorized],"a"),"a");
+  assert.equal(reconcileDeviceSelection([authorized],"a"),"a");
+  assert.equal(reconcileDeviceSelection([second],"a"),"b");
+  assert.equal(sameDeviceList([authorized],[{...authorized}]),true);
+  assert.equal(sameDeviceList([authorized],[unauthorized]),false);
 });

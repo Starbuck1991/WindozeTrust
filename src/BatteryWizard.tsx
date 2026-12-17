@@ -1,4 +1,4 @@
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
 import {listen} from "@tauri-apps/api/event";
 import {BatteryCharging,RefreshCw,ShieldCheck} from "lucide-react";
@@ -25,20 +25,43 @@ export function BatteryWizard({adbPath,serial,onClose}:{adbPath:string;serial:st
  const [probe,setProbe]=useState<Probe|null>(null),[checking,setChecking]=useState(false),[error,setError]=useState("");
  const [mode,setMode]=useState<Mode>("standard"),[legacy,setLegacy]=useState(false),[legacyAccepted,setLegacyAccepted]=useState(false);
  const [port,setPort]=useState(""),[pairPort,setPairPort]=useState(""),[code,setCode]=useState(""),[commercial,setCommercial]=useState("");
+ const [probeError,setProbeError]=useState("");
  const [running,setRunning]=useState(false),[cancelling,setCancelling]=useState(false),[result,setResult]=useState<Result|null>(null),[progress,setProgress]=useState<Progress|null>(null),[samples,setSamples]=useState<Sample[]>([]);
  const [ready,setReady]=useState(false);
+ const probePromise=useRef<Promise<Probe|null>|null>(null),mounted=useRef(false),startingRef=useRef(false);
+ const [starting,setStarting]=useState(false);
  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;
   listen<Progress>("battery-progress",e=>{if(disposed)return;setProgress(e.payload);if(e.payload.latest){const s=e.payload.latest;setSamples(prev=>[...prev,s]);}})
    .then(f=>{if(disposed)f();else{stop=f;setReady(true);}}).catch(e=>{if(!disposed)setError(String(e));});
   return()=>{disposed=true;stop?.();};
  },[]);
- async function check(){setChecking(true);setError("");try{setProbe(await invoke<Probe>("battery_probe",{adbPath,serial}));}catch(e){setError(String(e));setProbe(null);}finally{setChecking(false);}}
- useEffect(()=>{void check();},[]);
+ function check():Promise<Probe|null>{
+  if(probePromise.current)return probePromise.current;
+  setChecking(true);
+  const request=invoke<Probe>("battery_probe",{adbPath,serial}).then(p=>{if(mounted.current){setProbe(p);setProbeError("");}return p;}).catch(e=>{if(mounted.current){setProbeError(String(e));setProbe(null);}return null;}).finally(()=>{probePromise.current=null;if(mounted.current)setChecking(false);});
+  probePromise.current=request;return request;
+ }
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+ // Revalidate the initial USB connection, charge and temperature while the
+ // user prepares the phone. Stop polling completely during discharge.
+ useEffect(()=>{
+  if(running||starting||result)return;
+  const first=window.setTimeout(()=>void check(),0);
+  const poll=window.setInterval(()=>void check(),5000);
+  return()=>{window.clearTimeout(first);window.clearInterval(poll);};
+ },[adbPath,serial,running,starting,result]);
+
  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;
   listen("battery-close-blocked",()=>{if(!disposed)setError("Cancela la prueba y espera a la restauración antes de cerrar WindozeTrust.");}).then(f=>{if(disposed)f();else stop=f;});
   return()=>{disposed=true;stop?.();};
  },[]);
- async function run(){setError("");setRunning(true);setCancelling(false);setResult(null);setSamples([]);setProgress({phase:"preparing",detail:"Comprobando dispositivo y preparando el reproductor",latest:null,metrics:null});
+ async function run(){
+  if(startingRef.current||running)return;startingRef.current=true;setStarting(true);setError("");
+  const fresh=await check();
+  if(!mounted.current){startingRef.current=false;return;}
+  const reasons=startBlockers(fresh);
+  if(reasons.length){setError("No se inicia la descarga: "+reasons.join(" "));setStarting(false);startingRef.current=false;return;}
+  setStarting(false);startingRef.current=false;setRunning(true);setCancelling(false);setResult(null);setSamples([]);setProgress({phase:"preparing",detail:"Comprobando dispositivo y preparando el reproductor",latest:null,metrics:null});
   const validPort=(s:string)=>s.trim()?Number(s):null;
   try {const report=await invoke<Result>("run_battery_test",{adbPath,serial,config:{mode,legacy,legacy_consent:legacyAccepted,port:legacy?null:validPort(port),pair_port:legacy?null:validPort(pairPort),pair_code:legacy?null:code||null,commercial_mah:commercial?Number(commercial):null}});
    setResult(report);setSamples(report.samples);
@@ -46,19 +69,37 @@ export function BatteryWizard({adbPath,serial,onClose}:{adbPath:string;serial:st
  async function cancel(){setCancelling(true);try{await invoke("cancel_audit");}catch(e){setError(String(e));setCancelling(false);}}
  const selected=modes[mode],m=result?.metrics??progress?.metrics;const latest=samples[samples.length-1];
  const validPort=(p:string)=>!p||(/^\d{1,5}$/.test(p)&&Number(p)>0&&Number(p)<=65535);
- const configOk=legacy?legacyAccepted:validPort(port)&&validPort(pairPort)&&(!pairPort||/^\d{6}$/.test(code));
- const canRun=ready&&!checking&&!running&&probe?.ip&&probe.soc===selected.start&&probe.plugged===true&&probe.temperature_c!=null&&probe.temperature_c<45&&configOk&&(!commercial||Number(commercial)>=100&&Number(commercial)<=100000);
+ function startBlockers(probe:Probe|null):string[]{
+ const blockers:string[]=[];
+ if(!ready)blockers.push("Esperando la inicialización de la monitorización de la prueba.");
+ if(!probe)blockers.push("No se ha podido comprobar el teléfono por USB. Conéctalo, autoriza ADB y espera a la siguiente comprobación.");
+ else{
+   if(!probe.ip)blockers.push("El teléfono no tiene una dirección IPv4 Wi-Fi privada detectada; conéctalo a la LAN del PC.");
+   if(probe.soc!==selected.start)blockers.push("Nivel inicial requerido: "+selected.start+" %; nivel detectado: "+(probe.soc==null?"no disponible":probe.soc+" %")+".");
+   if(probe.plugged!==true)blockers.push("Conecta el teléfono por USB con alimentación antes de iniciar la descarga.");
+   if(probe.temperature_c==null||probe.temperature_c>=45)blockers.push("La temperatura debe estar disponible y por debajo de 45 °C.");
+ }
+ if(legacy){if(!legacyAccepted)blockers.push("Marca la autorización para habilitar temporalmente ADB TCP/IP 5555.");}
+ else{
+   if(!validPort(port))blockers.push("El puerto TLS de conexión no es válido.");
+   if(!validPort(pairPort))blockers.push("El puerto de vinculación no es válido.");
+   if(pairPort&&!/^\d{6}$/.test(code))blockers.push("Introduce el código de vinculación de seis cifras.");
+ }
+ if(commercial&&!(Number(commercial)>=100&&Number(commercial)<=100000))blockers.push("La capacidad comercial debe estar entre 100 y 100 000 mAh.");
+ return blockers;
+ }
+ const blockers=startBlockers(probe);
  return <section className="panel battery-wizard">
-   <div className="section-title"><h2><BatteryCharging size={23}/> Prueba de capacidad y autonomía de la batería</h2><button disabled={running||checking} onClick={onClose}>Volver</button></div>
-   {!running&&!result&&<>
+   <div className="section-title"><h2><BatteryCharging size={23}/> Prueba de capacidad y autonomía de la batería</h2><button disabled={running||starting} onClick={onClose}>Volver</button></div>
+   {!running&&!result&&<fieldset disabled={starting} style={{border:0,padding:0,margin:0,minWidth:0}}>
     <h3>1. Comprueba el teléfono</h3><p className="muted">Conecta el teléfono por USB, autoriza ADB y conéctalo a la misma red local que el PC. No necesitas Wi-Fi en el ordenador si ambos están en la misma LAN.</p>
-    <button disabled={checking} onClick={check}><RefreshCw size={15}/>{checking?"Comprobando…":"Comprobar compatibilidad"}</button>
-    {probe&&<><Metric label="Dispositivo" value={probe.manufacturer+" "+probe.model}/><Metric label="IPv4 Wi-Fi" value={probe.ip??"No detectada"}/><Metric label="Batería / alimentación" value={n(probe.soc,"%")+" · "+(probe.plugged===true?"Conectada":probe.plugged===false?"Sin alimentación":"No verificable")}/><Metric label="Temperatura" value={n(probe.temperature_c,"°C")}/><Metric label="Capacidad de diseño declarada" value={n(probe.design_mah,"mAh")}/><Metric label="Contador de carga Android" value={n(probe.charge_counter_uah==null?null:probe.charge_counter_uah/1000,"mAh")}/><p className="muted">La intensidad y el contador de energía se verifican también desde BatteryManager al iniciar el reproductor. Si no existen datos fiables, se ofrecerá solo la autonomía.</p><details><summary>Fuentes de telemetría detectadas</summary><pre>{probe.sources.join("\n")||"No detectadas"}</pre></details></>}
+    <button disabled={checking||starting} onClick={()=>void check()}><RefreshCw size={15}/>{checking?"Comprobando…":"Comprobar compatibilidad"}</button>
+    {probeError&&<p role="alert" className="battery-warning">{probeError}</p>}{probe&&<><Metric label="Dispositivo" value={probe.manufacturer+" "+probe.model}/><Metric label="IPv4 Wi-Fi" value={probe.ip??"No detectada"}/><Metric label="Batería / alimentación" value={n(probe.soc,"%")+" · "+(probe.plugged===true?"Conectada":probe.plugged===false?"Sin alimentación":"No verificable")}/><Metric label="Temperatura" value={n(probe.temperature_c,"°C")}/><Metric label="Capacidad de diseño declarada" value={n(probe.design_mah,"mAh")}/><Metric label="Contador de carga Android" value={n(probe.charge_counter_uah==null?null:probe.charge_counter_uah/1000,"mAh")}/><p className="muted">La intensidad y el contador de energía se verifican también desde BatteryManager al iniciar el reproductor. Si no existen datos fiables, se ofrecerá solo la autonomía.</p><details><summary>Fuentes de telemetría detectadas</summary><pre>{probe.sources.join("\n")||"No detectadas"}</pre></details></>}
     <h3>2. Elige el intervalo de descarga</h3><div className="battery-modes">{(Object.keys(modes) as Mode[]).map(k=><button key={k} className={mode===k?"primary":""} onClick={()=>setMode(k)}><strong>{modes[k].label} · {modes[k].start}–{modes[k].end} %</strong><small>{modes[k].detail}</small></button>)}</div>
-    <p>Prepara el teléfono al {selected.start} % y vuelve a comprobarlo. {selected.start===100?"El asistente esperará al estado FULL del controlador antes de desconectar.":""} La prueba puede durar varias horas. No se llegará al apagado.</p>
+    <p>Prepara el teléfono al {selected.start} %. El asistente comprobará automáticamente el nivel y la conexión cada cinco segundos. {selected.start===100?"El asistente esperará al estado FULL del controlador antes de desconectar.":""} La prueba puede durar varias horas. No se llegará al apagado.</p>
     <label>Capacidad comercial (opcional, mAh)<input type="number" min="100" max="100000" value={commercial} onChange={e=>setCommercial(e.target.value)} placeholder="Introduce el dato de la ficha oficial"/></label>
     <h3>3. Conexión inalámbrica</h3>
-    <label className="battery-radio"><input type="radio" checked={!legacy} onChange={()=>setLegacy(false)}/> Depuración inalámbrica segura (recomendada)</label>
+    <label className="battery-radio"><input type="radio" checked={!legacy} onChange={()=>{setLegacy(false);setLegacyAccepted(false);}}/> Depuración inalámbrica segura (recomendada)</label>
     {!legacy&&<div className="battery-connect"><p>En Android 11 o posterior, activa Opciones de desarrollador → Depuración inalámbrica. Si ya está vinculado, deja vacío el puerto para intentar detección mDNS o introduce el puerto de conexión. Si no, abre «Vincular dispositivo con código» e introduce ambos datos; el puerto de conexión se muestra en la pantalla principal de Depuración inalámbrica.</p>
     {!probe?.secure_available&&<p className="muted">El dispositivo no declara Android 11 o superior; puede necesitar el método tradicional.</p>}
     <label>Puerto de conexión TLS (opcional)<input inputMode="numeric" placeholder="Ej. 37123" value={port} onChange={e=>setPort(e.target.value)}/></label>
@@ -68,8 +109,9 @@ export function BatteryWizard({adbPath,serial,onClose}:{adbPath:string;serial:st
     {legacy&&<div className="battery-warning"><p>Solo para una LAN de confianza. El modo tradicional ofrece menos protección que TLS. No abras puertos del router. Al terminar se solicitará volver a USB.</p><label className="battery-radio"><input type="checkbox" checked={legacyAccepted} onChange={e=>setLegacyAccepted(e.target.checked)}/> Autorizo habilitar temporalmente ADB TCP/IP en este teléfono.</label></div>}
     <h3>4. Carga de trabajo y seguridad</h3><p>Vídeo local H.264 1080p a 30 FPS en bucle mediante un reproductor temporal sin permisos de red. Brillo manual del sistema al 50 % de su escala (128/255), comprobado durante la prueba; el ajuste de brillo original se restaura al terminar. Volumen multimedia general al 0 % y límites mínimo y máximo de pantalla a 60 Hz, con verificación del modo activo. Los valores originales se restauran al finalizar. Si Android no permite aplicar las condiciones, no se inicia una medición comparable. La prueba se detiene a 45 °C, si se conecta un cargador o deja de funcionar el reproductor.</p>
     <p className="muted">Se verificará la identidad del teléfono antes de desconectar el cable. Mantén el dispositivo desbloqueado, no uses otras aplicaciones y deja libre su ventilación. No se integra una intensidad ausente ni se extrapola una capacidad sin evidencia suficiente.</p>
-    <button className="primary" disabled={!canRun} onClick={run}><BatteryCharging size={17}/> Iniciar asistente de descarga</button>
-   </>}
+    {blockers.length>0?<div className="battery-warning" role="status"><strong>Requisitos pendientes para iniciar</strong><ul>{blockers.map(reason=><li key={reason}>{reason}</li>)}</ul></div>:<p role="status">{checking?"Comprobando las condiciones actuales…":legacy?"Listo: se habilitará ADB TCP/IP 5555 automáticamente al iniciar.":"Condiciones iniciales verificadas."}</p>}
+    <button className="primary" disabled={starting||running} onClick={()=>void run()}><BatteryCharging size={17}/> {starting?"Verificando condiciones…":"Iniciar asistente de descarga"}</button>
+   </fieldset>}
    {(running||result)&&<>
      <p role="status" className="battery-phase">{result?<><ShieldCheck size={18}/> Finalizada: {result.reason}</>:progress?.detail??"Preparando…"}</p>
      {running&&<button disabled={cancelling} onClick={cancel}>{cancelling?"Cancelando y restaurando…":"Cancelar de forma segura"}</button>}

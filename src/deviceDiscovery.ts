@@ -5,6 +5,14 @@ export function selectDevice(devices:Device[],previous=""):string {
   return available.find(d=>d.serial===previous)?.serial??available[0]?.serial??"";
 }
 
+// Preserve the identity of a temporarily unplugged device until another
+// authorized transport actually becomes available.
+export function reconcileDeviceSelection(devices:Device[],previous=""):string {
+  return selectDevice(devices,previous)||previous;
+}
+export function sameDeviceList(a:Device[],b:Device[]):boolean {
+  return a.length===b.length&&a.every((d,i)=>d.serial===b[i].serial&&d.state===b[i].state&&d.model===b[i].model);
+}
 export function needsUsbAuthorization(devices:Device[]):boolean {
   return !selectDevice(devices)&&devices.some(d=>d.state==="unauthorized");
 }

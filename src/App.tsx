@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { discoverDevices, selectDevice, type Device } from "./deviceDiscovery";
+import { reconcileDeviceSelection, sameDeviceList, type Device } from "./deviceDiscovery";
 import { PhoneAuthorization, type PhoneAction } from "./PhoneAuthorization";
 import { AuditBlocked, type Blocker } from "./AuditBlocked";
 import { BatteryWizard } from "./BatteryWizard";
@@ -119,7 +119,9 @@ export default function App() {
   const [phoneAction,setPhoneAction]=useState<PhoneAction|null>(null);
   const [detecting,setDetecting]=useState(false);
   const discoveryRunning=useRef(false);
-  const stopDiscovery=useRef(false);
+  const discoveryQueued=useRef(false);
+  const discoveryMounted=useRef(false);
+  const [discoveryError,setDiscoveryError]=useState("");
 
   const [auditSeconds,setAuditSeconds]=useState(0);
   const [filter,setFilter]=useState("");
@@ -131,6 +133,8 @@ export default function App() {
   const [blocker,setBlocker]=useState<Blocker|null>(null);
   useEffect(()=>{void invoke("select_audit_device",{adbPath:adbPath.trim(),serial:selected}).catch(()=>{});},[selected,adbPath]);
   const [busy,setBusy]=useState(false);
+  const discoveryContext=useRef({adbPath,busy,shutdown});
+  discoveryContext.current={adbPath,busy,shutdown};
   const [batteryOpen,setBatteryOpen]=useState(false);
   const [auditing,setAuditing]=useState(false);
   const [cancelling,setCancelling]=useState(false);
@@ -160,13 +164,20 @@ export default function App() {
     listen<string>("storage-warning",e=>{if(!disposed)setStorageError(e.payload)}).then(f=>{if(disposed)f();else stop=f;}).catch(()=>{});
     return()=>{disposed=true;stop?.()};
   },[]);
+  const historySelection=useRef("");
   useEffect(()=>{
-    let disposed=false;setConfirmDelete(null);setHistory(null);setHistoryMessage("");setStorageError("");setVerification(null);setStandaloneProfile(null);setReport(null);
-    if(detecting||!selectedAuthorized){setHistoryLoading(false);return;}
+    let disposed=false;
+    const key=JSON.stringify([adbPath.trim(),selected]);
+    const changed=historySelection.current!==key;
+    historySelection.current=key;
+    if(changed){setConfirmDelete(null);setHistory(null);setHistoryMessage("");setStorageError("");setVerification(null);setStandaloneProfile(null);setReport(null);}
+    // A temporary loss of the same transport must not clear the report or
+    // unmount a running hardware wizard.
+    if(!selectedAuthorized||discoveryContext.current.busy){setHistoryLoading(false);return;}
     setHistoryLoading(true);
-    invoke<DeviceHistory>("load_device_history",{adbPath:adbPath.trim(),serial:selected}).then(h=>{if(!disposed)applyHistory(h,true);}).catch(e=>{if(!disposed)setStorageError(String(e));}).finally(()=>{if(!disposed)setHistoryLoading(false);});
+    invoke<DeviceHistory>("load_device_history",{adbPath:adbPath.trim(),serial:selected}).then(h=>{if(!disposed)applyHistory(h,changed||!history);}).catch(e=>{if(!disposed)setStorageError(String(e));}).finally(()=>{if(!disposed)setHistoryLoading(false);});
     return()=>{disposed=true};
-  },[selected,adbPath,detecting,selectedAuthorized]);
+  },[selected,adbPath,selectedAuthorized]);
   async function reloadHistory(){try{const h=await fetchHistory();applyHistory(h,false);return h;}catch(e){setStorageError(String(e));return null;}}
   const verificationQueue=useRef<Promise<void>>(Promise.resolve());
   async function saveVerification(result:HardwareVerification,token:string|null|undefined){
@@ -218,31 +229,47 @@ export default function App() {
   function toggleAuto(value:boolean){setAutoUpdate(value);try{localStorage.setItem("windozetrust.autoUpdate",String(value));}catch{}}
   const [logs,setLogs]=useState<string[]>(["Conecta un dispositivo con depuración USB autorizada."]);
   const log=(msg:string)=>setLogs(old=>[...old, new Date().toLocaleTimeString()+"  "+msg]);
-  async function refresh(){
-    if(discoveryRunning.current||auditing)return;
-    discoveryRunning.current=true;stopDiscovery.current=false;
-    setDetecting(true);setBusy(true);setReport(null);setStandaloneProfile(null);setVerification(null);setProfileExportMessage("");
-    try {
-      const result=await discoverDevices({
-        list:()=>invoke<Device[]>("list_devices",{adbPath:adbPath.trim()}),
-        onDevices:items=>{setDevices(items);setSelected(old=>selectDevice(items,old));},
-        onWaiting:waiting=>setPhoneAction(waiting?"usb":null),
-        cancelled:()=>stopDiscovery.current,
-        sleep:ms=>new Promise(resolve=>window.setTimeout(resolve,ms)),
-        now:()=>Date.now(),
-      });
-      if(result==="timeout")log("No se confirmó la autorización USB. Vuelve a detectar los dispositivos.");
-      else if(result==="cancelled")log("Detección cancelada.");
-      else log("Detección de dispositivos finalizada.");
-    } catch(e){setDevices([]);setSelected("");log(String(e));}
-    finally{discoveryRunning.current=false;setDetecting(false);setPhoneAction(null);setBusy(false);}
+  async function refresh(manual=false){
+    const context=discoveryContext.current;
+    if(context.shutdown||(!manual&&context.busy))return;
+    if(discoveryRunning.current){if(manual){discoveryQueued.current=true;setDetecting(true);}return;}
+    discoveryRunning.current=true;
+    if(manual)setDetecting(true);
+    const path=context.adbPath.trim();
+    try{
+      const items=await invoke<Device[]>("list_devices",{adbPath:path});
+      if(!discoveryMounted.current||discoveryContext.current.adbPath.trim()!==path)return;
+      setDevices(old=>sameDeviceList(old,items)?old:items);
+      // A manual refresh is also allowed during a module, but never changes
+      // its selected ADB transport underneath a running operation.
+      if(!discoveryContext.current.busy)setSelected(old=>reconcileDeviceSelection(items,old));
+      setDiscoveryError("");
+      if(manual)log(items.length?"Dispositivos ADB detectados: "+items.length+".":"Ningún dispositivo ADB detectado.");
+    }catch(e){
+      if(discoveryMounted.current&&discoveryContext.current.adbPath.trim()===path){
+        setDiscoveryError(String(e));setDevices(old=>old.length?[]:old);
+        if(manual)log(String(e));
+      }
+    }finally{
+      discoveryRunning.current=false;
+      if(discoveryMounted.current){
+        setDetecting(false);
+        if(discoveryQueued.current){discoveryQueued.current=false;void refresh(true);}
+      }
+    }
   }
   useEffect(()=>{
-    // Defer one tick so React StrictMode's initial effect replay does not
-    // invoke ADB twice. The configured ADB path has already been restored.
-    const timer=window.setTimeout(()=>void refresh(),0);
-    return()=>{window.clearTimeout(timer);stopDiscovery.current=true;};
+    discoveryMounted.current=true;
+    const initial=window.setTimeout(()=>void refresh(),0);
+    const timer=window.setInterval(()=>void refresh(),3000);
+    return()=>{discoveryMounted.current=false;discoveryQueued.current=false;window.clearTimeout(initial);window.clearInterval(timer);};
   },[]);
+  // Recheck immediately when leaving a module, or after editing the ADB path.
+  useEffect(()=>{
+    if(busy||shutdown)return;
+    const timer=window.setTimeout(()=>void refresh(),250);
+    return()=>window.clearTimeout(timer);
+  },[busy,adbPath,shutdown]);
   async function scan(partialMode=false){
     setBusy(true);setAuditing(true);setCancelling(false);setBlocker(null);setReport(null);setProfileExportMessage("");setProgress("Inventario y configuración");log("Iniciando pruebas locales…");
     try {
@@ -292,11 +319,11 @@ export default function App() {
   const pkgProgress=progress.match(/^Paquetes (\d+)\/(\d+) ·/);
   return <div className="shell">
     <AuditBlocked blocker={blocker} onClose={()=>setBlocker(null)} onRetry={()=>void scan()} onContinue={()=>void scan(true)}/>
-    <PhoneAuthorization action={phoneAction} cancelling={cancelling} onCancel={()=>{if(phoneAction==="usb"){stopDiscovery.current=true;setPhoneAction(null);}else void cancelAudit();}}/>
+    <PhoneAuthorization action={phoneAction} cancelling={cancelling} onCancel={()=>{if(phoneAction==="usb")setPhoneAction(null);else void cancelAudit();}}/>
     <header><div className="brand"><ShieldCheck size={30}/><div><h1>WindozeTrust</h1><p>ANDROID SECURITY & PRIVACY · 0.1.0</p></div></div><ThemeControls /></header>
     <div className="layout">
-      <aside className="panel sidebar"><h2><Smartphone size={16}/> Dispositivos</h2><label htmlFor="adb">Ruta de ADB (opcional)</label><input id="adb" placeholder="adb en PATH o ruta a adb.exe" value={adbPath} disabled={busy} onChange={e=>{setAdbPath(e.target.value);try{localStorage.setItem("windozetrust.adbPath",e.target.value);}catch{}setDevices([]);setSelected("");setReport(null);setStandaloneProfile(null);setProfileExportMessage("")}}/><button disabled={busy} onClick={refresh}><RefreshCw size={15}/> {detecting?"Detectando…":"Detectar dispositivos"}</button>
-      {devices.length===0&&!detecting&&<p className="muted">Sin dispositivos detectados</p>}
+      <aside className="panel sidebar"><h2><Smartphone size={16}/> Dispositivos</h2><label htmlFor="adb">Ruta de ADB (opcional)</label><input id="adb" placeholder="adb en PATH o ruta a adb.exe" value={adbPath} disabled={busy} onChange={e=>{setAdbPath(e.target.value);try{localStorage.setItem("windozetrust.adbPath",e.target.value);}catch{}setDiscoveryError("");setDevices([]);setSelected("");setReport(null);setStandaloneProfile(null);setProfileExportMessage("")}}/><button disabled={!!shutdown} onClick={()=>void refresh(true)}><RefreshCw size={15}/> {detecting?"Detectando…":"Detectar dispositivos"}</button>
+      {discoveryError&&<p className="battery-warning" role="alert">{discoveryError}</p>}{devices.length===0&&!detecting&&<p className="muted">Sin dispositivos detectados. Conecta el cable USB y activa la depuración; se comprobará automáticamente.</p>}{devices.some(d=>d.state==="unauthorized")&&<p className="battery-warning">Desbloquea el teléfono y acepta la autorización de depuración USB.</p>}{busy&&<p className="muted">La detección manual no cambia el terminal de una operación activa.</p>}
       {devices.map(d=><button key={d.serial} title={d.serial} className={"device "+(selected===d.serial?"chosen":"")} disabled={busy||d.state!=="device"} onClick={()=>{if(d.serial!==selected){setSelected(d.serial);setReport(null);setStandaloneProfile(null);setVerification(null);setProfileExportMessage("");}}}><Smartphone size={18}/><span>{d.model||d.serial}<small>{d.state==="device"?(/:|_adb-tls|\.local$/.test(d.serial)?"Conectado · Wi-Fi":"Conectado · USB"):d.state==="unauthorized"?"Pendiente de autorización":d.state==="offline"?"Sin conexión":d.state}</small></span></button>)}
       <section className="sidebar-updates"><h2><Smartphone size={16}/> Módulos</h2><button disabled={busy||updating||historyLoading||!selectedAuthorized} onClick={()=>void startHardware()}><Smartphone size={17}/> Auditoría de hardware</button><button disabled={busy||updating||historyLoading||!selectedAuthorized} onClick={()=>{setBatteryOpen(true);setBusy(true);}}><BatteryCharging size={17}/> Prueba de batería</button>{historyLoading&&<p className="muted">Recuperando auditorías guardadas…</p>}{profile&&<small>{verification?.complete?"Hardware: fase 2 guardada":verification?"Hardware: fase 2 en curso":"Hardware: fase 1 disponible"}</small>}</section>
       <section className="sidebar-updates"><h2><RefreshCw size={16}/> Actualizaciones</h2><button disabled={busy||updating} onClick={updateNow}><RefreshCw size={15}/>{updating?"Actualizando…":update?.prepared?"Buscar actualizaciones":"Preparar analizadores"}</button><label className="auto-update"><input type="checkbox" checked={autoUpdate} disabled={busy||updating} onChange={e=>toggleAuto(e.target.checked)}/> Comprobar al iniciar (cada 24 h)</label>{!update?.prepared&&!updating&&<p className="muted">La preparación inicial descarga un entorno Python privado, los motores y las bases públicas. No requiere instalar Python ni Git.</p>}{updateNames.map(item=>{const x=update?.state.sources[item.id];const stale=item.id!=="engines"&&!!x?.last_success&&Date.now()/1000-x.last_success>7*86400;return <details className="check-result" key={item.id}><summary><strong>{item.name}</strong><span className={"check-status "+(x?.error||stale?"warning":x?.last_success?"pass":"unknown")}>{x?.error?"Error · revisar":stale?"Desactualizado":x?.last_success?"Actualizado":item.id==="hardware"?"Integrado":"Sin datos"}</span></summary><p>Última actualización: {dateOf(x?.last_success)}</p><p>Último intento: {dateOf(x?.last_attempt)}</p>{x?.revision&&<pre>{x.revision}</pre>}{x?.error&&<p>{x.error}</p>}{item.id==="hardware"&&<button disabled={busy||updating} onClick={updateHardwareNow}>Actualizar solo el catálogo</button>}</details>})}<p className="muted">APKiD: desactivado en la auditoría.</p>{(updateError||update?.error)&&<p role="alert">{updateError||update?.error}</p>}{updating&&<div className="update-progress" role="status"><p>{updateProgress?(({engines:"Motores",quark:"Quark",exodus:"Exodus",cve:"OSV / KEV",nvd:"NVD",hardware:"Catálogo de hardware",cleanup:"Finalizando",starting:"Iniciando"} as Record<string,string>)[updateProgress.stage]??updateProgress.stage):"Comprobando…"}</p><progress max={updateProgress?.total??5} value={updateProgress?.completed}/><p className="muted">{updateProgress?updateProgress.completed+"/"+updateProgress.total+" fases completadas · "+Math.floor(updateProgress.elapsed_seconds/60)+":"+String(updateProgress.elapsed_seconds%60).padStart(2,"0"):"Inicializando"}</p>{updateProgress&&<p className="muted update-detail">{updateProgress.detail}</p>}</div>}</section><SyncPanel/></aside>
