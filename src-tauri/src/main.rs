@@ -146,6 +146,26 @@ async fn save_hardware_verification(app:tauri::AppHandle,adb_path:String,serial:
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
+async fn delete_device_history(app:tauri::AppHandle,adb_path:String,serial:String,token:String)->Result<usize,String>{
+    let db=database_root(&app)?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;check_open(&app)?;
+     if guard.is_some(){return Err("Termina la operación en curso antes de borrar el historial.".into());}*guard=Some(cancel.clone());}
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{
+        let _audit_guard=audit_guard;
+        let sync=app.state::<SyncControl>();let _sync=sync.0.try_lock().map_err(|_|"Hay una sincronización en curso; espera a que termine.")?;
+        let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;
+        let id=device_db::identify(&adb_path,&serial)?.ok_or("No se pudo identificar el terminal")?;
+        if id.token()!=token{return Err("El terminal o el firmware han cambiado; no se ha borrado ningún registro.".into());}
+        if cancel.load(Ordering::Relaxed){return Err("Operación cancelada.".into());}
+        let deleted=device_db::delete_device_history(&db,&id)?;
+        // Forget transient cached observations and prior failed-attempt report.
+        *session=audit_session::Session::default();session.select(&adb_path,&serial);
+        Ok(deleted)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn sync_status(app:tauri::AppHandle)->Result<device_sync::Status,String>{
     let db=database_root(&app)?;
     tauri::async_runtime::spawn_blocking(move||device_sync::status(&db)).await.map_err(|e|e.to_string())?
@@ -312,7 +332,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }

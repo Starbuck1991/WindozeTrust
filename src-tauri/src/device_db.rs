@@ -145,6 +145,18 @@ pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
     Ok(History{token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
 }
+/// Forget all local audit records for exactly this physical device, across
+/// firmware versions. The remote replication API has no deletion operation.
+pub fn delete_device_history(root:&Path,id:&Identity)->Result<usize,String>{
+    let mut conn=open(root)?;
+    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+    // Acknowledgements reference sync_id, without ON DELETE CASCADE.
+    tx.execute("DELETE FROM sync_ack WHERE record_id IN (SELECT sync_id FROM records WHERE device_id=?1)",params![id.key]).map_err(err)?;
+    let count=tx.execute("DELETE FROM records WHERE device_id=?1",params![id.key]).map_err(err)?;
+    tx.execute("DELETE FROM devices WHERE id=?1",params![id.key]).map_err(err)?;
+    tx.commit().map_err(err)?;
+    Ok(count)
+}
 pub fn read_record(root:&Path,id:&Identity,row:i64)->Result<Value,String>{
     let conn=open(root)?;
     let (kind,at,payload):(String,String,String)=conn.query_row("SELECT kind,recorded_at,payload FROM records WHERE id=?1 AND device_id=?2",params![row,id.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?.ok_or("Registro no encontrado para este terminal")?;
@@ -161,6 +173,26 @@ mod tests{
         assert_eq!(a.key,b.key);assert_ne!(a.token(),b.token());
         assert!(identity_from("192.168.1.4:5555","unknown","","OEM","Phone","p","fw").is_none());
         assert_ne!(a.key,identity_from("ABC12346","ABC12346","","OEM","Phone","p","fw").unwrap().key);
+    }
+    #[test]fn delete_history_only_for_selected_physical_device(){
+        let tmp=tempfile::tempdir().unwrap();
+        let a=id("ABC12345","fw1");let changed=id("ABC12345","fw2");let b=id("ABC12346","fw1");
+        save_profile(tmp.path(),&a,&profile("first",false)).unwrap();
+        save_profile(tmp.path(),&changed,&profile("second",false)).unwrap();
+        save_security(tmp.path(),&a,&serde_json::json!({"privacy":{"score":42}})).unwrap();
+        save_verification(tmp.path(),&a,&serde_json::json!({"schema":1,"profile_collected_at":"first","completed_at":"2026-01-01","entries":[],"complete":true})).unwrap();
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{}})).unwrap();
+        save_profile(tmp.path(),&b,&profile("other",false)).unwrap();
+        let conn=open(tmp.path()).unwrap();
+        conn.execute("INSERT INTO sync_ack(destination,record_id,revision) SELECT 'test',sync_id,1 FROM records",[]).unwrap();drop(conn);
+        assert_eq!(delete_device_history(tmp.path(),&a).unwrap(),5);
+        assert!(history(tmp.path(),&a).unwrap().records.is_empty());
+        assert!(history(tmp.path(),&changed).unwrap().records.is_empty());
+        assert!(reusable(tmp.path(),&a).unwrap().is_none());
+        assert_eq!(history(tmp.path(),&b).unwrap().records.len(),1);
+        let conn=open(tmp.path()).unwrap();
+        let ack:i64=conn.query_row("SELECT COUNT(*) FROM sync_ack",[],|r|r.get(0)).unwrap();
+        assert_eq!(ack,1);
     }
     #[test]fn history_persists_and_separates_firmware_and_terminal(){
         let tmp=tempfile::tempdir().unwrap();let a=id("ABC12345","fw1");let b=id("ABC12346","fw1");let changed=id("ABC12345","fw2");
