@@ -167,6 +167,9 @@ fn refresh_ok(s:&Sample)->bool{
 }
 fn audio_ok(s:&Sample)->bool{s.media_volume==Some(0)}
 fn conditions_ok(s:&Sample)->bool{brightness_ok(s)&&refresh_ok(s)&&audio_ok(s)}
+fn valid_start(soc:Option<f64>,target:u8)->bool{
+    soc.is_some_and(|n|n.is_finite()&&n<=100.0&&n>target as f64)
+}
 fn safety(s:&Sample,target:u8)->Option<&'static str>{
     if s.plugged!=Some(false){return Some("Alimentación externa o estado no verificable");}
     if s.temperature_c.is_none_or(|t|t>=45.0){return Some("Temperatura de batería ≥45 °C o no verificable");}
@@ -236,7 +239,7 @@ pub struct Progress{phase:String,detail:String,latest:Option<Sample>,metrics:Opt
 fn emit_phase(emit:&dyn Fn(Progress),phase:&str,detail:&str){emit(Progress{phase:phase.into(),detail:detail.into(),latest:None,metrics:None});}
 #[derive(Serialize)]
 pub struct Report{
-    methodology:String,workload_hash:String,helper_hash:String,device:Probe,mode:String,start_target:u8,end_target:u8,
+    methodology:String,workload_hash:String,helper_hash:String,device:Probe,mode:String,start_target:Option<f64>,recommended_start:u8,end_target:u8,
     connection_mode:String,commercial_mah:Option<f64>,metrics:Metrics,comparisons:Value,reason:String,restoration:Vec<String>,
     samples:Vec<Sample>,csv_path:String,json_path:String,limitations:Vec<String>,
 }
@@ -410,12 +413,12 @@ fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>)->Value{
     json!(out)
 }
 pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&dyn Fn(Progress))->Result<Report,String>{
-    let (start,target)=config.levels()?;
+    let (recommended_start,target)=config.levels()?;
     if config.legacy&&!config.legacy_consent{return Err("Se necesita autorización explícita para ADB TCP/IP tradicional.".into());}
     if APK.is_empty(){return Err("Este ejecutable no contiene el reproductor Android. Instala el paquete compilado por CI.".into());}
-    let mut p=probe(path,usb)?;
+    let p=probe(path,usb)?;
     let ip=p.ip.clone().ok_or("No se detectó una dirección IPv4 privada de Wi-Fi: conecta el teléfono a la misma LAN que el PC.")?;
-    if p.soc.is_none_or(|n|(n-start as f64).abs()>0.01){return Err(format!("Ajusta el nivel inicial a {start} % antes de comenzar."));}
+    if !valid_start(p.soc,target){return Err(format!("El nivel inicial debe estar disponible y ser superior al objetivo de descarga ({target} %)."));}
     if p.temperature_c.is_none_or(|n|n>=45.0){return Err("Temperatura no segura o no disponible.".into());}
     if p.plugged!=Some(true){return Err("Conecta inicialmente el teléfono mediante USB y verifica la telemetría de alimentación.".into());}
     // Unique local path plus device-side witness, never identifying another phone by model alone.
@@ -460,21 +463,12 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
         c.installed=true; // cleanup even if ADB is interrupted after package installation
         let result=call(path,&["-s",&c.endpoint,"install",apk_path.to_str().ok_or("Ruta APK inválida")?],60,Some(cancel))?;
         if !result.contains("Success"){return Err(format!("Instalación del reproductor rechazada: {result}"));}
-        if start==100&&p.status!=Some(5){emit_phase(emit,"waiting_full","100 % mostrado; esperando confirmación de carga completa (estado FULL). Si el controlador no la publica, cancela para no iniciar con una condición incierta.");
-            let at=Instant::now();loop{
-                if cancel.load(Ordering::Relaxed){return Err("Cancelado".into());}
-                let state=charge_status(path,&c.endpoint,Some(cancel))?;
-                if state.soc==Some(100.0)&&state.status==Some(5){p.status=Some(5);break;}
-                if state.plugged!=Some(true)||at.elapsed()>Duration::from_secs(1200){return Err("No se confirmó carga completa. Mantén el cargador conectado hasta FULL.".into());}
-                wait_cancel(cancel,Duration::from_secs(5));
-            }
-        }
         emit_phase(emit,"unplug","Desconecta físicamente el USB y cualquier cargador. Desbloquea el teléfono; la prueba comenzará al detectar que no recibe alimentación.");
         let now=Instant::now();
         loop{
             if cancel.load(Ordering::Relaxed){return Err("Cancelado".into());}
             let status=charge_status(path,&c.endpoint,Some(cancel))?;
-            if status.plugged==Some(false){if status.soc!=Some(start as f64){return Err("El porcentaje inicial cambió antes de la prueba. Vuelve a preparar el teléfono.".into());}break;}
+            if status.plugged==Some(false){if !valid_start(status.soc,target){return Err(format!("El nivel real tras desconectar debe ser superior al objetivo ({target} %)."));}if status.temperature_c.is_none_or(|t|t>=45.0){return Err("Temperatura no segura o no disponible tras desconectar.".into());}break;}
             if now.elapsed()>Duration::from_secs(300){return Err("No se confirmó la desconexión de la alimentación externa.".into());}
             wait_cancel(cancel,Duration::from_secs(2));
         }
@@ -505,14 +499,14 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
                     last_good_device=s.device_elapsed_ms;bad_since=None;
                     // During player startup never count the initializing samples.
                     if samples.is_empty()&&!s.workload&&s.reason=="initializing"&&started.elapsed()<Duration::from_secs(15){wait_cancel(cancel,Duration::from_secs(1));continue;}
-                    if samples.is_empty()&&s.soc!=Some(start as f64){return Err("Nivel inicial de la carga de trabajo distinto del objetivo".into());}
+                    if samples.is_empty()&&!valid_start(s.soc,target){return Err(format!("No se obtuvo una muestra inicial válida por encima del objetivo ({target} %)."));}
                     let reason=safety(&s,target);
                     csv_sample(&mut writer,&s)?;samples.push(s.clone());
                     let m=metrics(&samples,target);emit(Progress{phase:"running".into(),detail:"Prueba en curso".into(),latest:Some(s),metrics:Some(m)});
                     if let Some(reason)=reason{return Ok(reason.into());}
                 },
                 _=>{
-                    if samples.is_empty()&&started.elapsed()<Duration::from_secs(15){wait_cancel(cancel,Duration::from_secs(1));continue;}
+                    if samples.is_empty(){if started.elapsed()<Duration::from_secs(15){wait_cancel(cancel,Duration::from_secs(1));continue;}return Err("No se obtuvo una muestra inicial válida de la carga de trabajo.".into());}
                     let at=*bad_since.get_or_insert_with(Instant::now);
                     let s=Sample{utc:chrono::Utc::now().to_rfc3339(),elapsed_s:next,reason:"ADB sin datos o instantánea repetida".into(),..Sample::default()};
                     csv_sample(&mut writer,&s)?;samples.push(s.clone());
@@ -533,10 +527,10 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial);
-    let report=Report{methodology:"WT-BATTERY-1.2; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.2; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
-        workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:start,end_target:target,
+    let report=Report{methodology:"WT-BATTERY-1.3; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.2; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
+        workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:m.initial_soc,recommended_start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,samples,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
-        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
+        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
     let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
     serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
     Ok(report)
@@ -545,6 +539,14 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
 mod tests{
     use super::*;
     fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),brightness_system_raw:Some(128),brightness_mode:Some(0),brightness_verified:Some(true),refresh_hz:Some(60.0),refresh_verified:Some(true),refresh_min_hz:Some(60.0),refresh_peak_hz:Some(60.0),media_volume:Some(0),..Sample::default()}}
+    #[test]fn partial_charge_start_and_capacity(){
+        assert!(valid_start(Some(99.0),20));assert!(valid_start(Some(75.0),60));assert!(valid_start(Some(25.0),20));
+        assert!(!valid_start(Some(20.0),20));assert!(!valid_start(Some(19.0),20));assert!(!valid_start(None,20));
+        let v=(0..=1422).map(|i|{let f=i as f64/1422.0;s(i as f64*10.0,99.0-79.0*f,1000.0,4_950_000.0-3_950_000.0*f)}).collect::<Vec<_>>();
+        let m=metrics(&v,20);assert_eq!(m.initial_soc,Some(99.0));assert_eq!(m.final_soc,Some(20.0));
+        assert!((m.capacity_current_mah.unwrap()-5000.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);
+        assert!(metrics(&[s(0.0,25.0,1000.0,1250000.0),s(5.0,24.0,1000.0,1248500.0)],20).capacity_current_mah.is_none());
+    }
     #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-i as f64/18.0,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
         let m=metrics(&v,80);assert!((m.charge_integrated_mah.unwrap()-1000.0).abs()<0.001);assert!((m.energy_integrated_wh.unwrap()-4.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);}
     #[test]fn variable_irregular_current(){
