@@ -6,7 +6,7 @@ use std::{fs,io::Write,net::Ipv4Addr,path::{Path,PathBuf},sync::atomic::{AtomicB
 use sha2::{Sha256,Digest};
 const PACKAGE:&str="org.windozetrust.batterytest";
 const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
-const VIDEO_HASH:&str="e19a727812e957e22669e66b6b27c8c03eb9d605bc039b8c9bf25a08cdd89ad6";
+const VIDEO_HASH:&str="3e36cae32e27449f75d5af92c4e46e8448270251e0ad9679157d9d751e365505";
 const PROBE:&str=r#"
 echo WT_BATTERY
 dumpsys battery
@@ -527,7 +527,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial);
-    let report=Report{methodology:"WT-BATTERY-1.3; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.2; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
+    let report=Report{methodology:"WT-BATTERY-1.4; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; aplicación auxiliar 1.3; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:m.initial_soc,recommended_start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,samples,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
         limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};

@@ -60,9 +60,21 @@ public final class BatteryActivity extends Activity {
         }
         getWindow().setAttributes(p);
         getWindow().getDecorView().setSystemUiVisibility(5894);
-        video=new VideoView(this);
+        // Center-crop the fixed 16:9 workload to cover the display without stretching
+        // or leaving permanent letterbox/pillarbox bands on OLED devices.
+        video=new VideoView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int w=View.MeasureSpec.getSize(widthSpec), h=View.MeasureSpec.getSize(heightSpec);
+                if(w<=0||h<=0){super.onMeasure(widthSpec,heightSpec);return;}
+                if((long)w*1080>=(long)h*1920)
+                    setMeasuredDimension(w,(int)Math.ceil(w*1080.0/1920.0));
+                else
+                    setMeasuredDimension((int)Math.ceil(h*1920.0/1080.0),h);
+            }
+        };
         android.widget.FrameLayout layout=new android.widget.FrameLayout(this);
         layout.setBackgroundColor(0xff000000);
+        layout.setClipChildren(true);layout.setClipToPadding(true);
         android.widget.FrameLayout.LayoutParams vp=new android.widget.FrameLayout.LayoutParams(-1,-1,Gravity.CENTER);
         layout.addView(video,vp);setContentView(layout);
         IntentFilter filter=new IntentFilter("org.windozetrust.batterytest.HEARTBEAT");

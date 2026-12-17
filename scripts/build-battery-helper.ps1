@@ -8,7 +8,7 @@ $tools=Join-Path $sdk 'build-tools/35.0.0'
 if (-not (Test-Path $platform) -or -not (Test-Path $tools)) { throw 'Install Android SDK platform 35 and build-tools 35.0.0' }
 $source=Join-Path $root 'battery-helper'
 $video=Join-Path $source 'res/raw/workload.mp4'
-if ((Get-FileHash $video -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'e19a727812e957e22669e66b6b27c8c03eb9d605bc039b8c9bf25a08cdd89ad6') { throw 'Battery workload hash mismatch' }
+if ((Get-FileHash $video -Algorithm SHA256).Hash.ToLowerInvariant() -ne '3e36cae32e27449f75d5af92c4e46e8448270251e0ad9679157d9d751e365505') { throw 'Battery workload hash mismatch' }
 $build=Join-Path ([IO.Path]::GetTempPath()) ('wt-battery-'+[Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $build | Out-Null
 function Exec([string]$exe,[string[]]$arguments) { & $exe @arguments; if ($LASTEXITCODE -ne 0) { throw "$exe failed: $LASTEXITCODE" } }
