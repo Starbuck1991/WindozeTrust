@@ -8,7 +8,7 @@ const PKG:&str="org.windozetrust.batterytest";
 const MAX:u64=128*1024*1024;
 #[derive(Serialize,Deserialize)]
 pub struct Baseline{serial:String,kind:String,start:i64,ids:Vec<u64>,media_available:bool,pub launch_note:String}
-#[derive(Serialize)]
+#[derive(Serialize,Deserialize)]
 pub struct Capture{pub width:u32,pub height:u32,pub format:String,pub fps:Option<f64>,pub duration_seconds:Option<f64>,pub source:String}
 #[derive(Serialize)]
 pub struct Evidence{pub captures:Vec<Capture>,pub runtime:Option<String>,pub active_camera_ids:Vec<String>,pub notes:Vec<String>,pub processing_signals:Vec<String>}
@@ -140,6 +140,78 @@ pub fn finish(path:&str,serial:&str,base:Baseline)->Result<Evidence,String>{
         if ev.captures.is_empty(){ev.notes.push("No se detectó un archivo nuevo guardado desde el inicio. Espera al guardado y vuelve a recoger evidencias.".into());}
         ev.notes.push("Las dimensiones del archivo no prueban resolución óptica nativa. Binning/interpolación/EIS efectivos requieren evidencia explícita del procesamiento; el modo seleccionado no basta.".into());
     }Ok(ev)
+}
+
+#[derive(Serialize,Deserialize)]
+pub struct CameraInfo{pub id:String,pub parent:String,pub facing:String,pub photo:Vec<String>,pub photo_max:Vec<String>,pub video:Vec<String>,pub fps:Vec<u32>,pub eis:bool}
+#[derive(Serialize,Deserialize)]
+pub struct CameraRequest{pub logical:String,pub physical:String,pub kind:String,pub width:u32,pub height:u32,pub fps:u32,pub maximum:bool}
+#[derive(Serialize)]
+pub struct CameraTestResult{pub available:bool,pub detail:String,pub evidence:Option<Evidence>,pub frames:u32,pub eis_mode:Option<i32>,pub physical_ids:Vec<String>}
+fn valid_id(id:&str)->bool{(1..=64).contains(&id.len())&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b"._-".contains(&b))}
+pub fn camera_install(path:&str,serial:&str)->Result<(),String>{
+    let installed=shell(path,serial,&format!("pm list packages {PKG}"))?;
+    if installed.lines().any(|l|l.trim()==format!("package:{PKG}")){return Err("Ya hay un auxiliar WindozeTrust instalado; no se sobrescribe ni se elimina.".into());}
+    let dir=tempfile::tempdir().map_err(|e|e.to_string())?;
+    let apk=dir.path().join("helper.apk");std::fs::write(&apk,APK).map_err(|e|e.to_string())?;
+    let out=adb::run(path,&["-s",serial,"install",apk.to_str().ok_or("Ruta temporal inválida")?])?;
+    if !out.contains("Success"){return Err("No se pudo instalar el auxiliar Camera2.".into());}Ok(())
+}
+pub fn camera_grant(path:&str,serial:&str)->Result<(),String>{
+    let out=shell(path,serial,&format!("pm grant {PKG} android.permission.CAMERA"))?;
+    if out.contains("Exception")||out.contains("Error"){return Err("Android no concedió el permiso de cámara al auxiliar.".into());}Ok(())
+}
+fn helper_request(path:&str,serial:&str,request:Option<&CameraRequest>)->Result<serde_json::Value,String>{
+    let temp=tempfile::tempdir().map_err(|e|e.to_string())?;
+    let token=format!("wt{}{}",chrono::Utc::now().timestamp_millis(),temp.path().file_name().and_then(|v|v.to_str()).unwrap_or("probe").replace('.',""));
+    if token.len()>80||!token.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-'){return Err("Identificador de prueba inválido.".into());}
+    let kind=request.map(|r|r.kind.as_str()).unwrap_or("inventory");
+    if !matches!(kind,"inventory"|"sensor"|"photo"|"video"|"eis"){return Err("Tipo de prueba inválido.".into());}
+    let mut command=format!("am start -n {PKG}/.CameraProbeActivity --es wt_token {token} --es wt_kind {kind}");
+    if let Some(r)=request{
+        if !valid_id(&r.logical)||(!r.physical.is_empty()&&!valid_id(&r.physical))||r.width>20000||r.height>20000||r.fps>120||r.fps==0{return Err("Parámetros Camera2 inválidos.".into());}
+        command.push_str(&format!(" --es wt_logical {} --ei wt_width {} --ei wt_height {} --ei wt_fps {} --ez wt_max {}",r.logical,r.width,r.height,r.fps,r.maximum));
+        if !r.physical.is_empty(){command.push_str(&format!(" --es wt_physical {}",r.physical));}
+    }
+    shell(path,serial,&format!("am force-stop {PKG}"))?;
+    let launch=shell(path,serial,&command)?;
+    if launch.contains("Error")||launch.contains("Exception"){return Err("No se pudo iniciar el auxiliar Camera2.".into());}
+    let began=Instant::now();
+    loop{
+        let poll=format!("run-as {PKG} cat files/{token}.json");
+        if let Ok(raw)=shell(path,serial,&poll){
+            if let Ok(value)=serde_json::from_str::<serde_json::Value>(&raw){
+                let _=shell(path,serial,&format!("run-as {PKG} rm -f files/{token}.json"));
+                let _=shell(path,serial,&format!("am force-stop {PKG}"));
+                return Ok(value);
+            }
+        }
+        if began.elapsed()>Duration::from_secs(30){let _=shell(path,serial,&format!("am force-stop {PKG}"));return Err("No respondió el auxiliar Camera2. Desbloquea el teléfono, comprueba los avisos de instalación y permisos y vuelve a intentarlo.".into());}
+        thread::sleep(Duration::from_millis(450));
+    }
+}
+pub fn camera_inventory(path:&str,serial:&str)->Result<Vec<CameraInfo>,String>{
+    let raw=helper_request(path,serial,None)?;
+    if raw["status"]!="ok"{return Err(raw["detail"].as_str().unwrap_or("No se pudo inventariar Camera2").to_owned());}
+    serde_json::from_value(raw["cameras"].clone()).map_err(|e|format!("Inventario Camera2 inválido: {e}"))
+}
+pub fn camera_test(path:&str,serial:&str,request:&CameraRequest)->Result<CameraTestResult,String>{
+    let start=shell(path,serial,"date +%s")?.trim().parse::<i64>().map_err(|_|"No se pudo obtener la hora del teléfono")?;
+    let raw=helper_request(path,serial,Some(request))?;
+    if raw["status"]!="ok"{return Ok(CameraTestResult{available:false,detail:raw["detail"].as_str().unwrap_or("El HAL no permitió la prueba").to_owned(),evidence:None,frames:0,eis_mode:None,physical_ids:vec![]});}
+    if raw["logical"].as_str()!=Some(request.logical.as_str())||raw["physical"].as_str()!=Some(request.physical.as_str()){return Err("El resultado no corresponde a la cámara solicitada.".into());}
+    let frames=raw["frames"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+    let physical_ids:Vec<String>=serde_json::from_value(raw["active"].clone()).unwrap_or_default();
+    let mut ev=Evidence{captures:serde_json::from_value(raw["captures"].clone()).map_err(|e|e.to_string())?,runtime:None,active_camera_ids:vec![request.logical.clone()],notes:vec![],processing_signals:serde_json::from_value(raw["signals"].clone()).unwrap_or_default()};
+    ev.active_camera_ids.extend(physical_ids.iter().cloned());
+    let eis_mode=raw["eis_mode"].as_i64().filter(|v|*v>=0&&*v<=2).map(|v|v as i32);
+    if let Some(mode)=eis_mode{ev.processing_signals.push(format!("Camera2 CaptureResult CONTROL_VIDEO_STABILIZATION_MODE={mode}"));}
+    ev.notes.push(format!("Camera2: cámara lógica {}; {}. Fotogramas con CaptureResult: {frames}.",request.logical,if request.physical.is_empty(){"salida lógica".to_owned()}else{format!("salida solicitada explícitamente al sensor físico {}",request.physical)}));
+    if !request.physical.is_empty(){ev.notes.push(if physical_ids.contains(&request.physical){"El sensor físico solicitado aparece en los resultados de captura.".into()}else{"La salida física fue solicitada, pero el HAL no facilitó una identificación física explícita en CaptureResult.".into()});}
+    if matches!(request.kind.as_str(),"video"|"eis"){ev.notes.push("El vídeo se generó mediante Camera2 y MediaRecorder, sin audio. EIS informado no demuestra la eficacia óptica ni los modos exclusivos de la cámara del fabricante.".into());}
+    let logs=shell(path,serial,"logcat -d -b main -b system -v epoch -t 30000 | grep -iE 'NormalPipe|binning|remosaic'").unwrap_or_default();
+    ev.runtime=technical_profile::camera_runtime(&filtered_logs(&logs,start));
+    Ok(CameraTestResult{available:frames>0||!ev.captures.is_empty(),detail:"Prueba Camera2 finalizada.".into(),evidence:Some(ev),frames,eis_mode,physical_ids})
 }
 pub fn pattern_start(path:&str,serial:&str)->Result<(),String>{
     let installed=shell(path,serial,&format!("pm list packages {PKG}"))?;
