@@ -1,0 +1,434 @@
+//! Optional, isolated discharge experiment. Does not modify audit scores.
+use crate::adb;
+use serde::{Deserialize,Serialize};
+use serde_json::{Value,json};
+use std::{fs,io::Write,net::Ipv4Addr,path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering},thread,time::{Duration,Instant}};
+use sha2::{Sha256,Digest};
+const PACKAGE:&str="org.windozetrust.batterytest";
+const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
+const VIDEO_HASH:&str="e19a727812e957e22669e66b6b27c8c03eb9d605bc039b8c9bf25a08cdd89ad6";
+const PROBE:&str=r#"
+echo WT_BATTERY
+dumpsys battery
+echo WT_PROPERTIES
+dumpsys batteryproperties 2>/dev/null | head -80
+echo WT_SYS
+for p in /sys/class/power_supply/*; do
+ [ -d "$p" ] || continue
+ name=$(basename "$p")
+ type=$(cat "$p/type" 2>/dev/null)
+ printf "WT_SUPPLY\t%s\t%s\n" "$name" "$type"
+ for key in charge_counter charge_full charge_full_design current_now current_avg voltage_now energy_now capacity temp cycle_count status health technology; do
+  if v=$(cat "$p/$key" 2>/dev/null); then printf "WT_VALUE\t%s\t%s\t%s\n" "$name" "$key" "$v"; fi
+ done
+done
+echo WT_IP
+ip -o -4 addr show 2>/dev/null
+"#;
+#[derive(Clone,Serialize,Deserialize,Debug,Default)]
+pub struct Probe {
+    model:String,manufacturer:String,ip:Option<String>,soc:Option<f64>,plugged:Option<bool>,temperature_c:Option<f64>,status:Option<i64>,
+    charge_counter_uah:Option<f64>,sys_counter_uah:Option<f64>,sys_counter_source:Option<String>,sys_energy_uwh:Option<f64>,sys_energy_source:Option<String>,design_mah:Option<f64>,controller_full_mah:Option<f64>,
+    sources:Vec<String>,secure_available:bool,
+}
+fn call(path:&str,args:&[&str],secs:u64,cancel:Option<&AtomicBool>)->Result<String,String>{
+    let (code,out,err)=adb::capture_cancel(if path.is_empty(){"adb"}else{path},args,Duration::from_secs(secs),cancel)?;
+    if code!=0{return Err(format!("ADB ({code}): {}",err.trim().chars().take(400).collect::<String>()));}
+    Ok(out)
+}
+fn shell(path:&str,serial:&str,cmd:&str,secs:u64,cancel:Option<&AtomicBool>)->Result<String,String>{
+    call(path,&["-s",serial,"shell",cmd],secs,cancel)
+}
+fn getprop(path:&str,serial:&str,key:&str)->String{
+    shell(path,serial,&format!("getprop {key}"),5,None).unwrap_or_default().trim().chars().take(100).collect()
+}
+fn local_ip(ip:&str)->Option<Ipv4Addr>{ip.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)}
+fn parse_probe(raw:&str)->Probe{
+    let mut p=Probe::default();let mut external=[None,None,None];let mut scale=100.0;
+    let mut section="";let mut supply=std::collections::BTreeMap::new();
+    let mut counters=Vec::new();let mut energies=Vec::new();let mut full=Vec::new();let mut design=Vec::new();
+    for l in raw.lines().map(str::trim){
+        if ["WT_BATTERY","WT_PROPERTIES","WT_SYS","WT_IP"].contains(&l){section=l;continue;}
+        if section=="WT_BATTERY"{
+            if let Some((k,v))=l.split_once(':'){
+                let v=v.trim();match k.trim(){
+                    "AC powered"=>external[0]=v.parse::<bool>().ok(),
+                    "USB powered"=>external[1]=v.parse::<bool>().ok(),
+                    "Wireless powered"=>external[2]=v.parse::<bool>().ok(),
+                    "level"=>p.soc=v.parse::<f64>().ok().filter(|n|(0.0..=100000.0).contains(n)),
+                    "scale"=>scale=v.parse::<f64>().ok().filter(|n|*n>0.0).unwrap_or(100.0),
+                    "temperature"=>p.temperature_c=v.parse::<f64>().ok().map(|n|n/10.0).filter(|n|(-20.0..=100.0).contains(n)),
+                    "status"=>p.status=v.parse::<i64>().ok(),
+                    "Charge counter"=>p.charge_counter_uah=plausible_charge(v.parse().ok()),
+                    _=>{}
+                }
+            }
+        }else if section=="WT_SYS"{
+            let parts=l.split('\t').collect::<Vec<_>>();
+            if parts.len()==3&&parts[0]=="WT_SUPPLY"&&parts[1].bytes().all(|b|b.is_ascii_alphanumeric()||b"_-".contains(&b)){
+                supply.insert(parts[1],parts[2]);
+            }else if parts.len()==4&&parts[0]=="WT_VALUE"&&supply.get(parts[1]).is_some_and(|t|t.eq_ignore_ascii_case("battery")||parts[1].eq_ignore_ascii_case("bms")){
+                let k=parts[2];let v=parts[3];
+                if ["charge_counter","charge_full","charge_full_design","current_now","current_avg","voltage_now","energy_now","capacity","temp","cycle_count","status","health","technology"].contains(&k)&&v.len()<80&&v.chars().all(|c|c.is_ascii_alphanumeric()||" ._+-".contains(c)){
+                    p.sources.push(format!("sysfs {}/{} = {} (unidades nativas; no siempre verificables)",parts[1],k,v));
+                    let charge=plausible_charge(v.parse().ok()).filter(|n|*n>=100000.0);
+                    match k{
+                        "charge_counter"=>{if let Some(n)=charge{counters.push((n,parts[1].to_owned()))}},
+                        "energy_now"=>{if let Some(n)=v.parse::<f64>().ok().filter(|n|(1000.0..=500_000_000.0).contains(n)){energies.push((n,parts[1].to_owned()))}},
+                        "charge_full"=>{if let Some(n)=charge{full.push(n/1000.0)}},
+                        "charge_full_design"=>{if let Some(n)=charge{design.push(n/1000.0)}},
+                        _=>{}
+                    }
+                }
+            }
+        }else if section=="WT_IP"{
+            let c=l.split_whitespace().collect::<Vec<_>>();
+            if c.len()>3&&(c[1].starts_with("wlan")||c[1].starts_with("wifi"))&&c[2]=="inet"{
+                if let Some(ip)=c[3].split('/').next().and_then(local_ip){p.ip=Some(ip.to_string());}
+            }
+        }else if section=="WT_PROPERTIES"&&l.len()<160&&["charge","current","energy","voltage","capacity"].iter().any(|k|l.to_ascii_lowercase().contains(k)){
+            if l.chars().all(|c|c.is_ascii_alphanumeric()||" ._+-:=,[]".contains(c)){p.sources.push(format!("batteryproperties: {l}"));}
+        }
+    }
+    p.soc=p.soc.map(|n|n*100.0/scale).filter(|n|(0.0..=100.0).contains(n));
+    p.plugged=if external.iter().any(|x|*x==Some(true)){Some(true)}else if external.iter().all(|x|*x==Some(false)){Some(false)}else{None};
+    fn consistent(nums:&[f64])->Option<f64>{let first=*nums.first()?;nums.iter().all(|n|(n-first).abs()<first*0.05).then_some(first)}
+    p.design_mah=consistent(&design);p.controller_full_mah=consistent(&full);
+    if p.charge_counter_uah.is_some(){p.sources.push("dumpsys battery: contador de carga (µAh)".into());}
+    if let Some(full)=p.controller_full_mah.or(p.design_mah){
+        let candidates=counters.iter().map(|(n,_)|*n).collect::<Vec<_>>();
+        if let Some(n)=consistent(&candidates){
+            if p.soc.is_some_and(|soc|(n/(full*1000.0)-soc/100.0).abs()<=0.20){
+                p.sys_counter_uah=Some(n);p.sys_counter_source=counters.first().map(|(_,name)|format!("sysfs {name}/charge_counter (µAh plausibles por SOC y capacidad declarada)"));
+            }
+        }
+    }
+    let candidates=energies.iter().map(|(n,_)|*n).collect::<Vec<_>>();
+    p.sys_energy_uwh=consistent(&candidates);
+    p.sys_energy_source=energies.first().map(|(_,name)|format!("sysfs {name}/energy_now (µWh contrastados con carga y tensión)"));
+    if raw.contains("UPDATES STOPPED"){p.plugged=None;p.sources.push("Android indica que se han detenido las actualizaciones de batería; telemetría simulada no aceptada.".into());}
+    p
+}
+pub fn probe(path:&str,serial:&str)->Result<Probe,String>{
+    if !adb::devices(path)?.iter().any(|d|d.serial==serial&&d.state=="device"){return Err("Dispositivo no disponible o no autorizado".into());}
+    if serial.contains(':')||serial.ends_with(".local")||serial.contains("_adb-tls"){return Err("Selecciona la conexión USB inicial del teléfono.".into());}
+    let mut p=parse_probe(&shell(path,serial,PROBE,20,None)?);
+    p.model=getprop(path,serial,"ro.product.model");p.manufacturer=getprop(path,serial,"ro.product.manufacturer");
+    p.secure_available=getprop(path,serial,"ro.build.version.sdk").parse::<u32>().is_ok_and(|n|n>=30);
+    Ok(p)
+}
+fn charge_status(path:&str,serial:&str,cancel:Option<&AtomicBool>)->Result<Probe,String>{
+    let raw=shell(path,serial,"dumpsys battery",8,cancel)?;
+    Ok(parse_probe(&format!("WT_BATTERY\n{raw}")))
+}
+fn plausible_charge(v:Option<f64>)->Option<f64>{v.filter(|n|n.is_finite()&&(0.0..=100_000_000.0).contains(n))}
+#[derive(Deserialize,Clone)]
+pub struct Config{
+    pub mode:String,pub legacy:bool,pub legacy_consent:bool,pub port:Option<u16>,pub pair_port:Option<u16>,pub pair_code:Option<String>,pub commercial_mah:Option<f64>,
+}
+impl Config{
+    fn levels(&self)->Result<(u8,u8),String>{match self.mode.as_str(){"quick"=>Ok((80,60)),"standard"=>Ok((100,20)),"complete"=>Ok((100,10)),_=>Err("Modalidad desconocida".into())}}
+}
+#[derive(Clone,Serialize,Deserialize,Debug,Default)]
+pub struct Sample{
+    utc:String,elapsed_s:f64,device_elapsed_ms:Option<u64>,soc:Option<f64>,current_ma:Option<f64>,average_ma:Option<f64>,voltage_v:Option<f64>,temperature_c:Option<f64>,
+    charge_uah:Option<f64>,energy_wh:Option<f64>,charge_source:Option<String>,energy_source:Option<String>,plugged:Option<bool>,workload:bool,connected:bool,
+    refresh_hz:Option<f64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
+}
+impl Sample{
+    fn power(&self)->Option<f64>{Some(self.voltage_v?*self.current_ma?/1000.0)}
+}
+fn number(v:&Value,key:&str,min:f64,max:f64)->Option<f64>{v.get(key)?.as_f64().filter(|n|n.is_finite()&&*n>=min&&*n<=max)}
+fn parse_sample(v:&Value,token:&str,elapsed:f64)->Result<Sample,String>{
+    if v["token"].as_str()!=Some(token){return Err("La telemetría no corresponde a esta sesión".into());}
+    let charge=number(v,"charge_uah",0.0,100_000_000.0);
+    // Android BatteryManager specifies positive = charging, negative = discharging.
+    // The exported normalized current is positive for net discharge, not abs().
+    let current=number(v,"current_ua",-50_000_000.0,50_000_000.0).map(|n|-n/1000.0);
+    Ok(Sample{utc:chrono::Utc::now().to_rfc3339(),elapsed_s:elapsed,device_elapsed_ms:v["elapsed_ms"].as_u64(),soc:number(v,"soc",0.0,100.0),
+        current_ma:current,average_ma:number(v,"current_avg_ua",-50_000_000.0,50_000_000.0).map(|n|-n/1000.0),
+        voltage_v:number(v,"voltage_mv",2000.0,20000.0).map(|n|n/1000.0),
+        temperature_c:number(v,"temperature_deci_c",-200.0,1000.0).map(|n|n/10.0),
+        charge_uah:charge,charge_source:charge.map(|_|"BatteryManager CHARGE_COUNTER (µAh)".into()),
+        energy_wh:number(v,"energy_nwh",0.0,1e12).map(|n|n/1e9),energy_source:number(v,"energy_nwh",0.0,1e12).map(|_|"BatteryManager ENERGY_COUNTER (nWh)".into()),
+        plugged:v["plugged"].as_i64().filter(|n|*n>=0).map(|n|n!=0),workload:v["workload"].as_bool().unwrap_or(false),connected:true,
+        refresh_hz:number(v,"refresh_hz",1.0,1000.0),thermal_status:v["thermal_status"].as_u64(),health:v["health"].as_u64(),reason:v["reason"].as_str().unwrap_or("unknown").chars().take(80).collect()})
+}
+fn safety(s:&Sample,target:u8)->Option<&'static str>{
+    if s.plugged!=Some(false){return Some("Alimentación externa o estado no verificable");}
+    if s.temperature_c.is_none_or(|t|t>=45.0){return Some("Temperatura de batería ≥45 °C o no verificable");}
+    if s.health!=Some(2)||s.thermal_status.is_some_and(|t|t>=3){return Some("Estado de batería o térmico no seguro");}
+    if s.soc.is_none(){return Some("Porcentaje de batería no disponible");}
+    if s.reason=="target_reached"||s.soc.is_some_and(|n|n<=target as f64){return Some("Objetivo alcanzado");}
+    if !s.workload{return Some("Reproducción interrumpida");}
+    None
+}
+#[derive(Serialize,Clone,Default,Debug)]
+pub struct Metrics{
+    elapsed_s:f64,initial_soc:Option<f64>,final_soc:Option<f64>,progress_pct:Option<f64>,remaining_s:Option<f64>,
+    charge_integrated_mah:Option<f64>,charge_counter_mah:Option<f64>,energy_integrated_wh:Option<f64>,energy_counter_wh:Option<f64>,
+    capacity_current_mah:Option<f64>,capacity_counter_mah:Option<f64>,avg_w:Option<f64>,avg_ma:Option<f64>,autonomy_extrapolated_s:Option<f64>,
+    temp_avg_c:Option<f64>,temp_max_c:Option<f64>,current_coverage:f64,energy_coverage:f64,workload_coverage:f64,
+    counter_valid:bool,energy_counter_valid:bool,discrepancy_pct:Option<f64>,quality:String,
+}
+fn metrics(samples:&[Sample],target:u8)->Metrics{
+    let mut m=Metrics::default();m.quality="insuficiente".into();
+    let (Some(first),Some(last))=(samples.first(),samples.last())else{return m;};
+    m.elapsed_s=(last.elapsed_s-first.elapsed_s).max(0.0);m.initial_soc=first.soc;m.final_soc=samples.iter().rev().find_map(|s|s.soc);
+    let delta=match (m.initial_soc,m.final_soc){(Some(a),Some(b))=>(a-b).max(0.0),_=>0.0};
+    if let Some(a)=m.initial_soc{if a>target as f64{m.progress_pct=Some((100.0*delta/(a-target as f64)).clamp(0.0,100.0));}}
+    let mut mah=0.0;let mut wh=0.0;let mut cur_time=0.0;let mut energy_time=0.0;let mut work_time=0.0;
+    let mut counter_ok=first.charge_uah.is_some()&&first.charge_source.is_some();let mut energy_ok=first.energy_wh.is_some();
+    let mut temp_time=0.0;let mut temp_sum=0.0;
+    for s in samples{if let Some(t)=s.temperature_c{m.temp_max_c=Some(m.temp_max_c.map_or(t,|v|v.max(t)));}}
+    for w in samples.windows(2){
+        let (a,b)=(&w[0],&w[1]);let dt=b.elapsed_s-a.elapsed_s;
+        let endpoint=b.reason=="target_reached";
+        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x);
+        if !valid{counter_ok=false;energy_ok=false;continue;}
+        work_time+=dt;
+        if let (Some(x),Some(y))=(a.current_ma,b.current_ma){mah+=(x+y)*0.5*dt/3600.0;cur_time+=dt;}
+        if let (Some(x),Some(y))=(a.power(),b.power()){wh+=(x+y)*0.5*dt/3600.0;energy_time+=dt;}
+        if let (Some(x),Some(y))=(a.temperature_c,b.temperature_c){temp_sum+=(x+y)*0.5*dt;temp_time+=dt;}
+        // Bound jumps by 50 A and a 2 mAh quantization allowance; an increasing
+        // counter or changing source invalidates the independent endpoint method.
+        counter_ok &= a.charge_source==b.charge_source&&a.charge_uah.zip(b.charge_uah).is_some_and(|(x,y)|x>=y&&x-y<=50_000_000.0*dt/3600.0+2000.0);
+        energy_ok &= a.energy_source.is_some()&&a.energy_source==b.energy_source&&a.energy_wh.zip(b.energy_wh).is_some_and(|(x,y)|x>=y&&x-y<=1000.0*dt/3600.0+0.01);
+    }
+    let duration=m.elapsed_s;
+    if duration>0.0{m.current_coverage=cur_time/duration;m.energy_coverage=energy_time/duration;m.workload_coverage=work_time/duration;}
+    if cur_time>0.0&&(mah>0.0){m.charge_integrated_mah=Some(mah);m.avg_ma=Some(mah*3600.0/cur_time);}
+    if energy_time>0.0&&wh>0.0{m.energy_integrated_wh=Some(wh);m.avg_w=Some(wh*3600.0/energy_time);}
+    if counter_ok&&samples.len()>1{m.charge_counter_mah=first.charge_uah.zip(last.charge_uah).map(|(a,b)|(a-b)/1000.0).filter(|x|*x>0.0);}
+    if energy_ok&&samples.len()>1{m.energy_counter_wh=first.energy_wh.zip(last.energy_wh).map(|(a,b)|a-b).filter(|x|*x>0.0);}
+    m.counter_valid=m.charge_counter_mah.is_some();m.energy_counter_valid=m.energy_counter_wh.is_some();
+    if temp_time>0.0{m.temp_avg_c=Some(temp_sum/temp_time);}
+    // No extrapolation on a tiny SOC range or poorly covered workload.
+    if delta>=10.0&&m.workload_coverage>=0.95{
+        if m.current_coverage>=0.95{m.capacity_current_mah=m.charge_integrated_mah.map(|q|q*100.0/delta);}
+        m.capacity_counter_mah=m.charge_counter_mah.map(|q|q*100.0/delta);
+        m.autonomy_extrapolated_s=Some(duration*100.0/delta);
+    }
+    if delta>=2.0&&duration>0.0{if let Some(b)=m.final_soc{m.remaining_s=Some((b-target as f64).max(0.0)*duration/delta);}}
+    if let (Some(a),Some(b))=(m.capacity_current_mah,m.capacity_counter_mah){m.discrepancy_pct=Some((a-b).abs()/((a+b)*0.5)*100.0);}
+    m.quality=if delta<10.0||m.workload_coverage<0.8{"insuficiente"}else if m.capacity_current_mah.is_none()&&m.capacity_counter_mah.is_none(){"baja (solo autonomía)"}else if delta>=70.0&&m.current_coverage>=0.98&&m.workload_coverage>=0.98&&m.discrepancy_pct.is_some_and(|d|d<=10.0){"alta"}else if delta>=40.0&&m.workload_coverage>=0.95&&m.discrepancy_pct.is_none_or(|d|d<=20.0){"media"}else{"baja"}.into();
+    m
+}
+#[derive(Serialize,Clone)]
+pub struct Progress{phase:String,detail:String,latest:Option<Sample>,metrics:Option<Metrics>}
+fn emit_phase(emit:&dyn Fn(Progress),phase:&str,detail:&str){emit(Progress{phase:phase.into(),detail:detail.into(),latest:None,metrics:None});}
+#[derive(Serialize)]
+pub struct Report{
+    methodology:String,workload_hash:String,helper_hash:String,device:Probe,mode:String,start_target:u8,end_target:u8,
+    connection_mode:String,commercial_mah:Option<f64>,metrics:Metrics,comparisons:Value,reason:String,restoration:Vec<String>,
+    samples:Vec<Sample>,csv_path:String,json_path:String,limitations:Vec<String>,
+}
+struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String}
+impl Connection<'_>{
+    fn clean(&mut self)->Vec<String>{
+        let mut out=Vec::new();
+        // Recheck identity before sending cleanup commands to a potentially reused IP.
+        let remote=if self.verified&&shell(self.path,&self.endpoint,&format!("cat /data/local/tmp/{}",self.marker),5,None).is_ok_and(|v|v.trim()==self.marker){Some(self.endpoint.as_str())}else{None};
+        let usb=if shell(self.path,self.usb,&format!("cat /data/local/tmp/{}",self.marker),5,None).is_ok_and(|v|v.trim()==self.marker){Some(self.usb)}else{None};
+        let selected=remote.or(usb);
+        if self.installed{
+            if let Some(s)=selected{
+                let _=shell(self.path,s,&format!("am force-stop {PACKAGE}"),8,None);
+                let result=call(self.path,&["-s",s,"uninstall",PACKAGE],25,None);
+                if result.is_ok_and(|v|v.contains("Success")){out.push("Reproductor temporal eliminado; ajustes de ventana restaurados.".into());}
+                else{out.push("No se pudo verificar la eliminación del reproductor; desinstala WindozeTrust Battery Test manualmente.".into());}
+            }else{out.push("No se pudo restaurar por ADB. El vigilante local detiene el vídeo en 25 s; desinstala WindozeTrust Battery Test manualmente.".into());}
+        }
+        if self.tcp_enabled{
+            if let Some(s)=selected{
+                // adb usb restarts adbd on USB, not just the client connection.
+                let _=shell(self.path,s,&format!("rm -f /data/local/tmp/{}",self.marker),5,None);
+                let result=call(self.path,&["-s",s,"usb"],15,None);
+                if result.is_ok_and(|v|v.to_ascii_lowercase().contains("restarting in usb")){out.push("Se solicitó volver a ADB USB; verifica en Opciones de desarrollador que TCP/IP está desactivado.".into());}
+                else{out.push("No se pudo confirmar la desactivación de ADB TCP/IP. Reconecta USB y ejecuta adb -s SERIAL usb o desactiva depuración USB.".into());}
+            }else{out.push("ADB TCP/IP puede seguir habilitado. Desactiva la depuración desde el teléfono o reconecta USB y ejecuta adb -s SERIAL usb.".into());}
+        }else if let Some(s)=selected{let _=shell(self.path,s,&format!("rm -f /data/local/tmp/{}",self.marker),5,None);}
+        if !self.endpoint.is_empty(){let _=call(self.path,&["disconnect",&self.endpoint],8,None);}
+        if !self.legacy{out.push("Si activaste Depuración inalámbrica para la prueba, desactívala manualmente en Android; no se modificó ese ajuste.".into());}
+        out
+    }
+}
+fn mdns_port(path:&str,ip:&str)->Option<u16>{
+    let r=call(path,&["mdns","services"],8,None).ok()?;
+    let ports=r.lines().filter(|l|l.contains("_adb-tls-connect")).filter_map(|l|l.split_whitespace().last()).filter_map(|v|v.rsplit_once(':')).filter(|(a,_)|*a==ip).filter_map(|(_,p)|p.parse::<u16>().ok()).collect::<std::collections::BTreeSet<_>>();
+    (ports.len()==1).then(||*ports.iter().next().unwrap())
+}
+fn wait_cancel(cancel:&AtomicBool,duration:Duration)->bool{
+    let i=Instant::now();while i.elapsed()<duration{if cancel.load(Ordering::Relaxed){return false;}thread::sleep(Duration::from_millis(100));}true
+}
+fn checked_sample(c:&Connection,token:&str,elapsed:f64,cancel:&AtomicBool)->Result<Sample,String>{
+    // One scoped ADB command supplies a heartbeat, reads the app snapshot and
+    // corroborates charge counter with dumpsys battery when API is unavailable.
+    let sys=PROBE.split_once("echo WT_SYS").map(|(_,v)|v.split_once("echo WT_IP").map(|(a,_)|a).unwrap_or(v)).unwrap_or("");
+    let command=format!("if [ \"$(cat /data/local/tmp/{})\" != \"{}\" ]; then exit 13; fi; am broadcast -a {PACKAGE}.HEARTBEAT -p {PACKAGE} --es token {token} >/dev/null 2>&1; run-as {PACKAGE} cat files/status.json; echo; echo WT_BATTERY; dumpsys battery; echo WT_SYS; {sys}",c.marker,c.marker);
+    let raw=shell(c.path,&c.endpoint,&command,8,Some(cancel))?;
+    let (j,rest)=raw.split_once("\nWT_BATTERY").ok_or("Telemetría del reproductor no disponible")?;
+    let v:Value=serde_json::from_str(j.trim()).map_err(|_|"Telemetría del reproductor inválida")?;
+    let mut s=parse_sample(&v,token,elapsed)?;
+    let p=parse_probe(&format!("WT_BATTERY\n{rest}"));
+    if s.charge_uah.is_none(){
+        s.charge_uah=p.charge_counter_uah;s.charge_source=s.charge_uah.map(|_|"dumpsys battery (µAh)".into());
+        if s.charge_uah.is_none(){s.charge_uah=p.sys_counter_uah;s.charge_source=p.sys_counter_source;}
+    }
+    if s.energy_wh.is_none(){
+        if let (Some(q),Some(v),Some(e))=(s.charge_uah,s.voltage_v,p.sys_energy_uwh){
+            let expected=q*v/1e6;let wh=e/1e6;
+            if expected>0.0&&(wh-expected).abs()<=0.40*expected{s.energy_wh=Some(wh);s.energy_source=p.sys_energy_source;}
+        }
+    }
+    if p.sources.iter().any(|v|v.contains("telemetría simulada")){s.plugged=None;}
+    if p.plugged==Some(true){s.plugged=Some(true);}
+    Ok(s)
+}
+fn csv_sample(writer:&mut csv::Writer<fs::File>,sample:&Sample)->Result<(),String>{writer.serialize(sample).map_err(|e|e.to_string())?;writer.flush().map_err(|e|e.to_string())}
+fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>)->Value{
+    let mut out=Vec::new();
+    for (name,reference) in [("Diseño del controlador (sysfs, µAh)",p.design_mah),("Capacidad máxima del controlador (sysfs, µAh)",p.controller_full_mah),("Capacidad comercial introducida por el usuario",commercial)]{
+        if let Some(r)=reference.filter(|n|*n>0.0){out.push(json!({"reference":name,"mah":r,"relative_current_pct":m.capacity_current_mah.map(|n|100.0*n/r),"relative_counter_pct":m.capacity_counter_mah.map(|n|100.0*n/r)}));}
+    }
+    json!(out)
+}
+pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&dyn Fn(Progress))->Result<Report,String>{
+    let (start,target)=config.levels()?;
+    if config.legacy&&!config.legacy_consent{return Err("Se necesita autorización explícita para ADB TCP/IP tradicional.".into());}
+    if APK.is_empty(){return Err("Este ejecutable no contiene el reproductor Android. Instala el paquete compilado por CI.".into());}
+    let mut p=probe(path,usb)?;
+    let ip=p.ip.clone().ok_or("No se detectó una dirección IPv4 privada de Wi-Fi: conecta el teléfono a la misma LAN que el PC.")?;
+    if p.soc.is_none_or(|n|(n-start as f64).abs()>0.01){return Err(format!("Ajusta el nivel inicial a {start} % antes de comenzar."));}
+    if p.temperature_c.is_none_or(|n|n>=45.0){return Err("Temperatura no segura o no disponible.".into());}
+    if p.plugged!=Some(true){return Err("Conecta inicialmente el teléfono mediante USB y verifica la telemetría de alimentación.".into());}
+    // Unique local path plus device-side witness, never identifying another phone by model alone.
+    fs::create_dir_all(dir).map_err(|e|e.to_string())?;
+    let work=tempfile::Builder::new().prefix("wtbattery-").tempdir().map_err(|e|e.to_string())?;
+    let suffix=work.path().file_name().and_then(|v|v.to_str()).ok_or("Ruta temporal inválida")?;
+    let token=format!("{}-{}",suffix,chrono::Utc::now().timestamp_millis());
+    if !token.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){return Err("Token de sesión inválido".into());}
+    let folder=dir.join(format!("bateria-{token}"));fs::create_dir(&folder).map_err(|e|e.to_string())?;
+    let csv_path=folder.join("telemetria.csv");let json_path=folder.join("resultado.json");
+    let mut writer=csv::Writer::from_path(&csv_path).map_err(|e|e.to_string())?;
+    let apk_path=work.path().join("battery-helper.apk");fs::write(&apk_path,APK).map_err(|e|e.to_string())?;
+    let marker=format!("{token}.id");
+    shell(path,usb,&format!("printf '%s' '{marker}' > /data/local/tmp/{marker}"),8,Some(cancel))?;
+    let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker};
+    let mut samples=Vec::new();
+    let execution=(||->Result<String,String>{
+        emit_phase(emit,"connecting","Estableciendo ADB inalámbrico para el dispositivo seleccionado");
+        let port=if config.legacy{
+            c.tcp_enabled=true;call(path,&["-s",usb,"tcpip","5555"],15,Some(cancel))?;5555
+        }else{
+            if let Some(port)=config.pair_port{
+                let code=config.pair_code.as_deref().filter(|s|s.len()==6&&s.bytes().all(|b|b.is_ascii_digit())).ok_or("Código de vinculación de seis cifras requerido")?;
+                let pair=format!("{ip}:{port}");
+                let r=call(path,&["pair",&pair,code],30,Some(cancel))?;
+                if !r.to_ascii_lowercase().contains("successfully paired"){return Err("No se pudo vincular la depuración segura. Comprueba el código y puerto de vinculación.".into());}
+            }
+            config.port.or_else(||mdns_port(path,&ip)).filter(|n|*n>0).ok_or("No se detectó el puerto TLS. Introduce el puerto de conexión que muestra Android; es distinto al de vinculación.")?
+        };
+        c.endpoint=format!("{ip}:{port}");
+        let mut verified=false;
+        for _ in 0..5{
+            let _=call(path,&["connect",&c.endpoint],8,Some(cancel));
+            if shell(path,&c.endpoint,&format!("cat /data/local/tmp/{}",c.marker),5,Some(cancel)).is_ok_and(|v|v.trim()==c.marker){verified=true;break;}
+            if !wait_cancel(cancel,Duration::from_secs(2)){return Err("Cancelado".into());}
+        }
+        if !verified{return Err("No se pudo verificar que el destino inalámbrico es el mismo dispositivo USB. Comprueba la LAN, el aislamiento de clientes Wi-Fi y el puerto.".into());}
+        c.verified=true;
+        let existing=shell(path,&c.endpoint,&format!("pm list packages {PACKAGE}"),8,Some(cancel))?;
+        if existing.lines().any(|l|l.trim()==format!("package:{PACKAGE}")){return Err("Ya hay un reproductor WindozeTrust instalado. Elimínalo manualmente antes de la prueba; no se sobrescribirá.".into());}
+        // Install while powered to avoid charging during the experimental interval.
+        c.installed=true; // cleanup even if ADB is interrupted after package installation
+        let result=call(path,&["-s",&c.endpoint,"install",apk_path.to_str().ok_or("Ruta APK inválida")?],60,Some(cancel))?;
+        if !result.contains("Success"){return Err(format!("Instalación del reproductor rechazada: {result}"));}
+        if start==100&&p.status!=Some(5){emit_phase(emit,"waiting_full","100 % mostrado; esperando confirmación de carga completa (estado FULL). Si el controlador no la publica, cancela para no iniciar con una condición incierta.");
+            let at=Instant::now();loop{
+                if cancel.load(Ordering::Relaxed){return Err("Cancelado".into());}
+                let state=charge_status(path,&c.endpoint,Some(cancel))?;
+                if state.soc==Some(100.0)&&state.status==Some(5){p.status=Some(5);break;}
+                if state.plugged!=Some(true)||at.elapsed()>Duration::from_secs(1200){return Err("No se confirmó carga completa. Mantén el cargador conectado hasta FULL.".into());}
+                wait_cancel(cancel,Duration::from_secs(5));
+            }
+        }
+        emit_phase(emit,"unplug","Desconecta físicamente el USB y cualquier cargador. Desbloquea el teléfono; la prueba comenzará al detectar que no recibe alimentación.");
+        let now=Instant::now();
+        loop{
+            if cancel.load(Ordering::Relaxed){return Err("Cancelado".into());}
+            let status=charge_status(path,&c.endpoint,Some(cancel))?;
+            if status.plugged==Some(false){if status.soc!=Some(start as f64){return Err("El porcentaje inicial cambió antes de la prueba. Vuelve a preparar el teléfono.".into());}break;}
+            if now.elapsed()>Duration::from_secs(300){return Err("No se confirmó la desconexión de la alimentación externa.".into());}
+            wait_cancel(cancel,Duration::from_secs(2));
+        }
+        emit_phase(emit,"starting","Iniciando vídeo H.264 local, pantalla encendida y brillo de ventana al 50 %");
+        shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target}"),10,Some(cancel))?;
+        let started=Instant::now();let mut last_good_device=None;let mut bad_since=None::<Instant>;
+        loop{
+            if cancel.load(Ordering::Relaxed){return Ok("Cancelación solicitada por el usuario".into());}
+            if started.elapsed()>Duration::from_secs(24*3600){return Ok("Límite de 24 horas".into());}
+            let next=started.elapsed().as_secs_f64();
+            let sample=checked_sample(&c,&token,next,cancel);
+            match sample{
+                Ok(s) if s.device_elapsed_ms.is_some()&&s.device_elapsed_ms!=last_good_device=>{
+                    last_good_device=s.device_elapsed_ms;bad_since=None;
+                    // During player startup never count the initializing samples.
+                    if samples.is_empty()&&!s.workload&&s.reason=="initializing"&&started.elapsed()<Duration::from_secs(15){wait_cancel(cancel,Duration::from_secs(1));continue;}
+                    if samples.is_empty()&&s.soc!=Some(start as f64){return Err("Nivel inicial de la carga de trabajo distinto del objetivo".into());}
+                    let reason=safety(&s,target);
+                    csv_sample(&mut writer,&s)?;samples.push(s.clone());
+                    let m=metrics(&samples,target);emit(Progress{phase:"running".into(),detail:"Prueba en curso".into(),latest:Some(s),metrics:Some(m)});
+                    if let Some(reason)=reason{return Ok(reason.into());}
+                },
+                _=>{
+                    if samples.is_empty()&&started.elapsed()<Duration::from_secs(15){wait_cancel(cancel,Duration::from_secs(1));continue;}
+                    let at=*bad_since.get_or_insert_with(Instant::now);
+                    let s=Sample{utc:chrono::Utc::now().to_rfc3339(),elapsed_s:next,reason:"ADB sin datos o instantánea repetida".into(),..Sample::default()};
+                    csv_sample(&mut writer,&s)?;samples.push(s.clone());
+                    emit(Progress{phase:"reconnecting".into(),detail:"ADB interrumpido; no se integran muestras ausentes".into(),latest:Some(s),metrics:Some(metrics(&samples,target))});
+                    if at.elapsed()>=Duration::from_secs(20){return Ok("Pérdida prolongada de ADB; vigilante local detiene el vídeo".into());}
+                    let _=call(path,&["connect",&c.endpoint],5,Some(cancel));
+                    // No further commands if IP points to another device.
+                    if let Ok(v)=shell(path,&c.endpoint,&format!("cat /data/local/tmp/{}",c.marker),4,Some(cancel)){if v.trim()!=c.marker{return Ok("El destino inalámbrico ya no se identifica inequívocamente".into());}}
+                }
+            }
+            let remaining=5.0-(started.elapsed().as_secs_f64()-next);
+            if remaining>0.0{wait_cancel(cancel,Duration::from_secs_f64(remaining));}
+        }
+    })();
+    emit_phase(emit,"restoring","Deteniendo la carga de trabajo y restaurando el dispositivo");
+    let restoration=c.clean();
+    let reason=execution.unwrap_or_else(|e|e);
+    let m=metrics(&samples,target);
+    let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
+    let comparisons=comparison(&m,&p,commercial);
+    let report=Report{methodology:"WT-BATTERY-1.0; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.0; muestreo 5 s; límite 45 °C; brillo de ventana al 50 %, audio silenciado, modo de pantalla 60 Hz solicitado".into(),
+        workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:start,end_target:target,
+        connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,samples,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
+        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo de ventana 50 % no equivale a igual luminancia entre teléfonos; frecuencia efectiva declarada en cada muestra.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
+    let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
+    serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
+    Ok(report)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),..Sample::default()}}
+    #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-i as f64/18.0,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
+        let m=metrics(&v,80);assert!((m.charge_integrated_mah.unwrap()-1000.0).abs()<0.001);assert!((m.energy_integrated_wh.unwrap()-4.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);}
+    #[test]fn variable_irregular_current(){
+        let a=s(0.0,100.0,1000.0,5_000_000.0);
+        let b=s(3.0,100.0,2000.0,4_998_750.0);
+        let c=s(10.0,100.0,4000.0,4_992_916.0);
+        let m=metrics(&[a,b,c],20);
+        assert!((m.charge_integrated_mah.unwrap()-(1500.0*3.0+3000.0*7.0)/3600.0).abs()<0.0001);
+    }
+    #[test]fn signs_and_sentinels(){let v=json!({"token":"abc","current_ua":-1000000,"voltage_mv":4000,"energy_nwh":20000000000i64,"charge_uah":4000000,"workload":true,"plugged":0,"temperature_deci_c":300,"health":2,"soc":80});
+        let a=parse_sample(&v,"abc",5.0).unwrap();assert_eq!(a.current_ma,Some(1000.0));assert_eq!(a.energy_wh,Some(20.0));assert!(parse_sample(&v,"other",5.0).is_err());
+        let v=json!({"token":"abc","current_ua":1000000});assert_eq!(parse_sample(&v,"abc",0.0).unwrap().current_ma,Some(-1000.0));}
+    #[test]fn gaps_and_recalibration(){let mut a=s(0.0,100.0,1000.0,5000000.0);let b=s(5.0,99.0,1000.0,4900000.0);let c=s(60.0,80.0,1000.0,4000000.0);let m=metrics(&[a.clone(),b,c],20);assert!(m.capacity_current_mah.is_none()&&!m.counter_valid);
+        a.temperature_c=Some(45.0);assert!(safety(&a,20).unwrap().contains("Temperatura"));a.temperature_c=Some(30.0);a.plugged=Some(true);assert!(safety(&a,20).unwrap().contains("Alimentación"));}
+    #[test]fn probe_and_lan(){let p=parse_probe("WT_BATTERY\nAC powered: false\nUSB powered: false\nWireless powered: false\nlevel: 100\nscale: 100\ntemperature: 315\nstatus: 5\nWT_SYS\nWT_SUPPLY\tbattery\tBattery\nWT_VALUE\tbattery\tcharge_full_design\t5000000\nWT_IP\n2: wlan0 inet 192.168.1.20/24 scope global");
+        assert_eq!(p.plugged,Some(false));assert_eq!(p.design_mah,Some(5000.0));assert_eq!(p.ip.as_deref(),Some("192.168.1.20"));assert!(local_ip("8.8.8.8").is_none());}
+}

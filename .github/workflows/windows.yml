@@ -16,6 +16,24 @@ jobs:
         with:
           node-version: '22'
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Build temporary Android battery workload
+        shell: powershell
+        run: |
+          $sdk=$env:ANDROID_HOME
+          if (-not $sdk) { $sdk=$env:ANDROID_SDK_ROOT }
+          if (-not $sdk) { throw 'Android SDK not available' }
+          if (-not (Test-Path (Join-Path $sdk 'platforms/android-35/android.jar')) -or -not (Test-Path (Join-Path $sdk 'build-tools/35.0.0'))) {
+            $manager=Get-ChildItem (Join-Path $sdk 'cmdline-tools') -Filter sdkmanager.bat -Recurse | Select-Object -First 1
+            if (-not $manager) { throw 'sdkmanager missing' }
+            & $manager.FullName --install 'platforms;android-35' 'build-tools;35.0.0'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ./scripts/build-battery-helper.ps1
+          if (-not (Test-Path ./src-tauri/battery-helper.apk)) { throw 'Missing battery helper APK' }
       - name: Install frontend dependencies
         run: npm install --no-audit --no-fund
       - name: Generate application icons

@@ -3,6 +3,7 @@ mod adb;
 mod audit;
 mod technical_profile;
 mod hardware_catalog;
+mod battery_test;
 mod audit_gate;
 mod audit_session;
 mod privacy;
@@ -21,6 +22,10 @@ use std::{path::PathBuf,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 struct AuditControl(Mutex<Option<Arc<AtomicBool>>>);
 #[derive(Default)]
 struct SessionControl(Mutex<audit_session::Session>);
+#[derive(Default)]
+struct BatteryActive(AtomicBool);
+struct BatteryGuard(tauri::AppHandle);
+impl Drop for BatteryGuard{fn drop(&mut self){self.0.state::<BatteryActive>().0.store(false,Ordering::Relaxed);}}
 #[tauri::command]
 fn select_audit_device(app:tauri::AppHandle,adb_path:String,serial:String)->Result<(),String>{
     let state=app.state::<SessionControl>();
@@ -100,6 +105,24 @@ async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:Stri
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
+async fn battery_probe(adb_path:String,serial:String)->Result<battery_test::Probe,String>{
+    tauri::async_runtime::spawn_blocking(move||battery_test::probe(&adb_path,&serial)).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,config:battery_test::Config)->Result<battery_test::Report,String>{
+    let root=managed_root(&app)?;
+    let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?.join("WindozeTrust-bateria");
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
+        if guard.is_some(){return Err("Ya hay una operación en ejecución".into());}*guard=Some(cancel.clone());}
+    app.state::<BatteryActive>().0.store(true,Ordering::Relaxed);
+    let battery_guard=BatteryGuard(app.clone());
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{let _battery_guard=battery_guard;let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
+        battery_test::run(&adb_path,&serial,config,&dir,&cancel,&|p|{let _=app.emit("battery-progress",p);})
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn export_report(app:tauri::AppHandle,json:String)->Result<export::ExportResult,String>{
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
     tauri::async_runtime::spawn_blocking(move||export::run(&dir,&json)).await.map_err(|e|e.to_string())?
@@ -109,7 +132,9 @@ fn main() {
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
         .manage(SessionControl::default())
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .manage(BatteryActive::default())
+        .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}}})
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
