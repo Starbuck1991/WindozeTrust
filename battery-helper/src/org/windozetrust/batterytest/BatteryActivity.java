@@ -17,6 +17,8 @@ import java.nio.charset.StandardCharsets;
 public final class BatteryActivity extends Activity {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private VideoView video;
+    private WifiWorkload wifi;
+    private boolean wifiStarted;
     private BatteryManager battery;
     private String token;
     private long heartbeat, started;
@@ -81,6 +83,8 @@ public final class BatteryActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33) registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED);
         else registerReceiver(receiver,filter);
         receiverRegistered=true;
+        try{wifi=new WifiWorkload(this,getIntent().getStringExtra("wifi_host"),getIntent().getIntExtra("wifi_port",0),getIntent().getStringExtra("wifi_phone"),token);}
+        catch(Exception e){stop("wifi_setup_failed");return;}
         if(!refreshSupported){stop("refresh_60_unsupported");return;}
         if(!prepareBrightness()){stop("brightness_setup_failed");return;}
         if(!prepareAudio()){stop("audio_setup_failed");return;}
@@ -150,7 +154,11 @@ public final class BatteryActivity extends Activity {
         try {
             JSONObject o=new JSONObject();
             o.put("token",token);o.put("elapsed_ms",SystemClock.elapsedRealtime()-started);
-            o.put("workload",ready&&conditionsReady&&!stopping&&video.isPlaying());o.put("reason",reason);
+            WifiWorkload.Snapshot w=wifi==null?null:wifi.snapshot();
+            boolean wifiOk=w!=null&&w.verified();
+            o.put("wifi_verified",wifiOk);
+            if(w!=null){o.put("wifi_bytes",w.bytes);o.put("wifi_bursts",w.bursts);o.put("wifi_age_ms",w.ageMs());}
+            o.put("workload",ready&&conditionsReady&&wifiOk&&!stopping&&video.isPlaying());o.put("reason",reason);
             o.put("position_ms",video==null?0:video.getCurrentPosition());
             o.put("brightness_system_raw",readBrightness());
             o.put("brightness_mode",readMode());
@@ -208,7 +216,14 @@ public final class BatteryActivity extends Activity {
             stableRateTicks=0;
             if(conditionsReady||SystemClock.elapsedRealtime()-started>10000){stop("refresh_60_unverified");return;}
         }else if(mediaVolume()==0&&!conditionsReady&&++stableRateTicks>=2){conditionsReady=true;}
-        if(ready&&conditionsReady)reason="playing";
+        if(ready&&conditionsReady){
+            if(!wifiStarted){wifiStarted=true;wifi.start();}
+            WifiWorkload.Snapshot w=wifi.snapshot();
+            if(w.failed||(w.bursts>0&&!w.verified())||(w.bursts==0&&SystemClock.elapsedRealtime()-started>25000L)){
+                stop("wifi_stream_failed");return;
+            }
+            if(w.verified())reason="playing";
+        }
         if(ready){
             int pos=video.getCurrentPosition();
             if(!video.isPlaying()||pos==lastPosition)stalled++;else stalled=0;
@@ -220,11 +235,12 @@ public final class BatteryActivity extends Activity {
     private void stop(String why){
         if(stopping)return;stopping=true;reason=why;
         timer.removeCallbacksAndMessages(null);writeStatus(status());
+        if(wifi!=null)wifi.stop();
         if(video!=null)video.stopPlayback();
         restoreAudio();restoreRefresh();restoreBrightness();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         finish();
     }
     @Override protected void onPause(){super.onPause();if(!stopping)stop("activity_not_foreground");}
-    @Override protected void onDestroy(){restoreAudio();restoreRefresh();restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
+    @Override protected void onDestroy(){if(wifi!=null)wifi.stop();restoreAudio();restoreRefresh();restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
 }
