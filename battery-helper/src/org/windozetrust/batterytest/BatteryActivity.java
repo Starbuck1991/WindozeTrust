@@ -5,6 +5,7 @@ import android.content.*;
 import android.os.*;
 import android.provider.Settings;
 import android.media.MediaPlayer;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.util.AtomicFile;
 import android.view.*;
@@ -19,7 +20,11 @@ public final class BatteryActivity extends Activity {
     private BatteryManager battery;
     private String token;
     private long heartbeat, started;
-    private boolean ready, stopping, receiverRegistered, brightnessChanged;
+    private boolean ready, stopping, receiverRegistered, brightnessChanged, audioChanged, conditionsReady, refreshSupported;
+    private AudioManager audio;
+    private int originalVolume=-1, stableRateTicks=0;
+    private String originalMinRate, originalPeakRate;
+    private boolean refreshRestorePending;
     private int originalBrightness=-1, originalMode=-1;
     private static final int TEST_BRIGHTNESS=128;
     private int target=20, lastPosition=-1, stalled;
@@ -37,6 +42,10 @@ public final class BatteryActivity extends Activity {
         target=getIntent().getIntExtra("target",20);
         if(target!=10 && target!=20 && target!=60) { finish(); return; }
         battery=(BatteryManager)getSystemService(BATTERY_SERVICE);
+        audio=(AudioManager)getSystemService(AUDIO_SERVICE);
+        originalMinRate=getIntent().getStringExtra("original_min_rate");
+        originalPeakRate=getIntent().getStringExtra("original_peak_rate");
+        refreshRestorePending=originalMinRate!=null&&originalPeakRate!=null;
         started=heartbeat=SystemClock.elapsedRealtime();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams p=getWindow().getAttributes();
@@ -46,7 +55,7 @@ public final class BatteryActivity extends Activity {
             Display.Mode current=d.getMode();
             for(Display.Mode m:d.getSupportedModes()) {
                 if(m.getPhysicalWidth()==current.getPhysicalWidth() && m.getPhysicalHeight()==current.getPhysicalHeight()
-                        && Math.abs(m.getRefreshRate()-60f)<0.2f) {p.preferredDisplayModeId=m.getModeId();break;}
+                        && Math.abs(m.getRefreshRate()-60f)<0.2f) {p.preferredDisplayModeId=m.getModeId();refreshSupported=true;break;}
             }
         }
         getWindow().setAttributes(p);
@@ -60,8 +69,10 @@ public final class BatteryActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33) registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED);
         else registerReceiver(receiver,filter);
         receiverRegistered=true;
+        if(!refreshSupported){stop("refresh_60_unsupported");return;}
         if(!prepareBrightness()){stop("brightness_setup_failed");return;}
-        video.setOnPreparedListener(mp->{mp.setLooping(true);mp.setVolume(0f,0f);ready=true;reason="playing";video.start();});
+        if(!prepareAudio()){stop("audio_setup_failed");return;}
+        video.setOnPreparedListener(mp->{mp.setLooping(true);mp.setVolume(0f,0f);ready=true;video.start();});
         video.setOnErrorListener((mp,what,extra)->{stop("playback_error");return true;});
         video.setVideoURI(Uri.parse("android.resource://"+getPackageName()+"/"+R.raw.workload));
         video.start();timer.post(tick);
@@ -90,6 +101,34 @@ public final class BatteryActivity extends Activity {
             if(b&&m&&readMode()==originalMode&&(originalMode==1||readBrightness()==originalBrightness))brightnessChanged=false;
         }catch(Exception ignored){}
     }
+    private boolean prepareAudio(){
+        try{
+            originalVolume=getIntent().getIntExtra("original_media_volume",-1);
+            if(audio==null||originalVolume<0||audio.getStreamVolume(AudioManager.STREAM_MUSIC)!=originalVolume)return false;
+            if(originalVolume==0)return true; // Preserve mute state if already silent.
+            if(audio.isVolumeFixed())return false;
+            audioChanged=true;
+            audio.setStreamVolume(AudioManager.STREAM_MUSIC,0,0);
+            return true; // Audio service may apply the change asynchronously.
+        }catch(Exception e){return false;}
+    }
+    private int mediaVolume(){try{return audio==null?-1:audio.getStreamVolume(AudioManager.STREAM_MUSIC);}catch(Exception e){return -1;}}
+    private void restoreAudio(){
+        if(!audioChanged)return;
+        try{audio.setStreamVolume(AudioManager.STREAM_MUSIC,originalVolume,0);if(mediaVolume()==originalVolume)audioChanged=false;}catch(Exception ignored){}
+    }
+    private float modeRefreshHz(){return getWindowManager().getDefaultDisplay().getMode().getRefreshRate();}
+    private boolean refreshVerified(){float rate=modeRefreshHz();return Math.abs(rate-60f)<=0.25f;}
+    // Shell ADB sets the private Android refresh keys. On devices permitting
+    // writes to these keys, restore locally as well if the connection is lost.
+    private void restoreRefresh(){
+        if(!refreshRestorePending)return;
+        try{
+            boolean a=Settings.System.putString(getContentResolver(),"min_refresh_rate","null".equals(originalMinRate)?null:originalMinRate);
+            boolean b=Settings.System.putString(getContentResolver(),"peak_refresh_rate","null".equals(originalPeakRate)?null:originalPeakRate);
+            if(a&&b)refreshRestorePending=false;
+        }catch(Exception ignored){}
+    }
     private void property(JSONObject o,String key,int prop) throws Exception {
         long v=battery.getLongProperty(prop);
         if(v!=Long.MIN_VALUE && v!=Integer.MIN_VALUE)o.put(key,v);
@@ -99,12 +138,16 @@ public final class BatteryActivity extends Activity {
         try {
             JSONObject o=new JSONObject();
             o.put("token",token);o.put("elapsed_ms",SystemClock.elapsedRealtime()-started);
-            o.put("workload",ready&&!stopping&&video.isPlaying());o.put("reason",reason);
+            o.put("workload",ready&&conditionsReady&&!stopping&&video.isPlaying());o.put("reason",reason);
             o.put("position_ms",video==null?0:video.getCurrentPosition());
             o.put("brightness_system_raw",readBrightness());
             o.put("brightness_mode",readMode());
             o.put("brightness_verified",brightnessVerified());
-            o.put("refresh_hz",getWindowManager().getDefaultDisplay().getRefreshRate());
+            o.put("refresh_hz",modeRefreshHz());
+            o.put("display_reported_hz",getWindowManager().getDefaultDisplay().getRefreshRate());
+            o.put("refresh_verified",refreshVerified());
+            o.put("media_volume",mediaVolume());
+            if(audio!=null)o.put("media_volume_max",audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
             if(i!=null) {
                 int level=i.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);
                 int scale=i.getIntExtra(BatteryManager.EXTRA_SCALE,-1);
@@ -145,6 +188,15 @@ public final class BatteryActivity extends Activity {
         if(SystemClock.elapsedRealtime()-heartbeat>25000){stop("heartbeat_timeout");return;}
         if(SystemClock.elapsedRealtime()-started>24*3600000L){stop("time_limit");return;}
         if(!brightnessVerified()){stop("brightness_changed_or_unverified");return;}
+        if(mediaVolume()!=0){
+            stableRateTicks=0;
+            if(conditionsReady||SystemClock.elapsedRealtime()-started>10000){stop("media_volume_changed_or_unverified");return;}
+        }
+        if(!refreshVerified()){
+            stableRateTicks=0;
+            if(conditionsReady||SystemClock.elapsedRealtime()-started>10000){stop("refresh_60_unverified");return;}
+        }else if(mediaVolume()==0&&!conditionsReady&&++stableRateTicks>=2){conditionsReady=true;}
+        if(ready&&conditionsReady)reason="playing";
         if(ready){
             int pos=video.getCurrentPosition();
             if(!video.isPlaying()||pos==lastPosition)stalled++;else stalled=0;
@@ -157,10 +209,10 @@ public final class BatteryActivity extends Activity {
         if(stopping)return;stopping=true;reason=why;
         timer.removeCallbacksAndMessages(null);writeStatus(status());
         if(video!=null)video.stopPlayback();
-        restoreBrightness();
+        restoreAudio();restoreRefresh();restoreBrightness();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         finish();
     }
     @Override protected void onPause(){super.onPause();if(!stopping)stop("activity_not_foreground");}
-    @Override protected void onDestroy(){restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
+    @Override protected void onDestroy(){restoreAudio();restoreRefresh();restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
 }

@@ -133,7 +133,7 @@ impl Config{
 pub struct Sample{
     utc:String,elapsed_s:f64,device_elapsed_ms:Option<u64>,soc:Option<f64>,current_ma:Option<f64>,average_ma:Option<f64>,voltage_v:Option<f64>,temperature_c:Option<f64>,
     charge_uah:Option<f64>,energy_wh:Option<f64>,charge_source:Option<String>,energy_source:Option<String>,plugged:Option<bool>,workload:bool,connected:bool,
-    brightness_system_raw:Option<u64>,brightness_mode:Option<u64>,brightness_verified:Option<bool>,refresh_hz:Option<f64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
+    brightness_system_raw:Option<u64>,brightness_mode:Option<u64>,brightness_verified:Option<bool>,refresh_hz:Option<f64>,display_reported_hz:Option<f64>,refresh_verified:Option<bool>,refresh_min_hz:Option<f64>,refresh_peak_hz:Option<f64>,media_volume:Option<u64>,media_volume_max:Option<u64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
 }
 impl Sample{
     fn power(&self)->Option<f64>{Some(self.voltage_v?*self.current_ma?/1000.0)}
@@ -153,17 +153,29 @@ fn parse_sample(v:&Value,token:&str,elapsed:f64)->Result<Sample,String>{
         energy_wh:number(v,"energy_nwh",0.0,1e12).map(|n|n/1e9),energy_source:number(v,"energy_nwh",0.0,1e12).map(|_|"BatteryManager ENERGY_COUNTER (nWh)".into()),
         plugged:v["plugged"].as_i64().filter(|n|*n>=0).map(|n|n!=0),workload:v["workload"].as_bool().unwrap_or(false),connected:true,
         brightness_system_raw:v["brightness_system_raw"].as_u64().filter(|n|*n<=255),brightness_mode:v["brightness_mode"].as_u64().filter(|n|*n<=1),brightness_verified:v["brightness_verified"].as_bool(),
-        refresh_hz:number(v,"refresh_hz",1.0,1000.0),thermal_status:v["thermal_status"].as_u64(),health:v["health"].as_u64(),reason:v["reason"].as_str().unwrap_or("unknown").chars().take(80).collect()})
+        refresh_hz:number(v,"refresh_hz",1.0,1000.0),display_reported_hz:number(v,"display_reported_hz",1.0,1000.0),refresh_verified:v["refresh_verified"].as_bool(),refresh_min_hz:None,refresh_peak_hz:None,media_volume:v["media_volume"].as_u64().filter(|n|*n<=1000),media_volume_max:v["media_volume_max"].as_u64().filter(|n|*n<=1000),thermal_status:v["thermal_status"].as_u64(),health:v["health"].as_u64(),reason:v["reason"].as_str().unwrap_or("unknown").chars().take(80).collect()})
 }
 fn brightness_ok(s:&Sample)->bool{
     s.brightness_verified==Some(true)&&s.brightness_mode==Some(0)&&matches!(s.brightness_system_raw,Some(127|128))
 }
+fn near_60(hz:Option<f64>)->bool{hz.is_some_and(|v|(v-60.0).abs()<=0.25)}
+fn refresh_ok(s:&Sample)->bool{
+    s.refresh_verified==Some(true)&&near_60(s.refresh_hz)&&
+        // At the terminal snapshot, the helper may already have restored the
+        // limits when ADB reads them. Its reported mode was captured before restoration.
+        (s.reason=="target_reached"||(near_60(s.refresh_min_hz)&&near_60(s.refresh_peak_hz)))
+}
+fn audio_ok(s:&Sample)->bool{s.media_volume==Some(0)}
+fn conditions_ok(s:&Sample)->bool{brightness_ok(s)&&refresh_ok(s)&&audio_ok(s)}
 fn safety(s:&Sample,target:u8)->Option<&'static str>{
     if s.plugged!=Some(false){return Some("Alimentación externa o estado no verificable");}
     if s.temperature_c.is_none_or(|t|t>=45.0){return Some("Temperatura de batería ≥45 °C o no verificable");}
     if s.health!=Some(2)||s.thermal_status.is_some_and(|t|t>=3){return Some("Estado de batería o térmico no seguro");}
     if s.soc.is_none(){return Some("Porcentaje de batería no disponible");}
+    if s.reason=="refresh_60_unsupported"{return Some("La pantalla no ofrece un modo de 60 Hz a la resolución actual");}
     if !brightness_ok(s){return Some("Brillo manual al 50 % no aplicado, modificado o no verificable");}
+    if !audio_ok(s){return Some("Volumen multimedia al 0 % no aplicado, modificado o no verificable");}
+    if !refresh_ok(s){return Some("Frecuencia de 60 Hz no aplicada, modificada o no verificable");}
     if s.reason=="target_reached"||s.soc.is_some_and(|n|n<=target as f64){return Some("Objetivo alcanzado");}
     if !s.workload{return Some("Reproducción interrumpida");}
     None
@@ -189,7 +201,7 @@ fn metrics(samples:&[Sample],target:u8)->Metrics{
     for w in samples.windows(2){
         let (a,b)=(&w[0],&w[1]);let dt=b.elapsed_s-a.elapsed_s;
         let endpoint=b.reason=="target_reached";
-        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&brightness_ok(a)&&brightness_ok(b)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x);
+        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&conditions_ok(a)&&conditions_ok(b)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x);
         if !valid{counter_ok=false;energy_ok=false;continue;}
         work_time+=dt;
         if let (Some(x),Some(y))=(a.current_ma,b.current_ma){mah+=(x+y)*0.5*dt/3600.0;cur_time+=dt;}
@@ -247,7 +259,58 @@ fn restore_screen_settings(path:&str,serial:&str,previous:ScreenSettings)->Resul
     if now.mode!=previous.mode||(previous.mode==0&&now.brightness!=previous.brightness){return Err("La lectura posterior no coincide con los ajustes originales.".into());}
     Ok(())
 }
-struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String,brightness_previous:Option<ScreenSettings>}
+#[derive(Clone,Debug,Serialize,PartialEq,Eq)]
+struct RefreshLimits{min:Option<String>,peak:Option<String>}
+fn parse_refresh_value(raw:&str)->Result<Option<String>,String>{
+    let s=raw.trim();
+    if s=="null"{return Ok(None);}
+    if !s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_digit()||b".+-eE".contains(&b))&&
+        s.parse::<f64>().is_ok_and(|v|v.is_finite()&&(0.0..=1000.0).contains(&v)){return Ok(Some(s.to_owned()));}
+    Err("Valor original de frecuencia de pantalla no reconocido.".into())
+}
+fn parse_refresh_limits(raw:&str)->Result<RefreshLimits,String>{
+    let vals=raw.lines().map(str::trim).filter(|v|!v.is_empty()).collect::<Vec<_>>();
+    if vals.len()!=2{return Err("No se pudieron leer los límites originales de frecuencia.".into());}
+    Ok(RefreshLimits{min:parse_refresh_value(vals[0])?,peak:parse_refresh_value(vals[1])?})
+}
+const REFRESH_READ:&str="settings --user current get system min_refresh_rate; settings --user current get system peak_refresh_rate";
+fn read_refresh_limits(path:&str,serial:&str,cancel:Option<&AtomicBool>)->Result<RefreshLimits,String>{
+    parse_refresh_limits(&shell(path,serial,REFRESH_READ,8,cancel)?)
+}
+fn rate_number(v:&Option<String>)->Option<f64>{v.as_deref()?.parse().ok()}
+fn rate_equal(a:&Option<String>,b:&Option<String>)->bool{
+    match (rate_number(a),rate_number(b)){(Some(x),Some(y))=>(x-y).abs()<0.001,(None,None)=>a.is_none()&&b.is_none(),_=>false}
+}
+fn write_refresh_limits(path:&str,serial:&str,limits:&RefreshLimits,cancel:Option<&AtomicBool>)->Result<(),String>{
+    fn command(key:&str,value:&Option<String>)->String{
+        match value{Some(v)=>format!("settings --user current put system {key} {v}"),None=>format!("settings --user current delete system {key}")}
+    }
+    // Try both writes even if the first fails; each is then read back.
+    let a=shell(path,serial,&command("peak_refresh_rate",&limits.peak),8,cancel);
+    let b=shell(path,serial,&command("min_refresh_rate",&limits.min),8,cancel);
+    a?;b?;
+    let actual=read_refresh_limits(path,serial,cancel)?;
+    if !rate_equal(&actual.min,&limits.min)||!rate_equal(&actual.peak,&limits.peak){return Err("Android no confirmó los límites de frecuencia solicitados.".into());}
+    Ok(())
+}
+fn parse_media_volume(raw:&str)->Option<u64>{
+    raw.lines().find_map(|line|line.split_once("volume is ").and_then(|(_,v)|v.split_whitespace().next()).and_then(|v|v.parse::<u64>().ok()).filter(|v|*v<=1000))
+}
+fn read_media_volume(path:&str,serial:&str,cancel:Option<&AtomicBool>)->Result<u64,String>{
+    for cmd in ["cmd media_session volume --stream 3 --get","media volume --stream 3 --get"]{
+        if let Ok(raw)=shell(path,serial,cmd,8,cancel){if let Some(v)=parse_media_volume(&raw){return Ok(v);}}
+    }
+    Err("No se pudo leer el volumen multimedia original.".into())
+}
+fn restore_media_volume(path:&str,serial:&str,volume:u64)->Result<(),String>{
+    if read_media_volume(path,serial,None).ok()==Some(volume){return Ok(());}
+    for prefix in ["cmd media_session volume","media volume"]{
+        let _=shell(path,serial,&format!("{prefix} --stream 3 --set {volume}"),8,None);
+        if read_media_volume(path,serial,None).ok()==Some(volume){return Ok(());}
+    }
+    Err("No se pudo verificar el volumen multimedia restaurado.".into())
+}
+struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String,brightness_previous:Option<ScreenSettings>,refresh_previous:Option<RefreshLimits>,volume_previous:Option<u64>}
 impl Connection<'_>{
     fn clean(&mut self)->Vec<String>{
         let mut out=Vec::new();
@@ -264,6 +327,22 @@ impl Connection<'_>{
                     Err(e)=>out.push(format!("No se confirmó la restauración del brillo: {e}. Restablece manualmente valor {} y modo {} (0 manual, 1 automático).",previous.brightness,previous.mode))
                 }
             }else{out.push(format!("No se pudo verificar la restauración del brillo por ADB. El vigilante local intenta restaurarlo. Ajustes originales: valor {}, modo {} (0 manual, 1 automático).",previous.brightness,previous.mode));}
+        }
+        if let Some(ref previous)=self.refresh_previous{
+            if let Some(s)=selected{
+                match write_refresh_limits(self.path,s,previous,None){
+                    Ok(())=>out.push(format!("Límites de frecuencia restaurados: mínimo {:?}, máximo {:?}.",previous.min,previous.peak)),
+                    Err(e)=>out.push(format!("No se confirmó restauración de frecuencia: {e}. Originales: mínimo {:?}, máximo {:?}; null significa eliminar el ajuste.",previous.min,previous.peak))
+                }
+            }else{out.push(format!("No se pudo verificar la restauración de frecuencia por ADB. Originales: mínimo {:?}, máximo {:?}. Consulta ajustes-pantalla-originales.json.",previous.min,previous.peak));}
+        }
+        if let Some(volume)=self.volume_previous{
+            if let Some(s)=selected{
+                match restore_media_volume(self.path,s,volume){
+                    Ok(())=>out.push(format!("Volumen multimedia original restaurado: {volume}.")),
+                    Err(e)=>out.push(format!("{e} Valor original: {volume}."))
+                }
+            }else{out.push(format!("No se pudo verificar el volumen restaurado por ADB. Valor original: {volume}."));}
         }
         if self.installed{
             if let Some(s)=selected{
@@ -300,11 +379,13 @@ fn checked_sample(c:&Connection,token:&str,elapsed:f64,cancel:&AtomicBool)->Resu
     // One scoped ADB command supplies a heartbeat, reads the app snapshot and
     // corroborates charge counter with dumpsys battery when API is unavailable.
     let sys=PROBE.split_once("echo WT_SYS").map(|(_,v)|v.split_once("echo WT_IP").map(|(a,_)|a).unwrap_or(v)).unwrap_or("");
-    let command=format!("if [ \"$(cat /data/local/tmp/{})\" != \"{}\" ]; then exit 13; fi; am broadcast -a {PACKAGE}.HEARTBEAT -p {PACKAGE} --es token {token} >/dev/null 2>&1; run-as {PACKAGE} cat files/status.json; echo; echo WT_BATTERY; dumpsys battery; echo WT_SYS; {sys}",c.marker,c.marker);
+    let command=format!("if [ \"$(cat /data/local/tmp/{})\" != \"{}\" ]; then exit 13; fi; am broadcast -a {PACKAGE}.HEARTBEAT -p {PACKAGE} --es token {token} >/dev/null 2>&1; run-as {PACKAGE} cat files/status.json; echo; echo WT_REFRESH; {REFRESH_READ}; echo WT_BATTERY; dumpsys battery; echo WT_SYS; {sys}",c.marker,c.marker);
     let raw=shell(c.path,&c.endpoint,&command,8,Some(cancel))?;
-    let (j,rest)=raw.split_once("\nWT_BATTERY").ok_or("Telemetría del reproductor no disponible")?;
+    let (j,rest)=raw.split_once("\nWT_REFRESH").ok_or("Telemetría del reproductor no disponible")?;
+    let (limits,rest)=rest.split_once("\nWT_BATTERY").ok_or("Telemetría de frecuencia no disponible")?;
     let v:Value=serde_json::from_str(j.trim()).map_err(|_|"Telemetría del reproductor inválida")?;
     let mut s=parse_sample(&v,token,elapsed)?;
+    if let Ok(r)=parse_refresh_limits(limits){s.refresh_min_hz=rate_number(&r.min);s.refresh_peak_hz=rate_number(&r.peak);}
     let p=parse_probe(&format!("WT_BATTERY\n{rest}"));
     if s.charge_uah.is_none(){
         s.charge_uah=p.charge_counter_uah;s.charge_source=s.charge_uah.map(|_|"dumpsys battery (µAh)".into());
@@ -349,7 +430,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let apk_path=work.path().join("battery-helper.apk");fs::write(&apk_path,APK).map_err(|e|e.to_string())?;
     let marker=format!("{token}.id");
     shell(path,usb,&format!("printf '%s' '{marker}' > /data/local/tmp/{marker}"),8,Some(cancel))?;
-    let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker,brightness_previous:None};
+    let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker,brightness_previous:None,refresh_previous:None,volume_previous:None};
     let mut samples=Vec::new();
     let execution=(||->Result<String,String>{
         emit_phase(emit,"connecting","Estableciendo ADB inalámbrico para el dispositivo seleccionado");
@@ -397,16 +478,22 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
             if now.elapsed()>Duration::from_secs(300){return Err("No se confirmó la desconexión de la alimentación externa.".into());}
             wait_cancel(cancel,Duration::from_secs(2));
         }
-        emit_phase(emit,"starting","Preparando brillo manual del sistema al 50 % y vídeo H.264 local");
+        emit_phase(emit,"starting","Configurando brillo manual al 50 %, volumen multimedia a cero y pantalla a 60 Hz");
         let previous=read_screen_settings(path,&c.endpoint,Some(cancel))?;
+        let refresh=read_refresh_limits(path,&c.endpoint,Some(cancel))?;
+        let volume=read_media_volume(path,&c.endpoint,Some(cancel))?;
         // Persist the recovery values before any possible change, even if the host crashes.
         let mut recovery=fs::File::create(folder.join("ajustes-pantalla-originales.json")).map_err(|e|e.to_string())?;
-        serde_json::to_writer_pretty(&mut recovery,&previous).map_err(|e|e.to_string())?;
+        serde_json::to_writer_pretty(&mut recovery,&json!({"brightness":previous.brightness,"mode":previous.mode,"refresh":&refresh,"media_volume":volume})).map_err(|e|e.to_string())?;
         recovery.sync_all().map_err(|e|e.to_string())?;
         c.brightness_previous=Some(previous);
+        c.refresh_previous=Some(refresh.clone());
+        c.volume_previous=Some(volume);
         // Only the temporary helper gets the special setting access, and is uninstalled at the end.
         shell(path,&c.endpoint,&format!("appops set --user current {PACKAGE} WRITE_SETTINGS allow"),8,Some(cancel))?;
-        shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target} --ei original_brightness {} --ei original_brightness_mode {}",previous.brightness,previous.mode),10,Some(cancel))?;
+        // Private AOSP settings are configured by shell, not assumed to be writable by apps.
+        write_refresh_limits(path,&c.endpoint,&RefreshLimits{min:Some("60.0".into()),peak:Some("60.0".into())},Some(cancel))?;
+        shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target} --ei original_brightness {} --ei original_brightness_mode {} --es original_min_rate {} --es original_peak_rate {} --ei original_media_volume {volume}",previous.brightness,previous.mode,refresh.min.as_deref().unwrap_or("null"),refresh.peak.as_deref().unwrap_or("null")),10,Some(cancel))?;
         let started=Instant::now();let mut last_good_device=None;let mut bad_since=None::<Instant>;
         loop{
             if cancel.load(Ordering::Relaxed){return Ok("Cancelación solicitada por el usuario".into());}
@@ -446,10 +533,10 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial);
-    let report=Report{methodology:"WT-BATTERY-1.1; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.1; muestreo 5 s; límite 45 °C; brillo manual 128/255 verificado, audio silenciado, modo de pantalla 60 Hz solicitado".into(),
+    let report=Report{methodology:"WT-BATTERY-1.2; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.2; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,samples,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
-        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia declarada en cada muestra.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
+        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
     let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
     serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
     Ok(report)
@@ -457,7 +544,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),brightness_system_raw:Some(128),brightness_mode:Some(0),brightness_verified:Some(true),..Sample::default()}}
+    fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),brightness_system_raw:Some(128),brightness_mode:Some(0),brightness_verified:Some(true),refresh_hz:Some(60.0),refresh_verified:Some(true),refresh_min_hz:Some(60.0),refresh_peak_hz:Some(60.0),media_volume:Some(0),..Sample::default()}}
     #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-i as f64/18.0,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
         let m=metrics(&v,80);assert!((m.charge_integrated_mah.unwrap()-1000.0).abs()<0.001);assert!((m.energy_integrated_wh.unwrap()-4.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);}
     #[test]fn variable_irregular_current(){
@@ -482,6 +569,21 @@ mod tests{
         b.brightness_system_raw=Some(255);
         assert!(safety(&b,60).unwrap().contains("Brillo"));
         assert_eq!(metrics(&[a,b],60).workload_coverage,0.0);
+    }
+    #[test]fn refresh_and_volume_verification(){
+        let r=parse_refresh_limits("null\n120.0\n").unwrap();
+        assert_eq!(r.min,None);assert_eq!(r.peak.as_deref(),Some("120.0"));
+        assert!(parse_refresh_limits("60; echo x\n60").is_err());
+        assert_eq!(parse_media_volume("[v] volume is 7 in range [0..15]"),Some(7));
+        let a=s(0.0,80.0,1000.0,5000000.0);
+        let mut b=s(5.0,79.0,1000.0,4998000.0);
+        assert!(conditions_ok(&a));
+        b.refresh_hz=Some(120.0);assert!(safety(&b,60).unwrap().contains("Frecuencia"));
+        assert_eq!(metrics(&[a.clone(),b.clone()],60).workload_coverage,0.0);
+        b.refresh_hz=Some(60.0);b.media_volume=Some(3);
+        assert!(safety(&b,60).unwrap().contains("Volumen"));
+        b.media_volume=Some(0);b.refresh_min_hz=None;
+        assert!(!refresh_ok(&b));
     }
     #[test]fn probe_and_lan(){let p=parse_probe("WT_BATTERY\nAC powered: false\nUSB powered: false\nWireless powered: false\nlevel: 100\nscale: 100\ntemperature: 315\nstatus: 5\nWT_SYS\nWT_SUPPLY\tbattery\tBattery\nWT_VALUE\tbattery\tcharge_full_design\t5000000\nWT_IP\n2: wlan0 inet 192.168.1.20/24 scope global");
         assert_eq!(p.plugged,Some(false));assert_eq!(p.design_mah,Some(5000.0));assert_eq!(p.ip.as_deref(),Some("192.168.1.20"));assert!(local_ip("8.8.8.8").is_none());}
