@@ -3,6 +3,7 @@ package org.windozetrust.batterytest;
 import android.app.Activity;
 import android.content.*;
 import android.os.*;
+import android.provider.Settings;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.util.AtomicFile;
@@ -18,7 +19,9 @@ public final class BatteryActivity extends Activity {
     private BatteryManager battery;
     private String token;
     private long heartbeat, started;
-    private boolean ready, stopping, receiverRegistered;
+    private boolean ready, stopping, receiverRegistered, brightnessChanged;
+    private int originalBrightness=-1, originalMode=-1;
+    private static final int TEST_BRIGHTNESS=128;
     private int target=20, lastPosition=-1, stalled;
     private String reason="initializing";
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -37,7 +40,7 @@ public final class BatteryActivity extends Activity {
         started=heartbeat=SystemClock.elapsedRealtime();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         WindowManager.LayoutParams p=getWindow().getAttributes();
-        p.screenBrightness=0.5f; // Window override; global system settings are unchanged.
+        p.screenBrightness=WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE; // Use verified system brightness.
         if(Build.VERSION.SDK_INT>=23) {
             Display d=getWindowManager().getDefaultDisplay();
             Display.Mode current=d.getMode();
@@ -57,10 +60,35 @@ public final class BatteryActivity extends Activity {
         if(Build.VERSION.SDK_INT>=33) registerReceiver(receiver,filter,Context.RECEIVER_EXPORTED);
         else registerReceiver(receiver,filter);
         receiverRegistered=true;
+        if(!prepareBrightness()){stop("brightness_setup_failed");return;}
         video.setOnPreparedListener(mp->{mp.setLooping(true);mp.setVolume(0f,0f);ready=true;reason="playing";video.start();});
         video.setOnErrorListener((mp,what,extra)->{stop("playback_error");return true;});
         video.setVideoURI(Uri.parse("android.resource://"+getPackageName()+"/"+R.raw.workload));
         video.start();timer.post(tick);
+    }
+    private int readBrightness(){return Settings.System.getInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS,-1);}
+    private int readMode(){return Settings.System.getInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS_MODE,-1);}
+    private boolean brightnessVerified(){int b=readBrightness();return readMode()==Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL&&(b==127||b==128);}
+    private boolean prepareBrightness(){
+        try{
+            if(!Settings.System.canWrite(this))return false;
+            originalBrightness=getIntent().getIntExtra("original_brightness",-1);
+            originalMode=getIntent().getIntExtra("original_brightness_mode",-1);
+            if(originalBrightness<0||originalBrightness>255||(originalMode!=0&&originalMode!=1)
+                    ||(originalMode==0&&readBrightness()!=originalBrightness)||readMode()!=originalMode)return false;
+            // Keep the original value before the first write, including partial setup failures.
+            brightnessChanged=true;
+            if(!Settings.System.putInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS_MODE,Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL))return false;
+            return Settings.System.putInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS,TEST_BRIGHTNESS)&&brightnessVerified();
+        }catch(Exception e){return false;}
+    }
+    private void restoreBrightness(){
+        if(!brightnessChanged)return;
+        try{
+            boolean b=Settings.System.putInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS,originalBrightness);
+            boolean m=Settings.System.putInt(getContentResolver(),Settings.System.SCREEN_BRIGHTNESS_MODE,originalMode);
+            if(b&&m&&readMode()==originalMode&&(originalMode==1||readBrightness()==originalBrightness))brightnessChanged=false;
+        }catch(Exception ignored){}
     }
     private void property(JSONObject o,String key,int prop) throws Exception {
         long v=battery.getLongProperty(prop);
@@ -73,7 +101,9 @@ public final class BatteryActivity extends Activity {
             o.put("token",token);o.put("elapsed_ms",SystemClock.elapsedRealtime()-started);
             o.put("workload",ready&&!stopping&&video.isPlaying());o.put("reason",reason);
             o.put("position_ms",video==null?0:video.getCurrentPosition());
-            o.put("brightness_window",0.5);
+            o.put("brightness_system_raw",readBrightness());
+            o.put("brightness_mode",readMode());
+            o.put("brightness_verified",brightnessVerified());
             o.put("refresh_hz",getWindowManager().getDefaultDisplay().getRefreshRate());
             if(i!=null) {
                 int level=i.getIntExtra(BatteryManager.EXTRA_LEVEL,-1);
@@ -114,6 +144,7 @@ public final class BatteryActivity extends Activity {
         if(Build.VERSION.SDK_INT>=29 && ((PowerManager)getSystemService(POWER_SERVICE)).getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){stop("thermal_status");return;}
         if(SystemClock.elapsedRealtime()-heartbeat>25000){stop("heartbeat_timeout");return;}
         if(SystemClock.elapsedRealtime()-started>24*3600000L){stop("time_limit");return;}
+        if(!brightnessVerified()){stop("brightness_changed_or_unverified");return;}
         if(ready){
             int pos=video.getCurrentPosition();
             if(!video.isPlaying()||pos==lastPosition)stalled++;else stalled=0;
@@ -126,9 +157,10 @@ public final class BatteryActivity extends Activity {
         if(stopping)return;stopping=true;reason=why;
         timer.removeCallbacksAndMessages(null);writeStatus(status());
         if(video!=null)video.stopPlayback();
+        restoreBrightness();
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         finish();
     }
     @Override protected void onPause(){super.onPause();if(!stopping)stop("activity_not_foreground");}
-    @Override protected void onDestroy(){timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
+    @Override protected void onDestroy(){restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
 }

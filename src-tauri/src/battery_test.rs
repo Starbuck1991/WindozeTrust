@@ -133,7 +133,7 @@ impl Config{
 pub struct Sample{
     utc:String,elapsed_s:f64,device_elapsed_ms:Option<u64>,soc:Option<f64>,current_ma:Option<f64>,average_ma:Option<f64>,voltage_v:Option<f64>,temperature_c:Option<f64>,
     charge_uah:Option<f64>,energy_wh:Option<f64>,charge_source:Option<String>,energy_source:Option<String>,plugged:Option<bool>,workload:bool,connected:bool,
-    refresh_hz:Option<f64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
+    brightness_system_raw:Option<u64>,brightness_mode:Option<u64>,brightness_verified:Option<bool>,refresh_hz:Option<f64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
 }
 impl Sample{
     fn power(&self)->Option<f64>{Some(self.voltage_v?*self.current_ma?/1000.0)}
@@ -152,13 +152,18 @@ fn parse_sample(v:&Value,token:&str,elapsed:f64)->Result<Sample,String>{
         charge_uah:charge,charge_source:charge.map(|_|"BatteryManager CHARGE_COUNTER (µAh)".into()),
         energy_wh:number(v,"energy_nwh",0.0,1e12).map(|n|n/1e9),energy_source:number(v,"energy_nwh",0.0,1e12).map(|_|"BatteryManager ENERGY_COUNTER (nWh)".into()),
         plugged:v["plugged"].as_i64().filter(|n|*n>=0).map(|n|n!=0),workload:v["workload"].as_bool().unwrap_or(false),connected:true,
+        brightness_system_raw:v["brightness_system_raw"].as_u64().filter(|n|*n<=255),brightness_mode:v["brightness_mode"].as_u64().filter(|n|*n<=1),brightness_verified:v["brightness_verified"].as_bool(),
         refresh_hz:number(v,"refresh_hz",1.0,1000.0),thermal_status:v["thermal_status"].as_u64(),health:v["health"].as_u64(),reason:v["reason"].as_str().unwrap_or("unknown").chars().take(80).collect()})
+}
+fn brightness_ok(s:&Sample)->bool{
+    s.brightness_verified==Some(true)&&s.brightness_mode==Some(0)&&matches!(s.brightness_system_raw,Some(127|128))
 }
 fn safety(s:&Sample,target:u8)->Option<&'static str>{
     if s.plugged!=Some(false){return Some("Alimentación externa o estado no verificable");}
     if s.temperature_c.is_none_or(|t|t>=45.0){return Some("Temperatura de batería ≥45 °C o no verificable");}
     if s.health!=Some(2)||s.thermal_status.is_some_and(|t|t>=3){return Some("Estado de batería o térmico no seguro");}
     if s.soc.is_none(){return Some("Porcentaje de batería no disponible");}
+    if !brightness_ok(s){return Some("Brillo manual al 50 % no aplicado, modificado o no verificable");}
     if s.reason=="target_reached"||s.soc.is_some_and(|n|n<=target as f64){return Some("Objetivo alcanzado");}
     if !s.workload{return Some("Reproducción interrumpida");}
     None
@@ -184,7 +189,7 @@ fn metrics(samples:&[Sample],target:u8)->Metrics{
     for w in samples.windows(2){
         let (a,b)=(&w[0],&w[1]);let dt=b.elapsed_s-a.elapsed_s;
         let endpoint=b.reason=="target_reached";
-        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x);
+        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&brightness_ok(a)&&brightness_ok(b)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x);
         if !valid{counter_ok=false;energy_ok=false;continue;}
         work_time+=dt;
         if let (Some(x),Some(y))=(a.current_ma,b.current_ma){mah+=(x+y)*0.5*dt/3600.0;cur_time+=dt;}
@@ -223,7 +228,26 @@ pub struct Report{
     connection_mode:String,commercial_mah:Option<f64>,metrics:Metrics,comparisons:Value,reason:String,restoration:Vec<String>,
     samples:Vec<Sample>,csv_path:String,json_path:String,limitations:Vec<String>,
 }
-struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String}
+#[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
+struct ScreenSettings{brightness:u8,mode:u8}
+fn parse_screen_settings(raw:&str)->Result<ScreenSettings,String>{
+    let vals=raw.lines().map(str::trim).filter(|v|!v.is_empty()).collect::<Vec<_>>();
+    if vals.len()!=2{return Err("No se pudieron leer los ajustes originales de brillo.".into());}
+    let brightness=vals[0].parse::<u8>().map_err(|_|"Escala de brillo no reconocida (se requiere 0–255).")?;
+    let mode=vals[1].parse::<u8>().ok().filter(|m|*m<=1).ok_or("Modo de brillo no reconocido.")?;
+    Ok(ScreenSettings{brightness,mode})
+}
+fn read_screen_settings(path:&str,serial:&str,cancel:Option<&AtomicBool>)->Result<ScreenSettings,String>{
+    parse_screen_settings(&shell(path,serial,"settings --user current get system screen_brightness; settings --user current get system screen_brightness_mode",8,cancel)?)
+}
+fn restore_screen_settings(path:&str,serial:&str,previous:ScreenSettings)->Result<(),String>{
+    let cmd=format!("settings --user current put system screen_brightness {} && settings --user current put system screen_brightness_mode {}",previous.brightness,previous.mode);
+    shell(path,serial,&cmd,8,None)?;
+    let now=read_screen_settings(path,serial,None)?;
+    if now.mode!=previous.mode||(previous.mode==0&&now.brightness!=previous.brightness){return Err("La lectura posterior no coincide con los ajustes originales.".into());}
+    Ok(())
+}
+struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String,brightness_previous:Option<ScreenSettings>}
 impl Connection<'_>{
     fn clean(&mut self)->Vec<String>{
         let mut out=Vec::new();
@@ -231,12 +255,23 @@ impl Connection<'_>{
         let remote=if self.verified&&shell(self.path,&self.endpoint,&format!("cat /data/local/tmp/{}",self.marker),5,None).is_ok_and(|v|v.trim()==self.marker){Some(self.endpoint.as_str())}else{None};
         let usb=if shell(self.path,self.usb,&format!("cat /data/local/tmp/{}",self.marker),5,None).is_ok_and(|v|v.trim()==self.marker){Some(self.usb)}else{None};
         let selected=remote.or(usb);
+        // Stop the helper before restoring via ADB, so it cannot change settings again.
+        if self.installed{if let Some(s)=selected{let _=shell(self.path,s,&format!("am force-stop {PACKAGE}"),8,None);}}
+        if let Some(previous)=self.brightness_previous{
+            if let Some(s)=selected{
+                match restore_screen_settings(self.path,s,previous){
+                    Ok(())=>out.push(format!("Brillo restaurado: valor original {}, modo {} (si automático, el valor puede variar).",previous.brightness,previous.mode)),
+                    Err(e)=>out.push(format!("No se confirmó la restauración del brillo: {e}. Restablece manualmente valor {} y modo {} (0 manual, 1 automático).",previous.brightness,previous.mode))
+                }
+            }else{out.push(format!("No se pudo verificar la restauración del brillo por ADB. El vigilante local intenta restaurarlo. Ajustes originales: valor {}, modo {} (0 manual, 1 automático).",previous.brightness,previous.mode));}
+        }
         if self.installed{
             if let Some(s)=selected{
-                let _=shell(self.path,s,&format!("am force-stop {PACKAGE}"),8,None);
+                // Remove the special settings access even if uninstall subsequently fails.
+                let revoke=shell(self.path,s,&format!("appops set --user current {PACKAGE} WRITE_SETTINGS default"),8,None);
                 let result=call(self.path,&["-s",s,"uninstall",PACKAGE],25,None);
-                if result.is_ok_and(|v|v.contains("Success")){out.push("Reproductor temporal eliminado; ajustes de ventana restaurados.".into());}
-                else{out.push("No se pudo verificar la eliminación del reproductor; desinstala WindozeTrust Battery Test manualmente.".into());}
+                if result.is_ok_and(|v|v.contains("Success")){out.push("Reproductor temporal eliminado.".into());}
+                else{out.push("No se pudo verificar la eliminación del reproductor; desinstala WindozeTrust Battery Test manualmente.".into());if revoke.is_err(){out.push("No se pudo confirmar la revocación del acceso a modificar ajustes del sistema.".into());}}
             }else{out.push("No se pudo restaurar por ADB. El vigilante local detiene el vídeo en 25 s; desinstala WindozeTrust Battery Test manualmente.".into());}
         }
         if self.tcp_enabled{
@@ -314,7 +349,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let apk_path=work.path().join("battery-helper.apk");fs::write(&apk_path,APK).map_err(|e|e.to_string())?;
     let marker=format!("{token}.id");
     shell(path,usb,&format!("printf '%s' '{marker}' > /data/local/tmp/{marker}"),8,Some(cancel))?;
-    let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker};
+    let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker,brightness_previous:None};
     let mut samples=Vec::new();
     let execution=(||->Result<String,String>{
         emit_phase(emit,"connecting","Estableciendo ADB inalámbrico para el dispositivo seleccionado");
@@ -362,8 +397,16 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
             if now.elapsed()>Duration::from_secs(300){return Err("No se confirmó la desconexión de la alimentación externa.".into());}
             wait_cancel(cancel,Duration::from_secs(2));
         }
-        emit_phase(emit,"starting","Iniciando vídeo H.264 local, pantalla encendida y brillo de ventana al 50 %");
-        shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target}"),10,Some(cancel))?;
+        emit_phase(emit,"starting","Preparando brillo manual del sistema al 50 % y vídeo H.264 local");
+        let previous=read_screen_settings(path,&c.endpoint,Some(cancel))?;
+        // Persist the recovery values before any possible change, even if the host crashes.
+        let mut recovery=fs::File::create(folder.join("ajustes-pantalla-originales.json")).map_err(|e|e.to_string())?;
+        serde_json::to_writer_pretty(&mut recovery,&previous).map_err(|e|e.to_string())?;
+        recovery.sync_all().map_err(|e|e.to_string())?;
+        c.brightness_previous=Some(previous);
+        // Only the temporary helper gets the special setting access, and is uninstalled at the end.
+        shell(path,&c.endpoint,&format!("appops set --user current {PACKAGE} WRITE_SETTINGS allow"),8,Some(cancel))?;
+        shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target} --ei original_brightness {} --ei original_brightness_mode {}",previous.brightness,previous.mode),10,Some(cancel))?;
         let started=Instant::now();let mut last_good_device=None;let mut bad_since=None::<Instant>;
         loop{
             if cancel.load(Ordering::Relaxed){return Ok("Cancelación solicitada por el usuario".into());}
@@ -403,10 +446,10 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial);
-    let report=Report{methodology:"WT-BATTERY-1.0; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.0; muestreo 5 s; límite 45 °C; brillo de ventana al 50 %, audio silenciado, modo de pantalla 60 Hz solicitado".into(),
+    let report=Report{methodology:"WT-BATTERY-1.1; vídeo H.264 1080p30 local en bucle, 10 s; aplicación auxiliar 1.1; muestreo 5 s; límite 45 °C; brillo manual 128/255 verificado, audio silenciado, modo de pantalla 60 Hz solicitado".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,samples,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
-        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo de ventana 50 % no equivale a igual luminancia entre teléfonos; frecuencia efectiva declarada en cada muestra.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
+        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia declarada en cada muestra.".into(),"La extrapolación por SOC no demuestra linealidad ni capacidad comercial; coincidencia entre métodos no implica calibración independiente.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos o fuentes cambiantes se rechazan.".into(),"La integración solo suma intervalos válidos de hasta 12 s; la extrapolación exige al menos 95 % de cobertura de trabajo y una descarga de 10 puntos.".into()]};
     let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
     serde_json::to_writer_pretty(&mut file,&report).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
     Ok(report)
@@ -414,7 +457,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),..Sample::default()}}
+    fn s(t:f64,soc:f64,current:f64,charge:f64)->Sample{Sample{utc:"now".into(),elapsed_s:t,device_elapsed_ms:Some((t*1000.0) as u64),soc:Some(soc),current_ma:Some(current),charge_uah:Some(charge),charge_source:Some("api".into()),voltage_v:Some(4.0),temperature_c:Some(30.0),plugged:Some(false),workload:true,connected:true,health:Some(2),brightness_system_raw:Some(128),brightness_mode:Some(0),brightness_verified:Some(true),..Sample::default()}}
     #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-i as f64/18.0,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
         let m=metrics(&v,80);assert!((m.charge_integrated_mah.unwrap()-1000.0).abs()<0.001);assert!((m.energy_integrated_wh.unwrap()-4.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);}
     #[test]fn variable_irregular_current(){
@@ -429,6 +472,17 @@ mod tests{
         let v=json!({"token":"abc","current_ua":1000000});assert_eq!(parse_sample(&v,"abc",0.0).unwrap().current_ma,Some(-1000.0));}
     #[test]fn gaps_and_recalibration(){let mut a=s(0.0,100.0,1000.0,5000000.0);let b=s(5.0,99.0,1000.0,4900000.0);let c=s(60.0,80.0,1000.0,4000000.0);let m=metrics(&[a.clone(),b,c],20);assert!(m.capacity_current_mah.is_none()&&!m.counter_valid);
         a.temperature_c=Some(45.0);assert!(safety(&a,20).unwrap().contains("Temperatura"));a.temperature_c=Some(30.0);a.plugged=Some(true);assert!(safety(&a,20).unwrap().contains("Alimentación"));}
+    #[test]fn screen_settings_and_invalid_brightness(){
+        assert_eq!(parse_screen_settings("255\n1\n").unwrap(),ScreenSettings{brightness:255,mode:1});
+        assert!(parse_screen_settings("1023\n0").is_err());
+        assert!(parse_screen_settings("null\n1").is_err());
+        let a=s(0.0,80.0,1000.0,5_000_000.0);
+        let mut b=s(5.0,79.0,1000.0,4_998_000.0);
+        assert!(brightness_ok(&a));
+        b.brightness_system_raw=Some(255);
+        assert!(safety(&b,60).unwrap().contains("Brillo"));
+        assert_eq!(metrics(&[a,b],60).workload_coverage,0.0);
+    }
     #[test]fn probe_and_lan(){let p=parse_probe("WT_BATTERY\nAC powered: false\nUSB powered: false\nWireless powered: false\nlevel: 100\nscale: 100\ntemperature: 315\nstatus: 5\nWT_SYS\nWT_SUPPLY\tbattery\tBattery\nWT_VALUE\tbattery\tcharge_full_design\t5000000\nWT_IP\n2: wlan0 inet 192.168.1.20/24 scope global");
         assert_eq!(p.plugged,Some(false));assert_eq!(p.design_mah,Some(5000.0));assert_eq!(p.ip.as_deref(),Some("192.168.1.20"));assert!(local_ip("8.8.8.8").is_none());}
 }
