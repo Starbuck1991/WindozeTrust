@@ -50,3 +50,6 @@ JSON exports the entire report in one click using the native clipboard and a uni
 
 The observed-risk-static-v2 methodology replaces simulated points with independent provisional risk estimates and explicit coverage. See [methodology](docs/METHODOLOGY.md). Recent CVEs receive a graduated update grace period; privacy exposures are adjusted by estimated app control. The report recommends removal or disabling of optional applications when relevant static evidence is present. Real-device calibration is still required.
 
+
+## Local audit database and optional server integration
+Audit records persist in SQLite by terminal and firmware. The opt-in server panel replicates complete JSON records and checkpoints, with stable record IDs, versioned updates, per-destination acknowledgement tracking, HTTPS and Windows Credential Manager authentication. Existing records migrate automatically. The server and browser dashboard are separate projects; see the [synchronization protocol](docs/SYNC-PROTOCOL.md) and [OpenAPI contract](docs/sync-openapi.yaml).

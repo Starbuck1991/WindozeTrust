@@ -1,0 +1,100 @@
+openapi: 3.1.0
+info:
+  title: WindozeTrust ingestion API
+  version: 1.0.0
+  description: Private one-way, idempotent audit ingestion. See SYNC-PROTOCOL.md.
+servers:
+  - url: https://audit.example.net
+security:
+  - bearerAuth: []
+paths:
+  /api/v1/status:
+    get:
+      operationId: getIngestionStatus
+      responses:
+        '200':
+          description: Authenticated protocol and stable collection identifier
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Handshake'
+        '401':
+          description: Invalid token
+        '403':
+          description: Token lacks ingest scope
+  /api/v1/records:
+    post:
+      operationId: ingestRecord
+      description: Atomically accept the record or a duplicate; never replace a newer revision with an older one.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditRecord'
+      responses:
+        '200':
+          description: Committed update or idempotent confirmation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '201':
+          description: Committed new record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Receipt'
+        '400':
+          description: Malformed request
+        '401':
+          description: Invalid token
+        '403':
+          description: Token lacks ingest scope
+        '409':
+          description: Same revision with different content or immutable identity conflict
+        '413':
+          description: Payload too large
+        '422':
+          description: Invalid record
+        '429':
+          description: Rate limited
+        '503':
+          description: Temporarily unavailable
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    Handshake:
+      type: object
+      required: [service, protocol, namespace_id]
+      properties:
+        service: {const: windozetrust}
+        protocol: {const: 1}
+        namespace_id: {type: string, pattern: '^[A-Za-z0-9._-]{1,128}$'}
+    AuditRecord:
+      type: object
+      required: [protocol, record_id, revision, device_id, manufacturer, model, firmware_hash, kind, recorded_at, profile_collected_at, phase_complete, payload]
+      properties:
+        protocol: {const: 1}
+        record_id: {type: string, pattern: '^[a-f0-9]{32}$'}
+        revision: {type: integer, minimum: 1}
+        device_id: {type: string, pattern: '^[a-f0-9]{64}$'}
+        manufacturer: {type: string}
+        model: {type: string}
+        firmware_hash: {type: string, pattern: '^([a-f0-9]{64}|unknown)$'}
+        kind: {enum: [profile, verification, security, battery]}
+        recorded_at: {type: string, format: date-time}
+        profile_collected_at: {type: [string, 'null'], format: date-time}
+        phase_complete: {type: [boolean, 'null']}
+        payload: {type: object, additionalProperties: true}
+    Receipt:
+      type: object
+      required: [accepted, record_id, revision, stored_revision]
+      properties:
+        accepted: {const: true}
+        record_id: {type: string, pattern: '^[a-f0-9]{32}$'}
+        revision: {type: integer, minimum: 1}
+        stored_revision: {type: integer, minimum: 1}

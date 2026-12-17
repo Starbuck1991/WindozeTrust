@@ -123,3 +123,5 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .hardware-results{margin:18px 0}
 .hardware-results pre{white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:850px){.hardware-fields{grid-template-columns:1fr}}
+
+.sync-panel details{margin:8px 0}.sync-panel details label{display:block;margin:10px 0}.sync-panel input:not([type=checkbox]){width:100%;margin-top:4px}.sync-panel p{overflow-wrap:anywhere}

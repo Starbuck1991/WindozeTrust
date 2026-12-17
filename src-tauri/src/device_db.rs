@@ -37,7 +37,7 @@ fn now()->String{chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Milli
 fn err(e:impl std::fmt::Display)->String{format!("Base de datos de auditorías: {e}")}
 pub fn open(root:&Path)->Result<Connection,String>{
     std::fs::create_dir_all(root).map_err(err)?;
-    let conn=Connection::open(root.join("device-audits.sqlite3")).map_err(err)?;
+    let mut conn=Connection::open(root.join("device-audits.sqlite3")).map_err(err)?;
     conn.busy_timeout(Duration::from_secs(8)).map_err(err)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
       CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, manufacturer TEXT NOT NULL, model TEXT NOT NULL, last_seen TEXT NOT NULL);
@@ -46,6 +46,29 @@ pub fn open(root:&Path)->Result<Connection,String>{
       CREATE INDEX IF NOT EXISTS records_phase ON records(device_id,firmware,kind,profile_at);
       CREATE UNIQUE INDEX IF NOT EXISTS profile_once ON records(device_id,firmware,profile_at) WHERE kind='profile';
       CREATE UNIQUE INDEX IF NOT EXISTS verification_once ON records(device_id,firmware,profile_at) WHERE kind='verification';").map_err(err)?;
+    // Migrate old databases transactionally. IDs survive restarts/exports and
+    // revisions advance even when a phase-2 checkpoint updates an existing row.
+    {
+        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let columns={let mut st=tx.prepare("PRAGMA table_info(records)").map_err(err)?;let rows=st.query_map([],|r|r.get::<_,String>(1)).map_err(err)?;rows.collect::<Result<Vec<_>,_>>().map_err(err)?};
+        if !columns.iter().any(|c|c=="sync_id"){tx.execute_batch("ALTER TABLE records ADD COLUMN sync_id TEXT;").map_err(err)?;}
+        if !columns.iter().any(|c|c=="sync_revision"){tx.execute_batch("ALTER TABLE records ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 1;").map_err(err)?;}
+        tx.execute_batch("UPDATE records SET sync_id=lower(hex(randomblob(16))) WHERE sync_id IS NULL;
+          CREATE UNIQUE INDEX IF NOT EXISTS records_sync_id ON records(sync_id);
+          CREATE TRIGGER IF NOT EXISTS records_sync_insert AFTER INSERT ON records WHEN NEW.sync_id IS NULL BEGIN
+            UPDATE records SET sync_id=lower(hex(randomblob(16))) WHERE id=NEW.id;
+          END;
+          CREATE TRIGGER IF NOT EXISTS records_sync_update AFTER UPDATE OF recorded_at,valid,payload ON records
+          WHEN OLD.recorded_at IS NOT NEW.recorded_at OR OLD.valid IS NOT NEW.valid OR OLD.payload IS NOT NEW.payload
+          BEGIN UPDATE records SET sync_revision=OLD.sync_revision+1 WHERE id=NEW.id; END;
+          CREATE TRIGGER IF NOT EXISTS devices_sync_metadata AFTER UPDATE OF manufacturer,model ON devices
+          WHEN OLD.manufacturer IS NOT NEW.manufacturer OR OLD.model IS NOT NEW.model
+          BEGIN UPDATE records SET sync_revision=sync_revision+1 WHERE device_id=NEW.id; END;
+          CREATE TABLE IF NOT EXISTS sync_config(singleton INTEGER PRIMARY KEY CHECK(singleton=1), endpoint TEXT NOT NULL DEFAULT '', enabled INTEGER NOT NULL DEFAULT 0, ca_file TEXT NOT NULL DEFAULT '', namespace TEXT NOT NULL DEFAULT '', last_attempt TEXT, last_success TEXT, last_error TEXT);
+          INSERT OR IGNORE INTO sync_config(singleton) VALUES(1);
+          CREATE TABLE IF NOT EXISTS sync_ack(destination TEXT NOT NULL, record_id TEXT NOT NULL REFERENCES records(sync_id), revision INTEGER NOT NULL, PRIMARY KEY(destination,record_id));").map_err(err)?;
+        tx.commit().map_err(err)?;
+    }
     Ok(conn)
 }
 fn touch(conn:&Connection,id:&Identity)->Result<(),String>{

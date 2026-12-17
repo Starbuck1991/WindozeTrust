@@ -6,6 +6,7 @@ mod hardware_catalog;
 mod battery_test;
 mod hardware_verification;
 mod device_db;
+mod device_sync;
 mod audit_gate;
 mod audit_session;
 mod privacy;
@@ -24,6 +25,8 @@ use std::{path::PathBuf,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}}};
 struct AuditControl(Mutex<Option<Arc<AtomicBool>>>);
 #[derive(Default)]
 struct SessionControl(Mutex<audit_session::Session>);
+#[derive(Default)]
+struct SyncControl(Mutex<()>);
 #[derive(Default)]
 struct BatteryActive(AtomicBool);
 struct BatteryGuard(tauri::AppHandle);
@@ -140,6 +143,27 @@ async fn save_hardware_verification(app:tauri::AppHandle,adb_path:String,serial:
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
+async fn sync_status(app:tauri::AppHandle)->Result<device_sync::Status,String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||device_sync::status(&db)).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn sync_configure(app:tauri::AppHandle,settings:device_sync::Settings)->Result<device_sync::Status,String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<SyncControl>();let _guard=state.0.try_lock().map_err(|_|"Hay una sincronización en curso; espera a que termine.")?;
+        device_sync::save(&db,settings)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn sync_run(app:tauri::AppHandle)->Result<device_sync::Status,String>{
+    let db=database_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let state=app.state::<SyncControl>();let _guard=state.0.try_lock().map_err(|_|"Ya hay una sincronización en curso.")?;
+        device_sync::run(&db)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn read_device_record(app:tauri::AppHandle,adb_path:String,serial:String,token:String,record_id:i64)->Result<serde_json::Value,String>{
     let db=database_root(&app)?;
     tauri::async_runtime::spawn_blocking(move||{
@@ -207,10 +231,11 @@ fn main() {
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
         .manage(AuditControl::default())
         .manage(SessionControl::default())
+        .manage(SyncControl::default())
         .manage(BatteryActive::default())
         .manage(PatternOwner::default())
         .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}else if window.state::<PatternOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true){api.prevent_close();let _=window.emit("hardware-pattern-close-blocked",());}}})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, hardware_step_start, hardware_step_finish, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
