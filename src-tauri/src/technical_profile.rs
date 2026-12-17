@@ -583,6 +583,15 @@ fn drm_connectors(raw:&str)->Option<String>{
     }
     lines_text(found.into_iter().map(|(name,v)|if v.is_empty(){format!("{name} · enumerado, atributos no accesibles")}else{format!("{name} · {}",v.into_iter().collect::<Vec<_>>().join(" · "))}))
 }
+const BACKLIGHT_SCRIPT:&str=r#"
+[ -d /sys/class/backlight ] || exit 1
+entries=$(ls -1 /sys/class/backlight 2>/dev/null) || exit 1
+if [ -z "$entries" ]; then printf '0\n'; else printf '%s\n' "$entries" | wc -l; fi
+"#;
+fn backlight_count(raw:&str)->Option<String>{
+    let n=raw.trim().parse::<u32>().ok()?;
+    Some(if n==0{"0 (ninguno detectado)".into()}else{n.to_string()})
+}
 fn panel_boot_hints(raw:&str)->Option<String>{
     let mut found=BTreeSet::new();
     for token in raw.split_whitespace(){
@@ -845,6 +854,7 @@ pub fn collect(path:&str,serial:&str,cancel:&AtomicBool,progress:&(dyn Fn(String
     display.parsed("loaded_display_drivers","Controladores de pantalla y táctiles cargados por el kernel","/proc/modules",&modules,|v|kernel_modules(v,display_driver_name),"Un módulo cargado es evidencia del controlador disponible en el kernel; no garantiza el modelo físico exacto del panel. Se clasifican nombres de módulos, no coincidencias en las dependencias.");
     display.parsed("display_bus_drivers","Controladores registrados y vinculados a buses de pantalla/táctiles","/sys/bus/{mipi-dsi,i2c,spi,platform}",&bus_evidence,|v|bus_drivers(v,true),"Se distingue el registro del controlador de un vínculo verificable a un dispositivo. No se exportan direcciones de bus.");
     display.parsed("drm_connectors","Conectores gráficos DRM, estado y modos accesibles","/sys/class/drm",&bus_evidence,drm_connectors,"Los conectores Writeback son salidas de captura/composición, no pantallas adicionales. No se consulta EDID ni números de serie.");
+    display.parsed("backlight_devices","Dispositivos de retroiluminación registrados","/sys/class/backlight",&r.read(BACKLIGHT_SCRIPT,4),backlight_count,"Recuento de dispositivos visibles; no determina la tecnología del panel. Si no se puede leer la interfaz, el dato queda sin verificar.");
     display.optional_parsed("panel_boot","Identificadores de pantalla en parámetros de arranque","/proc/cmdline y /proc/bootconfig",&r.read("cat /proc/cmdline; cat /proc/bootconfig 2>/dev/null; true",4),panel_boot_hints,"Solo claves explícitas de pantalla; no se exportan parámetros de arranque completos.");
     display.optional_parsed("panel_firmware","Nombres de componentes de pantalla en el firmware","find /vendor /odm (nombres de archivos filtrados)",&hardware_files,panel_firmware,"Indicios de compatibilidad; no acreditan el panel instalado ni su tecnología.");
     display.optional_parsed("panel_nodes","Controladores de pantalla y nodos de hardware declarados","/proc/devinfo, /sys y árbol de dispositivos",&r.read(PANEL_NODES_SCRIPT,5),panel_nodes,"Solo nombres técnicos disponibles sin privilegios; no se presupone que todo nodo del árbol esté activo.");
@@ -929,6 +939,12 @@ mod tests{
  ABS_MT_POSITION_X : value 999, min 0, max 4095, fuzz 0, flat 0, resolution 10"#;
         let result=input_devices(raw).unwrap();
         assert!(result.contains("max 4095"));assert!(!result.contains("999"));assert!(!result.contains("PRIVATE"));
+    }
+    #[test]fn backlight_zero_is_a_valid_observation(){
+        assert_eq!(backlight_count("0\n").as_deref(),Some("0 (ninguno detectado)"));
+        assert_eq!(backlight_count(" 2\n").as_deref(),Some("2"));
+        assert!(backlight_count("").is_none());
+        assert!(backlight_count("Permission denied").is_none());
     }
     #[test]fn kernel_driver_names_and_bindings_distinguish_loaded_registered_and_bound(){
         let raw="tiny_lcm 184320 1 - Live 0xDEADBEEF (O)\ncst0xx_ts 450560 2 tiny_lcm, Live 0xDEADBEEF (O)\npanel_alpha_boe_vtdr6115_vdo_120hz_vfp 352256 1 goodix_ber_gt9916r_6789, Live 0xDEADBEEF (O)\nother_module 4096 1 panel_alpha_boe_vtdr6115_vdo_120hz_vfp, Live 0xDEADBEEF";
