@@ -25,13 +25,16 @@ fn identity_from(serial:&str,boot:&str,prop:&str,manufacturer:&str,model:&str,pr
     let firmware=if fingerprint.trim().is_empty(){"unknown".into()}else{digest(fingerprint.trim())};
     Some(Identity{key,firmware,model:model.trim().to_owned(),manufacturer:manufacturer.trim().to_owned()})
 }
-pub fn identify(path:&str,serial:&str)->Result<Option<Identity>,String>{
+pub fn identify(path:&str,serial:&str)->Result<Option<Identity>,String>{identify_with_transport(path,serial,true)}
+// Discovery must use a real device property, never a transport alias.
+pub fn identify_physical(path:&str,serial:&str)->Result<Option<Identity>,String>{identify_with_transport(path,serial,false)}
+fn identify_with_transport(path:&str,serial:&str,allow_transport:bool)->Result<Option<Identity>,String>{
     if serial.is_empty(){return Ok(None);}
     let cmd="for k in ro.boot.serialno ro.serialno ro.product.manufacturer ro.product.model ro.product.device ro.build.fingerprint; do printf '%s=' \"$k\"; getprop \"$k\"; done";
     let (code,out,_)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"shell",cmd],Duration::from_secs(8))?;
     if code!=0{return Err("No se pudo identificar el terminal autorizado.".into());}
     let get=|key:&str|out.lines().find_map(|l|{let(k,v)=l.split_once('=')?;(k==key).then_some(v.trim())}).unwrap_or("");
-    Ok(identity_from(serial,get("ro.boot.serialno"),get("ro.serialno"),get("ro.product.manufacturer"),get("ro.product.model"),get("ro.product.device"),get("ro.build.fingerprint")))
+    Ok(identity_from(if allow_transport{serial}else{""},get("ro.boot.serialno"),get("ro.serialno"),get("ro.product.manufacturer"),get("ro.product.model"),get("ro.product.device"),get("ro.build.fingerprint")))
 }
 fn now()->String{chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis,true)}
 fn err(e:impl std::fmt::Display)->String{format!("Base de datos de auditorías: {e}")}

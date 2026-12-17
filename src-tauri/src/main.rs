@@ -29,6 +29,9 @@ struct SessionControl(Mutex<audit_session::Session>);
 struct SyncControl(Mutex<()>);
 #[derive(Default)]
 struct BatteryActive(AtomicBool);
+#[derive(Default)]
+struct Closing(AtomicBool);
+fn check_open(app:&tauri::AppHandle)->Result<(),String>{if app.state::<Closing>().0.load(Ordering::Acquire){Err("WindozeTrust se está cerrando.".into())}else{Ok(())}}
 struct BatteryGuard(tauri::AppHandle);
 impl Drop for BatteryGuard{fn drop(&mut self){self.0.state::<BatteryActive>().0.store(false,Ordering::Relaxed);}}
 #[tauri::command]
@@ -86,7 +89,7 @@ async fn update_hardware_catalog(app:tauri::AppHandle)->Result<updates::UpdateSt
 }
 #[tauri::command]
 async fn list_devices(adb_path: String) -> Result<Vec<Device>, String> {
-    tauri::async_runtime::spawn_blocking(move || adb::devices(&adb_path))
+    tauri::async_runtime::spawn_blocking(move || adb::visible_devices(&adb_path))
         .await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
@@ -95,7 +98,7 @@ async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, c
     let db=database_root(&app)?;
     let root=lock_root.to_string_lossy().into_owned();
     let cancel=Arc::new(AtomicBool::new(false));
-    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;if guard.is_some(){return Err("Ya hay una auditoría en ejecución".into());}*guard=Some(cancel.clone());}
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;check_open(&app)?;if guard.is_some(){return Err("Ya hay una auditoría en ejecución".into());}*guard=Some(cancel.clone());}
     let audit_guard=AuditGuard(app.clone());
     tauri::async_runtime::spawn_blocking(move || {let _audit_guard=audit_guard;let _guard=updates::lock(&lock_root)?;let state=app.state::<SessionControl>();let mut session=state.0.lock().map_err(|_|"Estado de sesión inválido")?;session.select(&adb_path,&serial);let identity=identify_or_warn(&app,&adb_path,&serial);
         let cached=identity.as_ref().and_then(|id|match device_db::reusable(&db,id){Ok(v)=>v,Err(e)=>{storage_warning(&app,e);None}});
@@ -112,7 +115,7 @@ async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:Stri
     let db=database_root(&app)?;
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
-        if guard.is_some(){return Err("Ya hay una consulta en ejecución".into());}*guard=Some(cancel.clone());}
+        check_open(&app)?;if guard.is_some(){return Err("Ya hay una consulta en ejecución".into());}*guard=Some(cancel.clone());}
     let audit_guard=AuditGuard(app.clone());
     tauri::async_runtime::spawn_blocking(move||{
         let _audit_guard=audit_guard;
@@ -183,7 +186,7 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?.join("WindozeTrust-bateria");
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
-        if guard.is_some(){return Err("Ya hay una operación en ejecución".into());}*guard=Some(cancel.clone());}
+        check_open(&app)?;if guard.is_some(){return Err("Ya hay una operación en ejecución".into());}*guard=Some(cancel.clone());}
     app.state::<BatteryActive>().0.store(true,Ordering::Relaxed);
     let battery_guard=BatteryGuard(app.clone());
     let audit_guard=AuditGuard(app.clone());
@@ -219,7 +222,7 @@ impl Drop for CameraRunGuard{fn drop(&mut self){let state=self.0.state::<CameraR
 async fn hardware_camera_inventory(app:tauri::AppHandle,adb_path:String,serial:String)->Result<Vec<hardware_verification::CameraInfo>,String>{
     tauri::async_runtime::spawn_blocking(move||{
         let state=app.state::<CameraOwner>();let mut owner=state.0.lock().map_err(|_|"Estado del auxiliar inválido")?;
-        if let Some((p,s))=owner.as_ref(){if p!=&adb_path||s!=&serial{return Err("Otro terminal tiene un auxiliar activo.".into());}}
+        check_open(&app)?;if let Some((p,s))=owner.as_ref(){if p!=&adb_path||s!=&serial{return Err("Otro terminal tiene un auxiliar activo.".into());}}
         else{hardware_verification::camera_install(&adb_path,&serial)?;*owner=Some((adb_path.clone(),serial.clone()));}
         hardware_verification::camera_grant(&adb_path,&serial)?;
         hardware_verification::camera_inventory(&adb_path,&serial)
@@ -229,7 +232,7 @@ async fn hardware_camera_inventory(app:tauri::AppHandle,adb_path:String,serial:S
 async fn hardware_camera_test(app:tauri::AppHandle,adb_path:String,serial:String,operation_id:String,request:hardware_verification::CameraRequest)->Result<hardware_verification::CameraTestResult,String>{
     if operation_id.is_empty()||operation_id.len()>128{return Err("Identificador de prueba inválido.".into());}
     let cancel=Arc::new(AtomicBool::new(false));
-    {let state=app.state::<CameraRun>();let mut running=state.0.lock().map_err(|_|"Estado de prueba inválido")?;if running.is_some(){return Err("Ya hay una prueba de cámara activa.".into());}*running=Some((serial.clone(),operation_id.clone(),cancel.clone()));}
+    {let state=app.state::<CameraRun>();let mut running=state.0.lock().map_err(|_|"Estado de prueba inválido")?;check_open(&app)?;if running.is_some(){return Err("Ya hay una prueba de cámara activa.".into());}*running=Some((serial.clone(),operation_id.clone(),cancel.clone()));}
     let guard=CameraRunGuard(app.clone(),operation_id);
     tauri::async_runtime::spawn_blocking(move||{
         let _guard=guard;
@@ -256,7 +259,7 @@ struct PatternOwner(Mutex<Option<(String,String)>>);
 async fn hardware_pattern_start(app:tauri::AppHandle,adb_path:String,serial:String)->Result<(),String>{
     tauri::async_runtime::spawn_blocking(move||{
         let state=app.state::<PatternOwner>();let mut owner=state.0.lock().map_err(|_|"Estado del patrón inválido")?;
-        if owner.is_some(){return Err("Ya hay un patrón activo".into());}
+        check_open(&app)?;if owner.is_some(){return Err("Ya hay un patrón activo".into());}
         hardware_verification::pattern_start(&adb_path,&serial)?;*owner=Some((adb_path,serial));Ok(())
     }).await.map_err(|e|e.to_string())?
 }
@@ -267,6 +270,33 @@ async fn hardware_pattern_stop(app:tauri::AppHandle)->Result<(),String>{
         if let Some((path,serial))=owner.as_ref(){hardware_verification::pattern_stop(path,serial)?;*owner=None;}Ok(())
     }).await.map_err(|e|e.to_string())?
 }
+fn request_shutdown(app:tauri::AppHandle){
+    // Signal cancellation first; the battery worker owns the restoration
+    // of brightness, refresh rate, volume and the temporary ADB connection.
+    let _=app.emit("shutdown-progress","Cancelando la operación y restaurando el terminal…");
+    if let Ok(guard)=app.state::<AuditControl>().0.lock(){if let Some(cancel)=guard.as_ref(){cancel.store(true,Ordering::Relaxed);}}
+    if let Ok(run)=app.state::<CameraRun>().0.lock(){if let Some((_,_,cancel))=run.as_ref(){cancel.store(true,Ordering::Relaxed);}}
+    tauri::async_runtime::spawn_blocking(move||{
+        let mut warnings=Vec::new();
+        // Wait for the worker guard to drop only after its cleanup and final
+        // database write. Do not terminate the process midway through restore.
+        loop{
+            let active=app.state::<AuditControl>().0.lock().map(|s|s.is_some()).unwrap_or(false);
+            if !active&&!app.state::<BatteryActive>().0.load(Ordering::Relaxed){break;}
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _=app.emit("shutdown-progress","Retirando el auxiliar temporal del teléfono…");
+        // These locks also serialize against inventory/installation and capture.
+        {let state=app.state::<CameraOwner>();if let Ok(mut owner)=state.0.lock(){if let Some((path,serial))=owner.take(){if let Err(e)=hardware_verification::pattern_stop(&path,&serial){warnings.push(format!("Auxiliar de cámara: {e}"));}}};}
+        {let state=app.state::<PatternOwner>();if let Ok(mut owner)=state.0.lock(){if let Some((path,serial))=owner.take(){if let Err(e)=hardware_verification::pattern_stop(&path,&serial){warnings.push(format!("Auxiliar de pantalla: {e}"));}}};}
+        if !warnings.is_empty(){
+            if let Ok(root)=database_root(&app){let _=std::fs::create_dir_all(&root);let _=std::fs::write(root.join("shutdown-warning.txt"),warnings.join("\n"));}
+            let _=app.emit("shutdown-progress","No se pudo confirmar la retirada del auxiliar. Comprueba el teléfono; se ha registrado el aviso.");
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        app.exit(0);
+    });
+}
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_window_state::Builder::default().with_state_flags(tauri_plugin_window_state::StateFlags::SIZE|tauri_plugin_window_state::StateFlags::POSITION|tauri_plugin_window_state::StateFlags::MAXIMIZED).build())
@@ -274,10 +304,14 @@ fn main() {
         .manage(SessionControl::default())
         .manage(SyncControl::default())
         .manage(BatteryActive::default())
+        .manage(Closing::default())
         .manage(PatternOwner::default())
         .manage(CameraOwner::default())
         .manage(CameraRun::default())
-        .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{if window.state::<BatteryActive>().0.load(Ordering::Relaxed){api.prevent_close();let _=window.emit("battery-close-blocked",());}else if window.state::<PatternOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true)||window.state::<CameraOwner>().0.try_lock().map(|p|p.is_some()).unwrap_or(true){api.prevent_close();let _=window.emit("hardware-pattern-close-blocked",());}}})
+        .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{
+            api.prevent_close();
+            if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
+        }})
         .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");

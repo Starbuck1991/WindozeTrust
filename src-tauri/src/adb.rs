@@ -83,6 +83,29 @@ pub fn parse_devices(raw: &str) -> Vec<Device> {
         Some(Device{serial,state,model})
     }).collect()
 }
+pub fn wireless_serial(serial:&str)->bool{
+    serial.contains(':')||serial.contains("_adb-tls")||serial.ends_with(".local")
+}
+// Deduplication is deliberately confined to the UI list. Internal ADB workflows
+// need the full transport list, particularly when switching battery tests to Wi-Fi.
+pub fn visible_devices(path:&str)->Result<Vec<Device>,String>{
+    let rows=devices(path)?;
+    if rows.iter().filter(|d|d.state=="device").count()<2||!rows.iter().any(|d|d.state=="device"&&wireless_serial(&d.serial)){return Ok(rows);}
+    let keys=rows.iter().map(|d|if d.state=="device"{crate::device_db::identify_physical(path,&d.serial).ok().flatten().map(|id|id.key)}else{None}).collect();
+    Ok(group_transports(rows,keys))
+}
+fn group_transports(rows:Vec<Device>,keys:Vec<Option<String>>)->Vec<Device>{
+    let mut usb_counts=std::collections::BTreeMap::<String,usize>::new();
+    for (row,key) in rows.iter().zip(&keys){if !wireless_serial(&row.serial){if let Some(k)=key{*usb_counts.entry(k.clone()).or_default()+=1;}}}
+    let mut groups:Vec<(Device,Option<String>)>=Vec::new();
+    for (row,key) in rows.into_iter().zip(keys){
+        let matching=key.as_ref().filter(|k|usb_counts.get(*k).copied().unwrap_or(0)<=1).and_then(|k|groups.iter().position(|(existing,old)|old.as_ref()==Some(k)&&(wireless_serial(&row.serial)||wireless_serial(&existing.serial))));
+        if let Some(i)=matching{
+            if wireless_serial(&groups[i].0.serial)&&!wireless_serial(&row.serial){groups[i]=(row,key);}
+        }else{groups.push((row,key));}
+    }
+    groups.into_iter().map(|(row,_)|row).collect()
+}
 pub fn devices(path: &str) -> Result<Vec<Device>, String> {
     run(path,&["devices","-l"]).map(|s|parse_devices(&s))
 }
@@ -92,6 +115,11 @@ mod tests {
     #[test] fn parses_authorized_and_unauthorized() {
         let ds=parse_devices("List of devices attached\r\nABC device product:p model:P6_Plus transport_id:1\r\nXYZ unauthorized\r\n");
         assert_eq!(ds.len(),2); assert_eq!(ds[0].model,"P6 Plus"); assert_eq!(ds[1].state,"unauthorized");
+    }
+    #[test] fn groups_verified_wifi_alias_and_prefers_usb() {
+        let rows=parse_devices("192.168.1.9:5555 device model:P6_Plus\nABC device model:P6_Plus\nDEF device model:P6_Plus\n192.168.1.10:5555 device model:P6_Plus\n");
+        let grouped=group_transports(rows,vec![Some("one".into()),Some("one".into()),Some("two".into()),None]);
+        assert_eq!(grouped.iter().map(|d|d.serial.as_str()).collect::<Vec<_>>(),vec!["ABC","DEF","192.168.1.10:5555"]);
     }
     #[test] fn no_devices() { assert!(parse_devices("List of devices attached\n\n").is_empty()); }
 }
