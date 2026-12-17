@@ -125,3 +125,28 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 @media(max-width:850px){.hardware-fields{grid-template-columns:1fr}}
 
 .sync-panel details{margin:8px 0}.sync-panel details label{display:block;margin:10px 0}.sync-panel input:not([type=checkbox]){width:100%;margin-top:4px}.sync-panel p{overflow-wrap:anywhere}
+
+/* Guided hardware workflow: one action at a time, independent of the risk dashboard. */
+.guided-hardware{display:flex;flex-direction:column;gap:14px}
+.guided-hardware .section-title{margin-bottom:0}
+.guided-phase{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:.88rem;color:inherit}
+.guided-phase span,.guided-phase strong{display:flex;align-items:center;gap:6px}
+.guided-phase span{opacity:.7}
+.guided-progress{display:flex;justify-content:space-between;gap:12px;font-size:.9rem;font-weight:600}
+.guided-hardware>progress{width:100%;height:10px}
+.guided-card{border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:8px;padding:22px;display:flex;flex-direction:column;gap:12px;min-width:0}
+.guided-heading{display:flex;gap:14px;align-items:flex-start}
+.guided-heading>svg{flex-shrink:0;margin-top:3px}
+.guided-heading h3,.guided-card h3,.guided-card h4{margin:0}
+.guided-heading p,.guided-card p{margin:0;line-height:1.55}
+.guided-instructions{margin:0;padding-left:28px;display:flex;flex-direction:column;gap:15px;line-height:1.55}
+.guided-instructions li::marker{font-weight:700}
+.guided-card>button{align-self:flex-start}
+.guided-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.guided-result{display:flex;flex-direction:column;gap:10px}
+.guided-result pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:160px;overflow:auto}
+.guided-navigation{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.guided-choices{display:flex;flex-direction:column;gap:8px}
+.guided-choices label{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:6px;cursor:pointer}
+.guided-choices input[type=radio]{flex-shrink:0;width:auto}
+@media(max-width:850px){.guided-card{padding:16px}.guided-actions button{width:100%}}
