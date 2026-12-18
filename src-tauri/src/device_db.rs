@@ -160,6 +160,16 @@ pub fn saved_devices(root:&Path)->Result<Vec<SavedDevice>,String>{
     }
     Ok(result)
 }
+/// Only previous tests of this physical terminal and exact known firmware.
+pub fn recent_battery_reports(root:&Path,id:&Identity)->Result<Vec<Value>,String>{
+    if id.firmware=="unknown"{return Ok(Vec::new());}
+    let conn=open(root)?;
+    let mut stmt=conn.prepare("SELECT payload FROM records WHERE device_id=?1 AND firmware=?2 AND kind='battery' ORDER BY id DESC LIMIT 10").map_err(err)?;
+    let rows=stmt.query_map(params![id.key,id.firmware],|r|r.get::<_,String>(0)).map_err(err)?;
+    let mut out=Vec::new();
+    for row in rows{out.push(decode(row.map_err(err)?)?);}
+    Ok(out)
+}
 pub fn saved_identity(root:&Path,key:&str)->Result<Identity,String>{
     let conn=open(root)?;
     conn.query_row("SELECT id,manufacturer,model FROM devices WHERE id=?1",params![key],|r|Ok(Identity{key:r.get(0)?,manufacturer:r.get(1)?,model:r.get(2)?,firmware:"unknown".into()})).optional().map_err(err)?.ok_or("Terminal no encontrado en la base de datos".into())

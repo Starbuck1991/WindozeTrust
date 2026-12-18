@@ -134,6 +134,7 @@ impl Config{
 #[derive(Clone,Serialize,Deserialize,Debug,Default)]
 pub struct Sample{
     utc:String,elapsed_s:f64,device_elapsed_ms:Option<u64>,soc:Option<f64>,current_ma:Option<f64>,average_ma:Option<f64>,voltage_v:Option<f64>,temperature_c:Option<f64>,
+    local_mah:Option<f64>,local_wh:Option<f64>,local_current_ms:Option<u64>,local_energy_ms:Option<u64>,local_work_ms:Option<u64>,local_readings:Option<u64>,local_changes:Option<u64>,
     charge_uah:Option<f64>,energy_wh:Option<f64>,charge_source:Option<String>,energy_source:Option<String>,plugged:Option<bool>,workload:bool,connected:bool,
     brightness_system_raw:Option<u64>,brightness_mode:Option<u64>,brightness_verified:Option<bool>,refresh_hz:Option<f64>,display_reported_hz:Option<f64>,refresh_verified:Option<bool>,refresh_min_hz:Option<f64>,refresh_peak_hz:Option<f64>,media_volume:Option<u64>,media_volume_max:Option<u64>,wifi_verified:Option<bool>,wifi_bytes:Option<u64>,wifi_bursts:Option<u64>,wifi_age_ms:Option<u64>,wifi_host_bytes:Option<u64>,foreground_verified:Option<bool>,focus_epoch:Option<u64>,focus_recovery_ms:Option<u64>,thermal_status:Option<u64>,health:Option<u64>,reason:String,
 }
@@ -151,6 +152,7 @@ fn parse_sample(v:&Value,token:&str,elapsed:f64)->Result<Sample,String>{
         current_ma:current,average_ma:number(v,"current_avg_ua",-50_000_000.0,50_000_000.0).map(|n|-n/1000.0),
         voltage_v:number(v,"voltage_mv",2000.0,20000.0).map(|n|n/1000.0),
         temperature_c:number(v,"temperature_deci_c",-200.0,1000.0).map(|n|n/10.0),
+        local_mah:number(v,"integrated_mah",-1e7,1e7),local_wh:number(v,"integrated_wh",-1e7,1e7),local_current_ms:v["integrated_current_ms"].as_u64(),local_energy_ms:v["integrated_energy_ms"].as_u64(),local_work_ms:v["integrated_work_ms"].as_u64(),local_readings:v["current_readings"].as_u64(),local_changes:v["current_changes"].as_u64(),
         charge_uah:charge,charge_source:charge.map(|_|"BatteryManager CHARGE_COUNTER (µAh)".into()),
         energy_wh:number(v,"energy_nwh",0.0,1e12).map(|n|n/1e9),energy_source:number(v,"energy_nwh",0.0,1e12).map(|_|"BatteryManager ENERGY_COUNTER (nWh)".into()),
         plugged:v["plugged"].as_i64().filter(|n|*n>=0).map(|n|n!=0),workload:v["workload"].as_bool().unwrap_or(false),connected:true,
@@ -200,11 +202,20 @@ fn safety(s:&Sample,target:u8)->Option<&'static str>{
     None
 }
 #[derive(Serialize,Clone,Default,Debug)]
+struct DischargeBlock{
+    start_soc:u8,end_soc:u8,elapsed_s:f64,charge_mah:f64,capacity_mah:f64,
+    energy_wh:Option<f64>,equivalent_energy_wh:Option<f64>,counter_capacity_mah:Option<f64>,
+    workload_coverage:f64,autonomy_equivalent_s:Option<f64>,boundary_uncertainty_mah:f64,
+}
+#[derive(Serialize,Clone,Default,Debug)]
 pub struct Metrics{
     elapsed_s:f64,initial_soc:Option<f64>,final_soc:Option<f64>,progress_pct:Option<f64>,remaining_s:Option<f64>,
     charge_integrated_mah:Option<f64>,charge_counter_mah:Option<f64>,energy_integrated_wh:Option<f64>,energy_counter_wh:Option<f64>,
     capacity_current_mah:Option<f64>,capacity_counter_mah:Option<f64>,avg_w:Option<f64>,avg_ma:Option<f64>,autonomy_extrapolated_s:Option<f64>,
     temp_avg_c:Option<f64>,temp_max_c:Option<f64>,wifi_received_bytes:Option<u64>,wifi_avg_mbps:Option<f64>,current_coverage:f64,energy_coverage:f64,workload_coverage:f64,
+    total_charge_mah:Option<f64>,total_energy_wh:Option<f64>,total_current_coverage:f64,total_energy_coverage:f64,verified_work_s:f64,
+    integration_method:String,current_readings:Option<u64>,current_changes:Option<u64>,
+    analyzed_soc_points:u32,rejected_blocks:u32,soc_anomalies:u32,blocks:Vec<DischargeBlock>,capacity_range_min_mah:Option<f64>,capacity_range_max_mah:Option<f64>,capacity_boundary_uncertainty_mah:Option<f64>,capacity_energy_equivalent_wh:Option<f64>,estimate_basis:String,counter_explanation:String,
     counter_valid:bool,energy_counter_valid:bool,counter_soc_derived:bool,focus_interruptions:u64,focus_recovery_s:f64,excluded_s:f64,discrepancy_pct:Option<f64>,quality:String,
 }
 // A fuel gauge may expose charge_counter synthesized from integer SOC and
@@ -221,59 +232,173 @@ fn soc_linked_counter(samples:&[Sample])->bool{
     }
     levels.len()>=3&&count>=levels.len()*2
 }
+fn median(mut v:Vec<f64>)->Option<f64>{
+    v.retain(|n|n.is_finite());v.sort_by(f64::total_cmp);let n=v.len();
+    if n==0{None}else if n%2==0{Some((v[n/2-1]+v[n/2])*0.5)}else{Some(v[n/2])}
+}
+#[derive(Default)]
+struct Pair{dt:f64,mah:Option<f64>,wh:Option<f64>,cur_s:f64,energy_s:f64,work:bool,local:bool}
+fn pair(a:&Sample,b:&Sample)->Pair{
+    let host=b.elapsed_s-a.elapsed_s;
+    let Some(ms)=a.device_elapsed_ms.zip(b.device_elapsed_ms).and_then(|(x,y)|y.checked_sub(x)).filter(|n|*n>0&&*n<=12_000)else{return Pair::default();};
+    if host<=0.0||host>12.0||!a.connected||!b.connected||a.plugged!=Some(false)||b.plugged!=Some(false){return Pair::default();}
+    let dt=ms as f64/1000.0;
+    let local=a.local_current_ms.is_some()||b.local_current_ms.is_some();
+    let mut p=Pair{dt,local,..Default::default()};
+    let diff_ms=|x:Option<u64>,y:Option<u64>|x.zip(y).and_then(|(x,y)|y.checked_sub(x)).filter(|n|*n<=ms);
+    if local{
+        if let Some((q,n))=a.local_mah.zip(b.local_mah).map(|(x,y)|y-x).zip(diff_ms(a.local_current_ms,b.local_current_ms)).filter(|(q,n)|*n>0&&q.abs()<=50_000.0*(*n as f64)/3_600_000.0+1e-6){
+            p.mah=Some(q);p.cur_s=n as f64/1000.0;
+        }
+        if let Some((e,n))=a.local_wh.zip(b.local_wh).map(|(x,y)|y-x).zip(diff_ms(a.local_energy_ms,b.local_energy_ms)).filter(|(q,n)|*n>0&&q.abs()<=1000.0*(*n as f64)/3_600_000.0+1e-8){
+            p.wh=Some(e);p.energy_s=n as f64/1000.0;
+        }
+    }else{
+        // Explicit legacy fallback when the local accumulator is absent.
+        if let Some((x,y))=a.current_ma.zip(b.current_ma){p.mah=Some((x+y)*0.5*dt/3600.0);p.cur_s=dt;}
+        if let Some((x,y))=a.power().zip(b.power()){p.wh=Some((x+y)*0.5*dt/3600.0);p.energy_s=dt;}
+    }
+    p.work=a.workload&&(b.workload||b.reason=="target_reached")&&conditions_ok(a)&&conditions_ok(b)
+        &&a.focus_epoch.zip(b.focus_epoch).is_some_and(|(x,y)|x==y)
+        &&(!local||diff_ms(a.local_work_ms,b.local_work_ms)==Some(ms));
+    p
+}
+fn counter_step(a:&Sample,b:&Sample,dt:f64)->bool{
+    a.charge_source.is_some()&&a.charge_source==b.charge_source&&a.charge_uah.zip(b.charge_uah).is_some_and(|(x,y)|x>=y&&x-y<=50_000_000.0*dt/3600.0+2000.0)
+}
+fn wifi_cadence(a:&Sample,b:&Sample,dt:f64)->bool{
+    dt>=60.0&&a.wifi_bytes.zip(b.wifi_bytes).and_then(|(x,y)|y.checked_sub(x)).is_some_and(|bytes|{
+        let expected=dt*1e3/battery_wifi::PERIOD_MS as f64*battery_wifi::BURST_BYTES as f64;
+        (bytes as f64-expected).abs()<=battery_wifi::BURST_BYTES as f64*2.0
+    })
+}
+fn integer_soc(s:&Sample)->Option<u8>{s.soc.filter(|n|n.is_finite()&&*n>=0.0&&*n<=100.0).map(|n|n.floor() as u8)}
 fn metrics(samples:&[Sample],target:u8)->Metrics{
-    let mut m=Metrics::default();m.quality="insuficiente".into();
+    let mut m=Metrics::default();m.quality="insuficiente".into();m.estimate_basis="Se necesitan tramos completos de 10 puntos de SOC entre 95 % y 10 %.".into();
     let (Some(first),Some(last))=(samples.first(),samples.last())else{return m;};
-    m.elapsed_s=(last.elapsed_s-first.elapsed_s).max(0.0);m.initial_soc=first.soc;m.final_soc=samples.iter().rev().find_map(|s|s.soc);
+    let last_valid=samples.iter().rev().find(|s|s.connected).unwrap_or(last);
+    m.elapsed_s=(last.elapsed_s-first.elapsed_s).max(0.0);m.initial_soc=first.soc;m.final_soc=last_valid.soc;
     let delta=match (m.initial_soc,m.final_soc){(Some(a),Some(b))=>(a-b).max(0.0),_=>0.0};
-    if let Some(a)=m.initial_soc{if a>target as f64{m.progress_pct=Some((100.0*delta/(a-target as f64)).clamp(0.0,100.0));}}
-    let mut mah=0.0;let mut wh=0.0;let mut cur_time=0.0;let mut energy_time=0.0;let mut work_time=0.0;
-    let mut counter_ok=first.charge_uah.is_some()&&first.charge_source.is_some();let mut energy_ok=first.energy_wh.is_some();
-    let mut temp_time=0.0;let mut temp_sum=0.0;
+    if let Some(a)=m.initial_soc.filter(|n|*n>target as f64){m.progress_pct=Some((100.0*delta/(a-target as f64)).clamp(0.0,100.0));}
+    let mut total_q=0.0;let mut total_e=0.0;let mut total_current_s=0.0;let mut total_energy_s=0.0;
+    let mut q=0.0;let mut e=0.0;let mut cs=0.0;let mut es=0.0;let mut ws=0.0;
+    let mut counter_ok=true;let mut energy_ok=true;let mut temp_time=0.0;let mut temp_sum=0.0;
+    let mut anchor:Option<(usize,u8,f64)>=None;
+    let mut block_q=0.0;let mut block_e=0.0;let mut block_dt=0.0;let mut block_work=0.0;let mut block_energy=0.0;let mut block_counter=true;
+    let mut local=false;let mut host=false;let mut recent_q=0.0;let mut recent_s=0.0;
     for s in samples{if let Some(t)=s.temperature_c{m.temp_max_c=Some(m.temp_max_c.map_or(t,|v|v.max(t)));}}
-    for w in samples.windows(2){
-        let (a,b)=(&w[0],&w[1]);let dt=b.elapsed_s-a.elapsed_s;
-        let endpoint=b.reason=="target_reached";
-        let valid=dt>0.0&&dt<=12.0&&a.connected&&b.connected&&a.workload&&(b.workload||endpoint)&&conditions_ok(a)&&conditions_ok(b)&&a.plugged==Some(false)&&b.plugged==Some(false)&&a.device_elapsed_ms.zip(b.device_elapsed_ms).is_some_and(|(x,y)|y>x)&&a.focus_epoch.zip(b.focus_epoch).is_some_and(|(x,y)|x==y);
-        if !valid{counter_ok=false;energy_ok=false;continue;}
-        work_time+=dt;
-        if let (Some(x),Some(y))=(a.current_ma,b.current_ma){mah+=(x+y)*0.5*dt/3600.0;cur_time+=dt;}
-        if let (Some(x),Some(y))=(a.power(),b.power()){wh+=(x+y)*0.5*dt/3600.0;energy_time+=dt;}
-        if let (Some(x),Some(y))=(a.temperature_c,b.temperature_c){temp_sum+=(x+y)*0.5*dt;temp_time+=dt;}
-        // Bound jumps by 50 A and a 2 mAh quantization allowance; an increasing
-        // counter or changing source invalidates the independent endpoint method.
-        counter_ok &= a.charge_source==b.charge_source&&a.charge_uah.zip(b.charge_uah).is_some_and(|(x,y)|x>=y&&x-y<=50_000_000.0*dt/3600.0+2000.0);
-        energy_ok &= a.energy_source.is_some()&&a.energy_source==b.energy_source&&a.energy_wh.zip(b.energy_wh).is_some_and(|(x,y)|x>=y&&x-y<=1000.0*dt/3600.0+0.01);
+    for (i,w) in samples.windows(2).enumerate(){
+        let (a,b)=(&w[0],&w[1]);let p=pair(a,b);
+        if p.dt>0.0{
+            local|=p.local;host|=!p.local;
+            if let Some(v)=p.mah{total_q+=v;total_current_s+=p.cur_s;}
+            if let Some(v)=p.wh{total_e+=v;total_energy_s+=p.energy_s;}
+            if p.work{
+                ws+=p.dt;
+                if let Some(v)=p.mah{q+=v;cs+=p.cur_s;if last_valid.elapsed_s-b.elapsed_s<=600.0{recent_q+=v;recent_s+=p.cur_s;}}
+                if let Some(v)=p.wh{e+=v;es+=p.energy_s;}
+                if let Some((x,y))=a.temperature_c.zip(b.temperature_c){temp_sum+=(x+y)*0.5*p.dt;temp_time+=p.dt;}
+            }
+        }
+        let c_ok=p.dt>0.0&&counter_step(a,b,p.dt);
+        counter_ok &= c_ok;
+        energy_ok &= p.dt>0.0&&a.energy_source.is_some()&&a.energy_source==b.energy_source&&a.energy_wh.zip(b.energy_wh).is_some_and(|(x,y)|x>=y&&x-y<=1000.0*p.dt/3600.0+0.01);
+        let levels=integer_soc(a).zip(integer_soc(b));
+        let anomaly=levels.is_some_and(|(x,y)|y>x||x-y>1);
+        if anomaly{m.soc_anomalies+=1;}
+        let complete=p.dt>0.0&&(p.cur_s-p.dt).abs()<0.001&&p.mah.is_some()&&!anomaly&&levels.is_some();
+        if !complete{
+            if anchor.take().is_some(){m.rejected_blocks+=1;}
+            continue;
+        }
+        let (old,new)=levels.unwrap();
+        if anchor.is_some(){
+            block_q+=p.mah.unwrap_or(0.0);block_e+=p.wh.unwrap_or(0.0);block_dt+=p.dt;block_energy+=p.energy_s;
+            if p.work{block_work+=p.dt;}block_counter &= c_ok;
+        }
+        if old!=new&&(10..=95).contains(&new){
+            // Only transitions observed on both sides, never a partial initial integer SOC plateau.
+            let boundary=(p.dt*a.current_ma.unwrap_or(0.0).abs().max(b.current_ma.unwrap_or(0.0).abs())/3600.0).max(p.mah.unwrap_or(0.0).abs());
+            if let Some((idx,start,first_bound))=anchor{
+                if start>=new+10{
+                    let span=(start-new) as f64;
+                    if block_q>0.0&&block_dt>=60.0{
+                        let counter=if block_counter{samples[idx].charge_uah.zip(b.charge_uah).map(|(x,y)|(x-y)/1000.0*100.0/span).filter(|n|*n>0.0)}else{None};
+                        let energy=(block_energy>=block_dt-0.001&&block_e>0.0).then_some(block_e);
+                        let work_cov=block_work/block_dt;
+                        m.blocks.push(DischargeBlock{start_soc:start,end_soc:new,elapsed_s:block_dt,charge_mah:block_q,capacity_mah:block_q*100.0/span,
+                            energy_wh:energy,equivalent_energy_wh:energy.map(|v|v*100.0/span),counter_capacity_mah:counter,workload_coverage:work_cov,
+                            autonomy_equivalent_s:(work_cov>=0.999&&wifi_cadence(&samples[idx],b,block_dt)).then_some(block_dt*100.0/span),
+                            boundary_uncertainty_mah:(first_bound+boundary)*100.0/span});
+                    }else{m.rejected_blocks+=1;}
+                    anchor=None;
+                }
+            }
+            if anchor.is_none(){
+                anchor=Some((i+1,new,boundary));
+                block_q=0.0;block_e=0.0;block_dt=0.0;block_work=0.0;block_energy=0.0;block_counter=true;
+            }
+        }
+        if new<10{anchor=None;}
     }
     let duration=m.elapsed_s;
+    let device_duration=first.device_elapsed_ms.zip(last_valid.device_elapsed_ms).and_then(|(x,y)|y.checked_sub(x)).map(|ms|ms as f64/1000.0).unwrap_or(duration);
+    let coverage_duration=duration.max(device_duration);
+    m.integration_method=match (local,host){(true,false)=>"Integración local ~1 s; instantáneas ADB ~5 s",(false,true)=>"Integración de instantáneas ADB; sin acumulador local",(true,true)=>"Método mixto; no se certifica precisión temporal uniforme",_=>"Sin intervalos válidos"}.into();
+    m.current_readings=first.local_readings.zip(last_valid.local_readings).and_then(|(x,y)|y.checked_sub(x));
+    m.current_changes=first.local_changes.zip(last_valid.local_changes).and_then(|(x,y)|y.checked_sub(x));
     m.focus_interruptions=samples.iter().filter_map(|s|s.focus_epoch).max().unwrap_or(0);
     m.focus_recovery_s=samples.iter().filter_map(|s|s.focus_recovery_ms).max().unwrap_or(0) as f64/1000.0;
-    m.excluded_s=(duration-work_time).max(0.0);
-    if let Some((a,b))=first.wifi_bytes.zip(last.wifi_bytes){
+    m.verified_work_s=ws;m.excluded_s=(coverage_duration-ws).max(0.0);
+    if let Some((a,b))=first.wifi_bytes.zip(last_valid.wifi_bytes){
         m.wifi_received_bytes=b.checked_sub(a);
-        if duration>0.0{m.wifi_avg_mbps=m.wifi_received_bytes.map(|n|n as f64*8.0/duration/1e6);}
+        if device_duration>0.0{m.wifi_avg_mbps=m.wifi_received_bytes.map(|n|n as f64*8.0/device_duration/1e6);}
     }
-    if duration>0.0{m.current_coverage=cur_time/duration;m.energy_coverage=energy_time/duration;m.workload_coverage=work_time/duration;}
-    if cur_time>0.0&&(mah>0.0){m.charge_integrated_mah=Some(mah);m.avg_ma=Some(mah*3600.0/cur_time);}
-    if energy_time>0.0&&wh>0.0{m.energy_integrated_wh=Some(wh);m.avg_w=Some(wh*3600.0/energy_time);}
+    if coverage_duration>0.0{
+        m.total_current_coverage=(total_current_s/coverage_duration).min(1.0);m.total_energy_coverage=(total_energy_s/coverage_duration).min(1.0);
+        m.current_coverage=(cs/coverage_duration).min(1.0);m.energy_coverage=(es/coverage_duration).min(1.0);m.workload_coverage=(ws/coverage_duration).min(1.0);
+    }
+    if total_current_s>0.0{m.total_charge_mah=Some(total_q);}
+    if total_energy_s>0.0{m.total_energy_wh=Some(total_e);}
+    if cs>0.0&&q>0.0{m.charge_integrated_mah=Some(q);m.avg_ma=Some(q*3600.0/cs);}
+    if es>0.0&&e>0.0{m.energy_integrated_wh=Some(e);m.avg_w=Some(e*3600.0/es);}
     m.counter_soc_derived=soc_linked_counter(samples);
     if counter_ok&&!m.counter_soc_derived&&samples.len()>1{m.charge_counter_mah=first.charge_uah.zip(last.charge_uah).map(|(a,b)|(a-b)/1000.0).filter(|x|*x>0.0);}
     if energy_ok&&samples.len()>1{m.energy_counter_wh=first.energy_wh.zip(last.energy_wh).map(|(a,b)|a-b).filter(|x|*x>0.0);}
     m.counter_valid=m.charge_counter_mah.is_some();m.energy_counter_valid=m.energy_counter_wh.is_some();
+    m.counter_explanation=if m.counter_soc_derived{"Descartado: escalones exactamente proporcionales al SOC entero."}else if !m.counter_valid{"Sin contador válido de extremo a extremo (ausente, sin descenso, cambio de fuente, salto o intervalo perdido)."}else{"Coherente durante el intervalo; no se presupone que sea independiente del sensor de corriente."}.into();
+    if m.counter_soc_derived{for block in &mut m.blocks{block.counter_capacity_mah=None;}}
     if temp_time>0.0{m.temp_avg_c=Some(temp_sum/temp_time);}
-    // No extrapolation on a tiny SOC range or poorly covered workload.
-    let wifi_cadence_ok=duration>=60.0&&m.wifi_received_bytes.is_some_and(|bytes|{
-        let expected=duration*1e3/battery_wifi::PERIOD_MS as f64*battery_wifi::BURST_BYTES as f64;
-        (bytes as f64-expected).abs()<=battery_wifi::BURST_BYTES as f64*2.0
-    });
-    if delta>=10.0&&m.workload_coverage>=0.95&&wifi_cadence_ok{
-        if m.current_coverage>=0.95{m.capacity_current_mah=m.charge_integrated_mah.map(|q|q*100.0/delta);}
-        m.capacity_counter_mah=m.charge_counter_mah.map(|q|q*100.0/delta);
-        m.autonomy_extrapolated_s=Some(duration*100.0/delta);
+    m.analyzed_soc_points=m.blocks.iter().map(|b|(b.start_soc-b.end_soc) as u32).sum();
+    let caps=m.blocks.iter().map(|b|b.capacity_mah).collect::<Vec<_>>();
+    m.capacity_current_mah=median(caps.clone());
+    m.capacity_range_min_mah=caps.iter().copied().reduce(f64::min);
+    m.capacity_range_max_mah=caps.iter().copied().reduce(f64::max);
+    m.capacity_boundary_uncertainty_mah=m.blocks.iter().map(|b|b.boundary_uncertainty_mah).reduce(f64::max);
+    if m.blocks.iter().all(|b|b.counter_capacity_mah.is_some()){m.capacity_counter_mah=median(m.blocks.iter().filter_map(|b|b.counter_capacity_mah).collect());}
+    if m.blocks.iter().all(|b|b.equivalent_energy_wh.is_some()){m.capacity_energy_equivalent_wh=median(m.blocks.iter().filter_map(|b|b.equivalent_energy_wh).collect());}
+    let times=m.blocks.iter().filter_map(|b|b.autonomy_equivalent_s).collect::<Vec<_>>();
+    if times.len()>=2&&m.workload_coverage>=0.95{
+        m.autonomy_extrapolated_s=median(times.clone());
+        // Require two complete recent verified blocks. Use recent current only
+        // as a stability cross-check, not an assumed independent measurement.
+        if m.blocks.iter().rev().take(2).all(|b|b.autonomy_equivalent_s.is_some())&&m.blocks.last().zip(m.final_soc).is_some_and(|(b,s)|(b.end_soc as f64-s).abs()<=10.0){
+            if let (Some(slope),Some(soc))=(median(times.iter().rev().take(3).copied().collect()),m.final_soc){
+                let recent=if recent_q>0.0&&recent_s>=120.0{Some(recent_q*3600.0/recent_s)}else{None};
+                let stable=recent.zip(m.avg_ma).is_some_and(|(a,b)|(a-b).abs()/b<=0.2);
+                if stable{m.remaining_s=Some((soc-target as f64).max(0.0)*slope/100.0);}
+            }
+        }
     }
-    if delta>=2.0&&duration>0.0{if let Some(b)=m.final_soc{m.remaining_s=Some((b-target as f64).max(0.0)*duration/delta);}}
+    if m.final_soc.is_some_and(|n|n<=target as f64){m.remaining_s=Some(0.0);}
     if let (Some(a),Some(b))=(m.capacity_current_mah,m.capacity_counter_mah){m.discrepancy_pct=Some((a-b).abs()/((a+b)*0.5)*100.0);}
-    m.quality=if delta<10.0||m.workload_coverage<0.8||!wifi_cadence_ok{"insuficiente"}else if m.capacity_current_mah.is_none()&&m.capacity_counter_mah.is_none(){"baja (solo autonomía)"}else if delta>=70.0&&m.current_coverage>=0.98&&m.workload_coverage>=0.98&&m.discrepancy_pct.is_some_and(|d|d<=10.0){"alta"}else if delta>=40.0&&m.workload_coverage>=0.95&&m.discrepancy_pct.is_none_or(|d|d<=20.0){"media"}else{"baja"}.into();
+    if let Some(cap)=m.capacity_current_mah{
+        let dispersion=(m.capacity_range_max_mah.unwrap_or(cap)-m.capacity_range_min_mah.unwrap_or(cap))/cap;
+        let uncertainty=m.capacity_boundary_uncertainty_mah.unwrap_or(0.0)/cap;
+        let good=m.total_current_coverage>=0.98&&m.workload_coverage>=0.95&&m.soc_anomalies==0&&m.rejected_blocks==0&&dispersion<=0.10&&uncertainty<=0.05&&m.discrepancy_pct.is_none_or(|v|v<=10.0)&&local&&!host&&m.current_changes.unwrap_or(0)>0;
+        m.quality=if good&&m.analyzed_soc_points>=80{"muy alta (telemetría)"}else if good&&m.analyzed_soc_points>=60{"alta (telemetría)"}else if m.analyzed_soc_points>=30&&dispersion<=0.20&&m.total_current_coverage>=0.95&&m.soc_anomalies==0&&m.discrepancy_pct.is_none_or(|v|v<=20.0){"media"}else{"baja"}.into();
+        m.estimate_basis=format!("Mediana de {} tramos completos ({} puntos SOC); rango observado y resolución temporal, no intervalo estadístico ni calibración absoluta.",m.blocks.len(),m.analyzed_soc_points);
+    }
     m
 }
 #[derive(Serialize,Clone)]
@@ -467,14 +592,43 @@ fn chart_samples(samples:&[Sample])->Vec<Sample>{
     (0..400).map(|i|samples[i*(samples.len()-1)/399].clone()).collect()
 }
 fn csv_sample(writer:&mut csv::Writer<fs::File>,sample:&Sample)->Result<(),String>{writer.serialize(sample).map_err(|e|e.to_string())?;writer.flush().map_err(|e|e.to_string())}
-fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>)->Value{
+fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>,previous:&[Value])->Value{
     let mut out=Vec::new();
-    for (name,reference) in [("Diseño del controlador (sysfs, µAh)",p.design_mah),("Capacidad máxima del controlador (sysfs, µAh)",p.controller_full_mah),("Capacidad comercial introducida por el usuario",commercial)]{
-        if let Some(r)=reference.filter(|n|*n>0.0){out.push(json!({"reference":name,"mah":r,"relative_current_pct":m.capacity_current_mah.map(|n|100.0*n/r),"relative_counter_pct":m.capacity_counter_mah.map(|n|100.0*n/r)}));}
+    for (kind,name,reference) in [("design","Diseño del controlador (sysfs, µAh)",p.design_mah),("controller","Capacidad máxima del controlador (sysfs, µAh)",p.controller_full_mah),("commercial","Capacidad comercial introducida por el usuario",commercial)]{
+        if let Some(r)=reference.filter(|n|*n>0.0){
+            let deviation=m.capacity_current_mah.map(|n|100.0*(n-r)/r);
+            let mut status=if let Some(d)=deviation{
+                let u=m.capacity_boundary_uncertainty_mah.unwrap_or(0.0);
+                let compatible=m.capacity_range_min_mah.zip(m.capacity_range_max_mah).is_some_and(|(lo,hi)|r>=lo-u&&r<=hi+u);
+                if m.analyzed_soc_points<30||m.quality=="baja"||m.quality=="insuficiente"{"No concluyente"}
+                else if compatible||d.abs()<=5.0{"Compatible dentro del margen operativo"}
+                else if d.abs()<=10.0{"Discrepancia leve; requiere comprobación"}
+                else{"Discrepancia significativa; requiere repetición"}
+            }else{"No concluyente"};
+            let mut corroborating=0;
+            if kind=="commercial"&&status.starts_with("Discrepancia significativa")&&matches!(m.quality.as_str(),"alta (telemetría)"|"muy alta (telemetría)"){
+                let mut distinct=std::collections::BTreeSet::new();
+                let hash=format!("{:x}",Sha256::digest(APK));
+                for prior in previous{
+                    if !prior["methodology"].as_str().is_some_and(|s|s.starts_with("WT-BATTERY-1.7;"))||prior["workload_hash"].as_str()!=Some(VIDEO_HASH)||prior["helper_hash"].as_str()!=Some(hash.as_str())||prior["commercial_mah"].as_f64()!=Some(r){continue;}
+                    let old=&prior["metrics"];
+                    if !matches!(old["quality"].as_str(),Some("alta (telemetría)"|"muy alta (telemetría)")){continue;}
+                    let Some((a,z))=old["capacity_current_mah"].as_f64().zip(m.capacity_current_mah)else{continue;};
+                    let same_temperature=old["temp_avg_c"].as_f64().zip(m.temp_avg_c).is_some_and(|(x,y)|(x-y).abs()<=5.0);
+                    let same_load=old["avg_ma"].as_f64().zip(m.avg_ma).is_some_and(|(x,y)|y>0.0&&(x-y).abs()/y<=0.20);
+                    let old_significant=prior["comparisons"].as_array().is_some_and(|list|list.iter().any(|c|c["kind"]=="commercial"&&c["assessment"].as_str().is_some_and(|s|s.starts_with("Discrepancia significativa")||s.starts_with("Discrepancia reproducida"))));
+                    if same_temperature&&same_load&&old_significant&&(a-r)*(z-r)>0.0&&(a-z).abs()/z<=0.05{
+                        if let Some(path)=prior["json_path"].as_str(){if distinct.insert(path){corroborating+=1;}}
+                    }
+                }
+                if corroborating>0{status="Discrepancia reproducida en otra prueba comparable (telemetría, no certificación física)";}
+            }
+            out.push(json!({"kind":kind,"reference":name,"mah":r,"relative_current_pct":m.capacity_current_mah.map(|n|100.0*n/r),"relative_counter_pct":m.capacity_counter_mah.map(|n|100.0*n/r),"deviation_pct":deviation,"assessment":status,"corroborating_runs":corroborating}));
+        }else if kind=="commercial"{out.push(json!({"kind":kind,"reference":name,"mah":null,"relative_current_pct":null,"relative_counter_pct":null,"deviation_pct":null,"assessment":"Sin referencia comercial","corroborating_runs":0}));}
     }
     json!(out)
 }
-pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&dyn Fn(Progress))->Result<Report,String>{
+pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&AtomicBool,emit:&dyn Fn(Progress))->Result<Report,String>{
     let (recommended_start,target)=config.levels()?;
     if config.legacy&&!config.legacy_consent{return Err("Se necesita autorización explícita para ADB TCP/IP tradicional.".into());}
     if APK.is_empty(){return Err("Este ejecutable no contiene el reproductor Android. Instala el paquete compilado por CI.".into());}
@@ -608,11 +762,11 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let reason=execution.unwrap_or_else(|e|e);
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
-    let comparisons=comparison(&m,&p,commercial);
-    let report=Report{methodology:"WT-BATTERY-1.6; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; simulación Wi-Fi: 5 MB cada 10 s (4 Mbps nominal), recibidos por la interfaz Wi-Fi y contrastados con el servidor LAN; aplicación auxiliar 1.5; recuperación de foco hasta 45 s con exclusión de los intervalos afectados; muestreo 5 s; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
+    let comparisons=comparison(&m,&p,commercial,previous);
+    let report=Report{methodology:"WT-BATTERY-1.7; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; simulación Wi-Fi: 5 MB cada 10 s (4 Mbps nominal), recibidos por la interfaz Wi-Fi y contrastados con el servidor LAN; aplicación auxiliar 1.6; recuperación de foco hasta 45 s con exclusión de los intervalos afectados; integración local ~1 s y exportación ~5 s; capacidad por tramos completos de 10 puntos SOC; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:m.initial_soc,recommended_start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,sample_count:samples.len(),first_sample:samples.first().cloned(),last_sample:samples.last().cloned(),samples:chart_samples(&samples),csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
-        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos, fuentes cambiantes o patrones proporcionales al SOC entero se rechazan como estimación independiente.".into(),"La integración solo suma intervalos válidos de hasta 12 s, sin pérdida de foco (incluidas pérdidas entre muestras); la extrapolación exige al menos 95 % de cobertura de trabajo, una descarga de 10 puntos y cadencia Wi-Fi verificada durante al menos 60 s.".into(),"El vídeo se decodifica desde el archivo local y se simulan las descargas del búfer por separado (5 MB cada 10 s); no es un servicio de streaming real. No se contabiliza el tráfico ADB, cabeceras ni retransmisiones en los bytes de carga útil. La intensidad de radio depende de la cobertura Wi-Fi y del punto de acceso.".into()]};
+        limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos, fuentes cambiantes o patrones proporcionales al SOC entero se rechazan como estimación independiente.".into(),"Se separa la integración total durante descarga de la integración de carga de trabajo verificada. Se rechazan tramos con saltos o huecos de corriente. La capacidad utiliza la mediana de tramos completos de 10 puntos entre 95 y 10 %. La autonomía extrapolada exige al menos dos tramos de trabajo íntegros, cobertura de trabajo del 95 % y cadencia Wi-Fi verificada. El rango de tramos y la incertidumbre temporal no incluyen errores de calibración del controlador.".into(),"El vídeo se decodifica desde el archivo local y se simulan las descargas del búfer por separado (5 MB cada 10 s); no es un servicio de streaming real. No se contabiliza el tráfico ADB, cabeceras ni retransmisiones en los bytes de carga útil. La intensidad de radio depende de la cobertura Wi-Fi y del punto de acceso.".into()]};
     let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
     let summary=report.summary_json()?;
     serde_json::to_writer_pretty(&mut file,&summary).map_err(|e|e.to_string())?;file.flush().map_err(|e|e.to_string())?;
@@ -625,13 +779,29 @@ mod tests{
     #[test]fn partial_charge_start_and_capacity(){
         assert!(valid_start(Some(99.0),20));assert!(valid_start(Some(75.0),60));assert!(valid_start(Some(25.0),20));
         assert!(!valid_start(Some(20.0),20));assert!(!valid_start(Some(19.0),20));assert!(!valid_start(None,20));
-        let v=(0..=1422).map(|i|{let f=i as f64/1422.0;s(i as f64*10.0,99.0-79.0*f,1000.0,4_950_000.0-3_950_000.0*f)}).collect::<Vec<_>>();
+        let v=(0..=1422).map(|i|{let f=i as f64/1422.0;s(i as f64*10.0,99.0-(i/18) as f64,1000.0,4_950_000.0-3_950_000.0*f)}).collect::<Vec<_>>();
         let m=metrics(&v,20);assert_eq!(m.initial_soc,Some(99.0));assert_eq!(m.final_soc,Some(20.0));
         assert!((m.capacity_current_mah.unwrap()-5000.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);
         assert!(metrics(&[s(0.0,25.0,1000.0,1250000.0),s(5.0,24.0,1000.0,1248500.0)],20).capacity_current_mah.is_none());
     }
-    #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-i as f64/18.0,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
+    #[test]fn integration_constant_irregular(){let mut v=vec![];for i in 0..=360{v.push(s(i as f64*10.0,100.0-(i/18) as f64,1000.0,5_000_000.0-i as f64*1_000_000.0/360.0));}
         let m=metrics(&v,80);assert!((m.charge_integrated_mah.unwrap()-1000.0).abs()<0.001);assert!((m.energy_integrated_wh.unwrap()-4.0).abs()<0.001);assert!((m.capacity_counter_mah.unwrap()-5000.0).abs()<0.001);}
+    #[test]fn local_integrals_separate_total_and_work(){
+        let mut a=s(0.0,80.0,1000.0,4_000_000.0);let mut b=s(5.0,80.0,1000.0,3_998_000.0);
+        a.local_mah=Some(0.0);b.local_mah=Some(2.0);a.local_wh=Some(0.0);b.local_wh=Some(0.008);
+        a.local_current_ms=Some(0);b.local_current_ms=Some(5000);a.local_energy_ms=Some(0);b.local_energy_ms=Some(5000);
+        a.local_work_ms=Some(0);b.local_work_ms=Some(3000);b.focus_epoch=Some(1);
+        let m=metrics(&[a,b],20);assert_eq!(m.total_charge_mah,Some(2.0));assert_eq!(m.total_energy_wh,Some(0.008));assert_eq!(m.charge_integrated_mah,None);assert_eq!(m.workload_coverage,0.0);
+    }
+    #[test]fn integer_soc_tranches_exclude_initial_plateau_and_reject_jumps(){
+        let v=(0..=900).map(|i|{let soc=if i<180{100.0}else{99.0-((i-180)/18) as f64};s(i as f64*10.0,soc,1000.0,soc*50000.0)}).collect::<Vec<_>>();
+        let m=metrics(&v,10);
+        assert!(m.analyzed_soc_points>=30);assert!((m.capacity_current_mah.unwrap()-5000.0).abs()<0.001);
+        assert_eq!(m.capacity_counter_mah,None);assert!(m.autonomy_extrapolated_s.is_some());
+        let short=metrics(&v[..200],10);assert!(short.capacity_current_mah.is_none()&&short.remaining_s.is_none());
+        let mut bad=v.clone();bad[500].soc=Some(45.0);
+        let m=metrics(&bad,10);assert!(m.soc_anomalies>0&&m.rejected_blocks>0);
+    }
     #[test]fn variable_irregular_current(){
         let a=s(0.0,100.0,1000.0,5_000_000.0);
         let b=s(3.0,100.0,2000.0,4_998_750.0);
@@ -694,8 +864,8 @@ mod tests{
         assert!(!wifi_ok(&b));assert_eq!(metrics(&[a.clone(),b],60).workload_coverage,0.0);
         let mut b=s(10.0,79.0,1000.0,4_998_000.0);b.wifi_age_ms=Some(20_000);
         assert!(!wifi_ok(&b));assert!(safety(&b,60).unwrap().contains("Wi-Fi"));
-        let v=(0..=60).map(|i|s(i as f64*10.0,80.0-i as f64/3.0,1000.0,5_000_000.0-i as f64*2000.0)).collect::<Vec<_>>();
-        let m=metrics(&v,60);assert_eq!(m.wifi_avg_mbps,Some(4.0));assert!(m.autonomy_extrapolated_s.is_some());
+        let v=(0..=90).map(|i|s(i as f64*10.0,80.0-(i/3) as f64,1000.0,5_000_000.0-i as f64*2000.0)).collect::<Vec<_>>();
+        let m=metrics(&v,50);assert_eq!(m.wifi_avg_mbps,Some(4.0));assert!(m.autonomy_extrapolated_s.is_some());
     }
     #[test]fn probe_and_lan(){let p=parse_probe("WT_BATTERY\nAC powered: false\nUSB powered: false\nWireless powered: false\nlevel: 100\nscale: 100\ntemperature: 315\nstatus: 5\nWT_SYS\nWT_SUPPLY\tbattery\tBattery\nWT_VALUE\tbattery\tcharge_full_design\t5000000\nWT_IP\n2: wlan0 inet 192.168.1.20/24 scope global");
         assert_eq!(p.plugged,Some(false));assert_eq!(p.design_mah,Some(5000.0));assert_eq!(p.ip.as_deref(),Some("192.168.1.20"));assert!(local_ip("8.8.8.8").is_none());}

@@ -34,6 +34,38 @@ public final class BatteryActivity extends Activity {
     private static final int TEST_BRIGHTNESS=128;
     private int target=20, lastPosition=-1, stalled;
     private String reason="initializing";
+    // Device-clock integration; the existing one-second status tick is reused.
+    // No additional ADB traffic or per-second disk history.
+    private long integralTime=-1,previousCurrent,previousVoltage;
+    private boolean previousCurrentValid,previousEnergyValid,previousWork;
+    private long currentMs,energyMs,workMs,readingCount,currentChanges;
+    private double integratedMah,integratedWh;
+    private void integrate(JSONObject o) throws Exception {
+        long t=o.getLong("elapsed_ms"), ua=o.optLong("current_ua",Long.MIN_VALUE);
+        long mv=o.optLong("voltage_mv",Long.MIN_VALUE);
+        boolean discharge=o.optInt("plugged",-1)==0;
+        boolean ci=discharge&&ua>=-50000000L&&ua<=50000000L;
+        boolean ei=ci&&mv>=2000L&&mv<=20000L;
+        boolean work=o.optBoolean("workload",false)||("target_reached".equals(reason)&&previousWork&&resumed&&focused&&!recovering);
+        if(ci)readingCount++;
+        long dt=t-integralTime;
+        if(integralTime>=0&&dt>0&&dt<=2500L){
+            if(ci&&previousCurrentValid){
+                integratedMah+=(-((double)ua+previousCurrent)*0.5)*dt/3600000000.0;
+                currentMs+=dt;if(ua!=previousCurrent)currentChanges++;
+            }
+            if(ei&&previousEnergyValid){
+                integratedWh+=(-((double)ua*mv+(double)previousCurrent*previousVoltage)*0.5)*dt/3600000000000000.0;
+                energyMs+=dt;
+            }
+            if(discharge&&previousCurrentValid&&previousWork&&work)workMs+=dt;
+        }
+        integralTime=t;previousCurrent=ua;previousVoltage=mv;
+        previousCurrentValid=ci;previousEnergyValid=ei;previousWork=work&&discharge;
+        o.put("integrated_mah",integratedMah);o.put("integrated_wh",integratedWh);
+        o.put("integrated_current_ms",currentMs);o.put("integrated_energy_ms",energyMs);o.put("integrated_work_ms",workMs);
+        o.put("current_readings",readingCount);o.put("current_changes",currentChanges);
+    }
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             if ("org.windozetrust.batterytest.HEARTBEAT".equals(i.getAction())
@@ -197,6 +229,7 @@ public final class BatteryActivity extends Activity {
                 PowerManager power=(PowerManager)getSystemService(POWER_SERVICE);
                 o.put("thermal_status",power.getCurrentThermalStatus());
             }
+            integrate(o);
             AtomicFile f=new AtomicFile(new File(getFilesDir(),"status.json"));
             FileOutputStream out=f.startWrite();
             try {out.write(o.toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(out);}catch(Exception e){f.failWrite(out);}

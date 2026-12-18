@@ -245,7 +245,8 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
     let audit_guard=AuditGuard(app.clone());
     tauri::async_runtime::spawn_blocking(move||{let _battery_guard=battery_guard;let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
         let identity=identify_or_warn(&app,&adb_path,&serial);
-        let report=battery_test::run(&adb_path,&serial,config,&dir,&cancel,&|p|{let _=app.emit("battery-progress",p);})?;
+        let previous=identity.as_ref().map(|id|device_db::recent_battery_reports(&db,id)).transpose().unwrap_or_else(|e|{storage_warning(&app,e);None}).unwrap_or_default();
+        let report=battery_test::run(&adb_path,&serial,config,&dir,&previous,&cancel,&|p|{let _=app.emit("battery-progress",p);})?;
         // Battery tests can intentionally switch to wireless ADB; never infer
         // another device from an IP address. The battery module verifies its witness.
         if let Some(id)=identity.as_ref(){if let Err(e)=report.summary_json().and_then(|v|device_db::save_battery(&db,id,&v)){storage_warning(&app,e);}}
