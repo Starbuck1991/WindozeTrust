@@ -222,11 +222,12 @@ mod tests{
         save_verification(tmp.path(),&a,&v).unwrap();
         save_security(tmp.path(),&a,&serde_json::json!({"technical_profile":p,"security":{"score":42},"privacy":{"score":33}})).unwrap();
         save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5000}})).unwrap();
-        let h=history(tmp.path(),&a).unwrap();assert_eq!(h.verification,Some(v));assert_eq!(h.report.unwrap()["privacy"]["score"],33);assert_eq!(h.records.len(),5);
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5100},"reason":"Objetivo alcanzado"})).unwrap();
+        let h=history(tmp.path(),&a).unwrap();assert_eq!(h.verification,Some(v));assert_eq!(h.report.unwrap()["privacy"]["score"],33);assert_eq!(h.records.len(),6);
         assert!(history(tmp.path(),&b).unwrap().records.is_empty());assert!(reusable(tmp.path(),&changed).unwrap().is_none());assert!(history(tmp.path(),&changed).unwrap().verification.is_none());
         assert!(read_record(tmp.path(),&b,h.records[0].id).is_err());
-        let saved=saved_devices(tmp.path()).unwrap();assert_eq!(saved.len(),1);assert_eq!(saved[0].key,a.key);assert_eq!(saved[0].records.iter().filter(|r|r.kind=="battery").count(),2);
+        let saved=saved_devices(tmp.path()).unwrap();assert_eq!(saved.len(),1);assert_eq!(saved[0].key,a.key);assert_eq!(saved[0].records.iter().filter(|r|r.kind=="battery").count(),2);assert_eq!(saved[0].records.iter().filter(|r|r.kind=="battery"&&r.complete).count(),1);
         let offline=saved_identity(tmp.path(),&a.key).unwrap();assert_eq!(read_record(tmp.path(),&offline,h.records[0].id).unwrap()["kind"],"battery");
-        assert_eq!(delete_device_history(tmp.path(),&offline).unwrap(),5);assert!(saved_devices(tmp.path()).unwrap().is_empty());
+        assert_eq!(delete_device_history(tmp.path(),&offline).unwrap(),6);assert!(saved_devices(tmp.path()).unwrap().is_empty());
     }
 }

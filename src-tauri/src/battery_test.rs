@@ -489,7 +489,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,cancel:&AtomicBool,emit:&d
     let suffix=work.path().file_name().and_then(|v|v.to_str()).ok_or("Ruta temporal inválida")?;
     let token=format!("{}-{}",suffix,chrono::Utc::now().timestamp_millis());
     if !token.bytes().all(|b|b.is_ascii_alphanumeric()||b"-_".contains(&b)){return Err("Token de sesión inválido".into());}
-    let folder=dir.join(format!("bateria-{token}"));fs::create_dir(&folder).map_err(|e|e.to_string())?;
+    let folder=crate::export::report_folder(dir,"Bateria",&crate::export::terminal_label(&p.manufacturer,&p.model))?;
     let csv_path=folder.join("telemetria.csv");let json_path=folder.join("resultado.json");
     let mut writer=csv::Writer::from_path(&csv_path).map_err(|e|e.to_string())?;
     let apk_path=work.path().join("battery-helper.apk");fs::write(&apk_path,APK).map_err(|e|e.to_string())?;

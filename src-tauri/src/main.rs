@@ -236,7 +236,7 @@ async fn battery_probe(adb_path:String,serial:String)->Result<battery_test::Prob
 async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,config:battery_test::Config)->Result<battery_test::Report,String>{
     let root=managed_root(&app)?;
     let db=database_root(&app)?;
-    let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?.join("WindozeTrust-bateria");
+    let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
     let cancel=Arc::new(AtomicBool::new(false));
     {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;
         check_open(&app)?;if guard.is_some(){return Err("Ya hay una operación en ejecución".into());}*guard=Some(cancel.clone());}
@@ -253,9 +253,9 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn export_report(app:tauri::AppHandle,json:String)->Result<export::ExportResult,String>{
+async fn export_report(app:tauri::AppHandle,json:String,terminal:String,manufacturer:String,category:String)->Result<export::ExportResult,String>{
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move||export::run(&dir,&json)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move||export::run(&dir,&category,&export::terminal_label(&manufacturer,&terminal),&json)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn hardware_step_start(adb_path:String,serial:String,kind:String)->Result<hardware_verification::Baseline,String>{

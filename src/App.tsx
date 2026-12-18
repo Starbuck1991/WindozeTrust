@@ -220,10 +220,13 @@ export default function App() {
     }catch(e){setHistoryMessage("No se pudo borrar el historial: "+String(e));}
     finally{setBusy(false);}
   }
+  function exportTerminal(device?:SavedDevice){
+    return {manufacturer:device?.manufacturer??"",terminal:device?.model||devices.find(d=>d.serial===selected)?.model||"Terminal desconocido"};
+  }
   async function exportHistoryRecord(record:RecordSummary){
-    if(!savedKey)return;
+    if(!savedKey||!selectedSaved)return;
     setExporting(true);setHistoryMessage("");
-    try{const data=await invoke<{kind:string;recorded_at:string;result:unknown}>("read_saved_record",{deviceKey:savedKey,recordId:record.id});const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify(data.kind==="battery"||data.kind==="security"?data.result:data,null,2)});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
+    try{const data=await invoke<{kind:string;recorded_at:string;result:unknown}>("read_saved_record",{deviceKey:savedKey,recordId:record.id});const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{category:data.kind==="battery"?"Bateria":"Auditoria",...exportTerminal(selectedSaved),json:JSON.stringify(data.kind==="battery"||data.kind==="security"?data.result:data,null,2)});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
     catch(e){setHistoryMessage(String(e));}finally{setExporting(false);}
   }
   const [update,setUpdate]=useState<UpdateStatus|null>(null);
@@ -317,7 +320,7 @@ export default function App() {
     if(!report||exporting)return;
     setExporting(true);setExportMessage("");
     try {
-      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({...report,technical_profile:report.technical_profile?{...enrichTechnicalProfile(report.technical_profile,verification),collection_timings:hardwareCollectionTimings(report.technical_profile.inventory_elapsed_ms??report.technical_profile.elapsed_ms,verification?.profile_collected_at===report.technical_profile.collected_at?verification:null,report.technical_profile.storage_benchmark?.elapsed_ms),...(verification?.profile_collected_at===report.technical_profile.collected_at?{hardware_verification:verification}:{})}:undefined},null,2)});
+      const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{category:"Auditoria",...exportTerminal(savedDevices.find(d=>d.key===history?.device_key)),json:JSON.stringify({...report,technical_profile:report.technical_profile?{...enrichTechnicalProfile(report.technical_profile,verification),collection_timings:hardwareCollectionTimings(report.technical_profile.inventory_elapsed_ms??report.technical_profile.elapsed_ms,verification?.profile_collected_at===report.technical_profile.collected_at?verification:null,report.technical_profile.storage_benchmark?.elapsed_ms),...(verification?.profile_collected_at===report.technical_profile.collected_at?{hardware_verification:verification}:{})}:undefined},null,2)});
       const message=[result.copied?"Informe copiado al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");
       setExportMessage(message);log(message);
     } catch(e){setExportMessage(String(e));log(String(e));} finally{setExporting(false);}
@@ -325,7 +328,7 @@ export default function App() {
   async function exportTechnicalProfile(){
     if(!profile||exporting)return;
     setExporting(true);setProfileExportMessage("");
-    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{json:JSON.stringify({technical_profile:{...profile,collection_timings:hardwareCollectionTimings(profile.inventory_elapsed_ms??profile.elapsed_ms,verification?.profile_collected_at===profile.collected_at?verification:null,profile.storage_benchmark?.elapsed_ms),...(verification?.profile_collected_at===profile.collected_at?{hardware_verification:verification}:{})}},null,2)});
+    try{const result=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{category:"Auditoria",...exportTerminal(savedDevices.find(d=>d.key===history?.device_key)),json:JSON.stringify({technical_profile:{...profile,collection_timings:hardwareCollectionTimings(profile.inventory_elapsed_ms??profile.elapsed_ms,verification?.profile_collected_at===profile.collected_at?verification:null,profile.storage_benchmark?.elapsed_ms),...(verification?.profile_collected_at===profile.collected_at?{hardware_verification:verification}:{})}},null,2)});
       const message=[result.copied?"Ficha copiada al portapapeles.":"",result.path?"Archivo: "+result.path:"",...result.errors].filter(Boolean).join(" ");setProfileExportMessage(message);log(message);}
     catch(e){setProfileExportMessage(String(e));log(String(e));}finally{setExporting(false);}
   }
