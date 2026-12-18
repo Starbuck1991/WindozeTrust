@@ -172,3 +172,12 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .settings-dialog-body .sidebar-updates button{align-self:start}
 .settings-dialog-body .sync-config-fields button{justify-self:start}
 @media(max-width:520px){.settings-dialog-heading{padding:12px 14px}.settings-dialog-body{padding:14px}}
+
+/* Main navigation: independent sidebar cards, with bounded logs and history. */
+.sidebar-panel{display:flex;flex-direction:column;gap:12px;min-width:0}
+.sidebar-panel>button{width:100%;margin-top:0;white-space:normal}
+.sidebar-panel .device>span{min-width:0;overflow-wrap:anywhere}
+.sidebar-panel .primary{margin-top:0}
+.sidebar-panel small{overflow-wrap:anywhere}
+.sidebar-log .log{margin:0;max-height:230px;min-height:60px}
+.layout>main{align-content:start}
