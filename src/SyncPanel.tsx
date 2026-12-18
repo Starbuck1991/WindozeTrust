@@ -46,14 +46,14 @@ export function SyncPanel(){
     <h2><Database size={16}/> Servidor de auditorías</h2>
     <p className="muted">{status?.enabled?"Sincronización automática habilitada":"Sincronización desactivada"}</p>
     {status&&<p>{status.total-status.pending}/{status.total} registros confirmados · {status.pending} pendientes{running?" · Enviando…":""}</p>}
-    <details><summary>Conexión y configuración</summary>
+    <div className="sync-config-fields">
       <label>URL base del servidor<input value={endpoint} disabled={saving||running} placeholder="https://auditorias.midominio.local" onChange={e=>setEndpoint(e.target.value)}/></label>
       <label>Token de acceso<input type="password" autoComplete="new-password" value={token} disabled={saving||running} placeholder={status?.credential_configured&&endpoint.trim()===status.endpoint?"Guardado (dejar vacío para conservarlo)":"Token del servidor"} onChange={e=>setToken(e.target.value)}/></label>
       <label>Certificado CA PEM (opcional)<input value={caFile} disabled={saving||running} placeholder="Ruta a certificado de CA privada" onChange={e=>setCaFile(e.target.value)}/></label>
       <label className="auto-update"><input type="checkbox" checked={enabled} disabled={saving||running} onChange={e=>setEnabled(e.target.checked)}/> Enviar automáticamente los informes al servidor</label>
       <p className="muted">Al habilitarlo se enviarán todos los registros existentes y futuros de esta base local: hardware, batería, seguridad y privacidad, incluidos inventarios y evidencias. No se envían archivos APK ni fotografías originales. El token se guarda en el Administrador de credenciales de Windows.</p>
       <button disabled={saving||running||status===null||!dirty} onClick={()=>void save()}>{saving?"Guardando…":"Guardar configuración"}</button>
-    </details>
+    </div>
     <button disabled={!status?.enabled||running||saving||dirty} onClick={()=>void synchronize()}><RefreshCw size={15}/> {running?"Sincronizando…":"Sincronizar ahora"}</button>
     {status?.last_attempt&&<p className="muted">Último intento: {new Date(status.last_attempt).toLocaleString()}</p>}
     {status?.last_success&&<p className="muted">Último contacto correcto: {new Date(status.last_success).toLocaleString()}</p>}
