@@ -197,3 +197,6 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .audit-catalog .status{white-space:normal;text-align:right;flex-shrink:0;max-width:38%}
 .audit-catalog .module:last-child{border-bottom:0}
 @media(max-width:720px){.layout{padding:10px}}
+
+/* Single-line application name in the header. */
+.brand h1{font-size:28px;line-height:1.15;letter-spacing:-.8px}
