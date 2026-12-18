@@ -47,6 +47,7 @@ fn shell(path:&str,serial:&str,cmd:&str,secs:u64,cancel:Option<&AtomicBool>)->Re
 fn getprop(path:&str,serial:&str,key:&str)->String{
     shell(path,serial,&format!("getprop {key}"),5,None).unwrap_or_default().trim().chars().take(100).collect()
 }
+fn package_list_contains(raw:&str,package:&str)->bool{raw.lines().any(|line|line.trim().strip_prefix("package:")==Some(package))}
 fn local_ip(ip:&str)->Option<Ipv4Addr>{ip.parse::<Ipv4Addr>().ok().filter(Ipv4Addr::is_private)}
 fn parse_probe(raw:&str)->Probe{
     let mut p=Probe::default();let mut external=[None,None,None];let mut scale=100.0;
@@ -725,6 +726,23 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
     let mut c=Connection{path,usb,endpoint:String::new(),legacy:config.legacy,tcp_enabled:false,verified:false,installed:false,marker,brightness_previous:None,refresh_previous:None,volume_previous:None};
     let mut samples=Vec::new();
     let execution=(||->Result<String,String>{
+        // Remove only our own temporary helper before changing ADB transport.
+        // Previous builds use ephemeral signing keys, so installing over a
+        // leftover helper is not reliable. A fresh install is required.
+        if shell(path,usb,&format!("cat /data/local/tmp/{}",c.marker),5,Some(cancel))?.trim()!=c.marker{
+            return Err("No se pudo verificar el dispositivo antes de preparar el auxiliar.".into());
+        }
+        let existing=shell(path,usb,&format!("pm list packages {PACKAGE}"),8,Some(cancel))?;
+        if package_list_contains(&existing,PACKAGE){
+            emit_phase(emit,"preparing","Retirando el auxiliar temporal de una prueba anterior");
+            let third_party=shell(path,usb,&format!("pm list packages -3 {PACKAGE}"),8,Some(cancel))?;
+            if !package_list_contains(&third_party,PACKAGE){return Err("El paquete auxiliar coincide con una aplicación del sistema; no se eliminará.".into());}
+            let result=call(path,&["-s",usb,"uninstall",PACKAGE],25,Some(cancel))?;
+            let after=shell(path,usb,&format!("pm list packages {PACKAGE}"),8,Some(cancel))?;
+            if !result.lines().any(|l|l.trim()=="Success")||package_list_contains(&after,PACKAGE){
+                return Err("No se pudo retirar automáticamente el auxiliar temporal anterior.".into());
+            }
+        }
         emit_phase(emit,"connecting","Estableciendo ADB inalámbrico para el dispositivo seleccionado");
         let port=if config.legacy{
             c.tcp_enabled=true;call(path,&["-s",usb,"tcpip","5555"],15,Some(cancel))?;5555
@@ -748,8 +766,6 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
         c.verified=true;
         let phone=local_ip(&ip).ok_or("IPv4 Wi-Fi inválida")?;
         let wifi_server=battery_wifi::Server::start(phone,&token)?;
-        let existing=shell(path,&c.endpoint,&format!("pm list packages {PACKAGE}"),8,Some(cancel))?;
-        if existing.lines().any(|l|l.trim()==format!("package:{PACKAGE}")){return Err("Ya hay un reproductor WindozeTrust instalado. Elimínalo manualmente antes de la prueba; no se sobrescribirá.".into());}
         // Install while powered to avoid charging during the experimental interval.
         c.installed=true; // cleanup even if ADB is interrupted after package installation
         let result=call(path,&["-s",&c.endpoint,"install",apk_path.to_str().ok_or("Ruta APK inválida")?],60,Some(cancel))?;
@@ -1008,6 +1024,11 @@ mod tests{
         assert!(!wifi_ok(&b));assert!(safety(&b,60).unwrap().contains("Wi-Fi"));
         let v=(0..=90).map(|i|s(i as f64*10.0,80.0-(i/3) as f64,1000.0,5_000_000.0-i as f64*2000.0)).collect::<Vec<_>>();
         let m=metrics(&v,50);assert_eq!(m.wifi_avg_mbps,Some(4.0));assert!(m.autonomy_extrapolated_s.is_some());
+    }
+    #[test]fn stale_helper_exact_package_match(){
+        assert!(package_list_contains("package:org.windozetrust.batterytest\n",PACKAGE));
+        assert!(!package_list_contains("package:org.windozetrust.batterytest.other\n",PACKAGE));
+        assert!(!package_list_contains("",PACKAGE));
     }
     #[test]fn probe_and_lan(){let p=parse_probe("WT_BATTERY\nAC powered: false\nUSB powered: false\nWireless powered: false\nlevel: 100\nscale: 100\ntemperature: 315\nstatus: 5\nWT_SYS\nWT_SUPPLY\tbattery\tBattery\nWT_VALUE\tbattery\tcharge_full_design\t5000000\nWT_IP\n2: wlan0 inet 192.168.1.20/24 scope global");
         assert_eq!(p.plugged,Some(false));assert_eq!(p.design_mah,Some(5000.0));assert_eq!(p.ip.as_deref(),Some("192.168.1.20"));assert!(local_ip("8.8.8.8").is_none());}
