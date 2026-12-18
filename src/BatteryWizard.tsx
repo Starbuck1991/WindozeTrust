@@ -24,7 +24,7 @@ function Chart({title,unit,samples,value,color}:{title:string;unit:string;sample
 function Metric({label,value}:{label:string;value:string}){return <div className="observation"><span>{label}</span><strong>{value}</strong></div>}
 export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:string;serial:string;onClose:()=>void;onReportSaved?:()=>void}){
  const [probe,setProbe]=useState<Probe|null>(null),[checking,setChecking]=useState(false),[error,setError]=useState("");
- const [mode,setMode]=useState<Mode>("standard"),[legacy,setLegacy]=useState(false),[legacyAccepted,setLegacyAccepted]=useState(false);
+ const [mode,setMode]=useState<Mode>("standard"),[legacy,setLegacy]=useState(true);
  const [port,setPort]=useState(""),[pairPort,setPairPort]=useState(""),[code,setCode]=useState(""),[commercial,setCommercial]=useState("");
  const [probeError,setProbeError]=useState("");
  const [running,setRunning]=useState(false),[cancelling,setCancelling]=useState(false),[result,setResult]=useState<Result|null>(null),[progress,setProgress]=useState<Progress|null>(null),[samples,setSamples]=useState<Sample[]>([]);
@@ -64,7 +64,7 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
   if(reasons.length){setError("No se inicia la descarga: "+reasons.join(" "));setStarting(false);startingRef.current=false;return;}
   setStarting(false);startingRef.current=false;setRunning(true);setCancelling(false);setResult(null);setSamples([]);setProgress({phase:"preparing",detail:"Comprobando dispositivo y preparando el reproductor",latest:null,metrics:null});
   const validPort=(s:string)=>s.trim()?Number(s):null;
-  try {const report=await invoke<Result>("run_battery_test",{adbPath,serial,config:{mode,legacy,legacy_consent:legacyAccepted,port:legacy?null:validPort(port),pair_port:legacy?null:validPort(pairPort),pair_code:legacy?null:code||null,commercial_mah:commercial?Number(commercial):null}});
+  try {const report=await invoke<Result>("run_battery_test",{adbPath,serial,config:{mode,legacy,legacy_consent:legacy,port:legacy?null:validPort(port),pair_port:legacy?null:validPort(pairPort),pair_code:legacy?null:code||null,commercial_mah:commercial?Number(commercial):null}});
    setResult(report);setSamples(report.samples);onReportSaved?.();
   }catch(e){setError(String(e));}finally{setCode("");setRunning(false);setCancelling(false);}}
  async function cancel(){setCancelling(true);try{await invoke("cancel_audit");}catch(e){setError(String(e));setCancelling(false);}}
@@ -80,8 +80,7 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
    if(probe.plugged!==true)blockers.push("Conecta el teléfono por USB con alimentación antes de iniciar la descarga.");
    if(probe.temperature_c==null||probe.temperature_c>=45)blockers.push("La temperatura debe estar disponible y por debajo de 45 °C.");
  }
- if(legacy){if(!legacyAccepted)blockers.push("Marca la autorización para habilitar temporalmente ADB TCP/IP 5555.");}
- else{
+ if(!legacy){
    if(!validPort(port))blockers.push("El puerto TLS de conexión no es válido.");
    if(!validPort(pairPort))blockers.push("El puerto de vinculación no es válido.");
    if(pairPort&&!/^\d{6}$/.test(code))blockers.push("Introduce el código de vinculación de seis cifras.");
@@ -100,14 +99,14 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
     <p>La prueba comenzará con la carga disponible y terminará al {selected.end} %. Nivel recomendado para esta modalidad: {selected.start} %, no obligatorio. El porcentaje real de la primera muestra de descarga se utilizará para todos los cálculos.</p>{probe?.soc!=null&&probe.soc>selected.end&&<p><strong>Intervalo previsto: {n(probe.soc,"%")} → {selected.end} %</strong> · {n(probe.soc-selected.end,"puntos porcentuales")}{probe.soc-selected.end<10?" · intervalo insuficiente para extrapolar capacidad o autonomía.":""}</p>}<p className="muted">El nivel se comprobará automáticamente. La prueba puede durar varias horas y no llegará al apagado.</p>
     <label>Capacidad comercial (opcional, mAh)<input type="number" min="100" max="100000" value={commercial} onChange={e=>setCommercial(e.target.value)} placeholder="Introduce el dato de la ficha oficial"/></label>
     <h3>3. Conexión inalámbrica</h3>
-    <label className="battery-radio"><input type="radio" checked={!legacy} onChange={()=>{setLegacy(false);setLegacyAccepted(false);}}/> Depuración inalámbrica segura (recomendada)</label>
+    <label className="battery-radio"><input type="radio" checked={legacy} onChange={()=>setLegacy(true)}/> ADB TCP/IP 5555 (insegura, predeterminada)</label>
+    {legacy&&<div className="battery-warning"><p>Solo para una LAN de confianza. Este modo ofrece menos protección que TLS. Al iniciar se autoriza su habilitación temporal y al terminar se solicitará volver a USB. No abras puertos del router.</p></div>}
+    <label className="battery-radio"><input type="radio" checked={!legacy} onChange={()=>setLegacy(false)}/> Depuración inalámbrica segura (TLS)</label>
     {!legacy&&<div className="battery-connect"><p>En Android 11 o posterior, activa Opciones de desarrollador → Depuración inalámbrica. Si ya está vinculado, deja vacío el puerto para intentar detección mDNS o introduce el puerto de conexión. Si no, abre «Vincular dispositivo con código» e introduce ambos datos; el puerto de conexión se muestra en la pantalla principal de Depuración inalámbrica.</p>
     {!probe?.secure_available&&<p className="muted">El dispositivo no declara Android 11 o superior; puede necesitar el método tradicional.</p>}
     <label>Puerto de conexión TLS (opcional)<input inputMode="numeric" placeholder="Ej. 37123" value={port} onChange={e=>setPort(e.target.value)}/></label>
     <label>Puerto de vinculación (solo al vincular)<input inputMode="numeric" value={pairPort} onChange={e=>setPairPort(e.target.value)}/></label>
     <label>Código de vinculación<input type="password" inputMode="numeric" maxLength={6} value={code} onChange={e=>setCode(e.target.value)} autoComplete="off"/></label></div>}
-    <label className="battery-radio"><input type="radio" checked={legacy} onChange={()=>setLegacy(true)}/> Alternativa: ADB TCP/IP 5555</label>
-    {legacy&&<div className="battery-warning"><p>Solo para una LAN de confianza. El modo tradicional ofrece menos protección que TLS. No abras puertos del router. Al terminar se solicitará volver a USB.</p><label className="battery-radio"><input type="checkbox" checked={legacyAccepted} onChange={e=>setLegacyAccepted(e.target.checked)}/> Autorizo habilitar temporalmente ADB TCP/IP en este teléfono.</label></div>}
     <h3>4. Carga de trabajo y seguridad</h3><p>Vídeo local H.264 1080p a 30 FPS en bucle, con movimiento continuo en toda la pantalla, sin elementos fijos, para reducir el desgaste desigual en paneles OLED. El reproductor temporal simula un flujo por Wi-Fi: descarga un bloque de 5 MB cada 10 segundos desde el PC (4 Mbps nominales). No utiliza Internet. Se comprueba cada bloque completo y la prueba se detiene si no se mantiene el tráfico. Si Windows solicita permiso para la red privada, autorízalo para esta prueba. La prueba no elimina el desgaste normal de la pantalla. Brillo manual del sistema al 50 % de su escala (128/255), comprobado durante la prueba; el ajuste de brillo original se restaura al terminar. Volumen multimedia general al 0 % y límites mínimo y máximo de pantalla a 60 Hz, con verificación del modo activo. Los valores originales se restauran al finalizar. Si Android no permite aplicar las condiciones, no se inicia una medición comparable. La prueba se detiene a 45 °C, si se conecta un cargador o falla la carga de trabajo. Si otra aplicación ocupa temporalmente la pantalla, se intenta recuperar el reproductor durante 45 segundos, excluyendo el tiempo afectado.</p>
     <p className="muted">Se verificará la identidad del teléfono antes de desconectar el cable. Mantén el dispositivo desbloqueado, no uses otras aplicaciones y deja libre su ventilación. No se integra una intensidad ausente ni se extrapola una capacidad sin evidencia suficiente.</p>
     {blockers.length>0?<div className="battery-warning" role="status"><strong>Requisitos pendientes para iniciar</strong><ul>{blockers.map(reason=><li key={reason}>{reason}</li>)}</ul></div>:<p role="status">{checking?"Comprobando las condiciones actuales…":legacy?"Listo: se habilitará ADB TCP/IP 5555 automáticamente al iniciar.":"Condiciones iniciales verificadas."}</p>}
