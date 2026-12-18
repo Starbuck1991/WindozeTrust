@@ -19,6 +19,9 @@ public final class BatteryActivity extends Activity {
     private VideoView video;
     private WifiWorkload wifi;
     private boolean wifiStarted;
+    private boolean resumed, focused, hadPlayback, recovering;
+    private long focusEpoch, recoverySince, completedRecoveryMs;
+    private int recoveryStableTicks, recoveryPosition=-1;
     private BatteryManager battery;
     private String token;
     private long heartbeat, started;
@@ -39,6 +42,9 @@ public final class BatteryActivity extends Activity {
     };
     @Override public void onCreate(Bundle b) {
         super.onCreate(b);
+        // A recovery command is only allowed to bring the existing instance
+        // forward. Never start a new measurement or overwrite its snapshot.
+        if(getIntent().getBooleanExtra("recover_only",false)){finish();return;}
         token=getIntent().getStringExtra("token");
         if(token==null || !token.matches("[a-zA-Z0-9_-]{8,100}")) { finish(); return; }
         target=getIntent().getIntExtra("target",20);
@@ -158,7 +164,10 @@ public final class BatteryActivity extends Activity {
             boolean wifiOk=w!=null&&w.verified();
             o.put("wifi_verified",wifiOk);
             if(w!=null){o.put("wifi_bytes",w.bytes);o.put("wifi_bursts",w.bursts);o.put("wifi_age_ms",w.ageMs());}
-            o.put("workload",ready&&conditionsReady&&wifiOk&&!stopping&&video.isPlaying());o.put("reason",reason);
+            o.put("foreground_verified",resumed&&focused&&!recovering);
+            o.put("focus_epoch",focusEpoch);
+            o.put("focus_recovery_ms",completedRecoveryMs+(recovering?SystemClock.elapsedRealtime()-recoverySince:0L));
+            o.put("workload",ready&&conditionsReady&&wifiOk&&resumed&&focused&&!recovering&&!stopping&&video.isPlaying());o.put("reason",reason);
             o.put("position_ms",video==null?0:video.getCurrentPosition());
             o.put("brightness_system_raw",readBrightness());
             o.put("brightness_mode",readMode());
@@ -212,6 +221,26 @@ public final class BatteryActivity extends Activity {
             stableRateTicks=0;
             if(conditionsReady||SystemClock.elapsedRealtime()-started>10000){stop("media_volume_changed_or_unverified");return;}
         }
+        // A temporary overlay/app can change the active display mode. Wait
+        // for the original test screen, but never count the interval.
+        if(hadPlayback&&(!resumed||!focused))beginRecovery();
+        if(recovering){
+            if(SystemClock.elapsedRealtime()-recoverySince>45000L){stop("focus_recovery_timeout");return;}
+            WifiWorkload.Snapshot w=wifi.snapshot();
+            if(w.failed||(w.bursts>0&&!w.verified())){stop("wifi_stream_failed");return;}
+            if(resumed&&focused&&ready){
+                if(!video.isPlaying())video.start();
+                int pos=video.getCurrentPosition();
+                if(video.isPlaying()&&pos!=recoveryPosition&&refreshVerified()&&w.verified()){
+                    if(++recoveryStableTicks>=2){
+                        completedRecoveryMs+=SystemClock.elapsedRealtime()-recoverySince;
+                        recovering=false;reason="playing";stalled=0;lastPosition=-1;
+                    }
+                }else recoveryStableTicks=0;
+                recoveryPosition=pos;
+            }else recoveryStableTicks=0;
+            if(recovering){writeStatus(i);timer.postDelayed(this,1000);return;}
+        }
         if(!refreshVerified()){
             stableRateTicks=0;
             if(conditionsReady||SystemClock.elapsedRealtime()-started>10000){stop("refresh_60_unverified");return;}
@@ -222,14 +251,15 @@ public final class BatteryActivity extends Activity {
             if(w.failed||(w.bursts>0&&!w.verified())||(w.bursts==0&&SystemClock.elapsedRealtime()-started>25000L)){
                 stop("wifi_stream_failed");return;
             }
-            if(w.verified())reason="playing";
+            if(w.verified()&&resumed&&focused&&video.isPlaying()){reason="playing";hadPlayback=true;}
         }
-        if(ready){
+        if(!hadPlayback&&SystemClock.elapsedRealtime()-started>30000L){stop("playback_not_ready");return;}
+        if(ready&&resumed&&focused){
             int pos=video.getCurrentPosition();
             if(!video.isPlaying()||pos==lastPosition)stalled++;else stalled=0;
             lastPosition=pos;
             if(stalled>=5){stop("playback_stalled");return;}
-        } else if(SystemClock.elapsedRealtime()-started>15000){stop("playback_not_ready");return;}
+        } else if(!ready&&SystemClock.elapsedRealtime()-started>15000){stop("playback_not_ready");return;}
         writeStatus(i);timer.postDelayed(this,1000);
     }};
     private void stop(String why){
@@ -241,6 +271,27 @@ public final class BatteryActivity extends Activity {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         finish();
     }
-    @Override protected void onPause(){super.onPause();if(!stopping)stop("activity_not_foreground");}
+    private void beginRecovery(){
+        if(stopping||recovering||!hadPlayback)return;
+        recovering=true;focusEpoch++;recoverySince=SystemClock.elapsedRealtime();
+        recoveryStableTicks=0;recoveryPosition=-1;reason="recovering_focus";
+    }
+    private void resumeVideoIfVisible(){
+        if(!stopping&&resumed&&focused&&video!=null){
+            getWindow().getDecorView().setSystemUiVisibility(5894);
+            video.start();
+        }
+    }
+    @Override protected void onResume(){super.onResume();resumed=true;resumeVideoIfVisible();}
+    @Override public void onWindowFocusChanged(boolean hasFocus){
+        super.onWindowFocusChanged(hasFocus);focused=hasFocus;
+        if(!hasFocus)beginRecovery();else resumeVideoIfVisible();
+    }
+    @Override protected void onPause(){
+        resumed=false;beginRecovery();super.onPause();
+        // Keep the activity, heartbeat, network worker and original settings.
+        // VideoView recreates its surface on return; do not stop the session.
+        if(!stopping&&hadPlayback&&video!=null&&video.isPlaying())video.pause();
+    }
     @Override protected void onDestroy(){if(wifi!=null)wifi.stop();restoreAudio();restoreRefresh();restoreBrightness();timer.removeCallbacksAndMessages(null);if(receiverRegistered)unregisterReceiver(receiver);if(video!=null)video.stopPlayback();super.onDestroy();}
 }

@@ -97,7 +97,7 @@ pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
 }
 pub fn save_battery(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
-    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,payload) VALUES(?1,?2,'battery',?3,?4)",params![id.key,id.firmware,now(),json(v)?]).map_err(err)?;
+    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,valid,payload) VALUES(?1,?2,'battery',?3,?4,?5)",params![id.key,id.firmware,now(),v["reason"].as_str()==Some("Objetivo alcanzado"),json(v)?]).map_err(err)?;
     tx.commit().map_err(err)
 }
 fn get_profile(conn:&Connection,id:&Identity,complete:bool)->Result<Option<Value>,String>{
@@ -132,7 +132,7 @@ pub fn save_verification(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
 #[derive(Serialize)]
 pub struct RecordSummary{pub id:i64,pub kind:String,pub recorded_at:String,pub current_firmware:bool,pub complete:bool}
 #[derive(Serialize,Default)]
-pub struct History{pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
+pub struct History{pub device_key:Option<String>,pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
 pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     let conn=open(root)?;touch(&conn,id)?;
     let profile=get_profile(&conn,id,false)?;
@@ -143,7 +143,26 @@ pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     let (report,report_at,report_current_firmware)=match recent{Some((v,at,fw))=>(Some(decode(v)?),Some(at),fw==id.firmware&&fw!="unknown"),None=>(None,None,false)};
     let mut stmt=conn.prepare("SELECT id,kind,recorded_at,firmware,valid FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
     let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-    Ok(History{token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
+    Ok(History{device_key:Some(id.key.clone()),token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
+}
+#[derive(Serialize)]
+pub struct SavedDevice{pub key:String,pub manufacturer:String,pub model:String,pub last_seen:String,pub records:Vec<RecordSummary>}
+pub fn saved_devices(root:&Path)->Result<Vec<SavedDevice>,String>{
+    let conn=open(root)?;
+    let mut devices=conn.prepare("SELECT id,manufacturer,model,last_seen FROM devices WHERE EXISTS(SELECT 1 FROM records WHERE device_id=devices.id) ORDER BY last_seen DESC").map_err(err)?;
+    let rows=devices.query_map([],|r|Ok(SavedDevice{key:r.get(0)?,manufacturer:r.get(1)?,model:r.get(2)?,last_seen:r.get(3)?,records:Vec::new()})).map_err(err)?;
+    let mut records=conn.prepare("SELECT id,kind,recorded_at,valid FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
+    let mut result=Vec::new();
+    for row in rows{
+        let mut device=row.map_err(err)?;
+        device.records=records.query_map(params![device.key],|r|Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:false,complete:r.get(3)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+        result.push(device);
+    }
+    Ok(result)
+}
+pub fn saved_identity(root:&Path,key:&str)->Result<Identity,String>{
+    let conn=open(root)?;
+    conn.query_row("SELECT id,manufacturer,model FROM devices WHERE id=?1",params![key],|r|Ok(Identity{key:r.get(0)?,manufacturer:r.get(1)?,model:r.get(2)?,firmware:"unknown".into()})).optional().map_err(err)?.ok_or("Terminal no encontrado en la base de datos".into())
 }
 /// Forget all local audit records for exactly this physical device, across
 /// firmware versions. The remote replication API has no deletion operation.
@@ -206,5 +225,8 @@ mod tests{
         let h=history(tmp.path(),&a).unwrap();assert_eq!(h.verification,Some(v));assert_eq!(h.report.unwrap()["privacy"]["score"],33);assert_eq!(h.records.len(),5);
         assert!(history(tmp.path(),&b).unwrap().records.is_empty());assert!(reusable(tmp.path(),&changed).unwrap().is_none());assert!(history(tmp.path(),&changed).unwrap().verification.is_none());
         assert!(read_record(tmp.path(),&b,h.records[0].id).is_err());
+        let saved=saved_devices(tmp.path()).unwrap();assert_eq!(saved.len(),1);assert_eq!(saved[0].key,a.key);assert_eq!(saved[0].records.iter().filter(|r|r.kind=="battery").count(),2);
+        let offline=saved_identity(tmp.path(),&a.key).unwrap();assert_eq!(read_record(tmp.path(),&offline,h.records[0].id).unwrap()["kind"],"battery");
+        assert_eq!(delete_device_history(tmp.path(),&offline).unwrap(),5);assert!(saved_devices(tmp.path()).unwrap().is_empty());
     }
 }

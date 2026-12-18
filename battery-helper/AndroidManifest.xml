@@ -1,4 +1,4 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.windozetrust.batterytest" android:versionCode="5" android:versionName="1.4">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.windozetrust.batterytest" android:versionCode="6" android:versionName="1.5">
     <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/>
     <application android:label="WindozeTrust Battery Test" android:debuggable="true" android:allowBackup="false" android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" android:usesCleartextTraffic="true">
-        <activity android:name=".BatteryActivity" android:exported="true" android:permission="android.permission.DUMP" android:screenOrientation="landscape" android:configChanges="orientation|screenSize"/>
+        <activity android:name=".BatteryActivity" android:launchMode="singleTask" android:exported="true" android:permission="android.permission.DUMP" android:screenOrientation="landscape" android:configChanges="orientation|screenSize"/>
     <activity android:name=".PanelPatternActivity" android:exported="true" android:configChanges="orientation|screenSize"/>
     <activity android:name=".CameraProbeActivity" android:exported="true" android:permission="android.permission.DUMP" android:configChanges="orientation|screenSize"/>
     </application>

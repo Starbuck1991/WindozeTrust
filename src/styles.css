@@ -150,3 +150,5 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .guided-choices label{display:flex;align-items:center;gap:10px;padding:12px;border:1px solid color-mix(in srgb,currentColor 16%,transparent);border-radius:6px;cursor:pointer}
 .guided-choices input[type=radio]{flex-shrink:0;width:auto}
 @media(max-width:850px){.guided-card{padding:16px}.guided-actions button{width:100%}}
+
+.history-sidebar select{display:block;width:100%;margin-top:5px;max-width:100%}.history-records{display:grid;gap:8px;max-height:350px;overflow-y:auto}.history-record{display:grid;gap:4px;padding:8px 0;border-bottom:1px solid var(--border,#344354);overflow-wrap:anywhere}.history-record small{font-size:11px;opacity:.8}.history-sidebar p{overflow-wrap:anywhere}.history-sidebar .battery-warning button{margin-top:5px}
