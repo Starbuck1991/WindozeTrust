@@ -71,6 +71,7 @@ final class WifiWorkload {
                 if(delay>0)Thread.sleep(delay);
                 if(stopped)return;
                 long begin=SystemClock.elapsedRealtime();
+                try{
                 if(begin-next>1000L)throw new IllegalStateException("Wi-Fi cadence missed");
                 Network wifi=wifiNetwork();if(wifi==null)throw new IllegalStateException("Wi-Fi no longer verified");
                 HttpURLConnection c=(HttpURLConnection)wifi.openConnection(endpoint,Proxy.NO_PROXY);
@@ -96,7 +97,14 @@ final class WifiWorkload {
                     Snapshot old=state;
                     state=new Snapshot(old.bytes+received,old.bursts+1,complete,false);
                 }finally{c.disconnect();}
+                }catch(Exception e){
+                    if(stopped)return;
+                    Snapshot old=state;
+                    state=new Snapshot(old.bytes,old.bursts,old.lastComplete,true);
+                }
+                // Retry on a future cadence boundary. Do not send catch-up bursts.
                 next+=PERIOD_MS;
+                while(next<=SystemClock.elapsedRealtime())next+=PERIOD_MS;
             }
         }catch(Exception e){
             if(!stopped){Snapshot old=state;state=new Snapshot(old.bytes,old.bursts,old.lastComplete,true);}

@@ -8,6 +8,7 @@ use sha2::{Sha256,Digest};
 mod battery_wifi;
 #[path="battery_charts.rs"]
 mod battery_charts;
+const ADB_RECOVERY_SECONDS:u64=300;
 const PACKAGE:&str="org.windozetrust.batterytest";
 const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
 const VIDEO_HASH:&str="3e36cae32e27449f75d5af92c4e46e8448270251e0ad9679157d9d751e365505";
@@ -187,17 +188,21 @@ fn safety(s:&Sample,target:u8)->Option<&'static str>{
     if s.health!=Some(2)||s.thermal_status.is_some_and(|t|t>=3){return Some("Estado de batería o térmico no seguro");}
     if s.soc.is_none(){return Some("Porcentaje de batería no disponible");}
     if matches!(s.reason.as_str(),"wifi_setup_failed"|"wifi_stream_failed"){return Some("No se pudo mantener la carga Wi-Fi; comprueba el cortafuegos del PC y la red local");}
+    // Final snapshots precede local restoration, but shell settings may already
+    // be restored by the time ADB returns. Preserve the actual terminal reason.
+    if s.reason=="heartbeat_timeout"{return Some("El vigilante local perdió ambos canales de contacto (ADB y Wi-Fi)");}
+    if s.reason=="time_limit"{return Some("Límite de 24 horas");}
     if s.reason=="refresh_60_unsupported"{return Some("La pantalla no ofrece un modo de 60 Hz a la resolución actual");}
-    if !brightness_ok(s){return Some("Brillo manual al 50 % no aplicado, modificado o no verificable");}
-    if !audio_ok(s){return Some("Volumen multimedia al 0 % no aplicado, modificado o no verificable");}
     if s.reason=="focus_recovery_timeout"{return Some("No se pudo recuperar el foco del reproductor en 45 segundos");}
     if s.reason=="target_reached"{return Some("Objetivo alcanzado");}
+    if !brightness_ok(s){return Some("Brillo manual al 50 % no aplicado, modificado o no verificable");}
+    if !audio_ok(s){return Some("Volumen multimedia al 0 % no aplicado, modificado o no verificable");}
     if s.reason=="recovering_focus"{
-        // Safety interlocks above still apply; Wi-Fi must remain healthy.
-        if !wifi_ok(s){return Some("Transferencias Wi-Fi incompletas durante la recuperación");}
+        // The helper independently enforces bounded focus and Wi-Fi recovery.
         return None;
     }
     if !refresh_ok(s){return Some("Frecuencia de 60 Hz no aplicada, modificada o no verificable");}
+    if s.reason=="recovering_wifi"{return None;}
     if !wifi_ok(s){return Some("Transferencias Wi-Fi incompletas, no verificadas o interrumpidas; comprueba el cortafuegos del PC y la red local");}
     if s.reason=="target_reached"||s.soc.is_some_and(|n|n<=target as f64){return Some("Objetivo alcanzado");}
     if !s.workload||s.foreground_verified!=Some(true){return Some("Reproducción interrumpida");}
@@ -218,7 +223,7 @@ pub struct Metrics{
     total_charge_mah:Option<f64>,total_energy_wh:Option<f64>,total_current_coverage:f64,total_energy_coverage:f64,verified_work_s:f64,
     integration_method:String,current_readings:Option<u64>,current_changes:Option<u64>,
     analyzed_soc_points:u32,rejected_blocks:u32,soc_anomalies:u32,blocks:Vec<DischargeBlock>,capacity_range_min_mah:Option<f64>,capacity_range_max_mah:Option<f64>,capacity_boundary_uncertainty_mah:Option<f64>,capacity_energy_equivalent_wh:Option<f64>,estimate_basis:String,counter_explanation:String,
-    counter_valid:bool,energy_counter_valid:bool,counter_soc_derived:bool,focus_interruptions:u64,focus_recovery_s:f64,excluded_s:f64,discrepancy_pct:Option<f64>,quality:String,
+    counter_valid:bool,energy_counter_valid:bool,counter_soc_derived:bool,focus_interruptions:u64,focus_recovery_s:f64,adb_interruptions:u64,adb_recovered:u64,adb_gap_s:f64,adb_last_error:Option<String>,excluded_s:f64,discrepancy_pct:Option<f64>,quality:String,
 }
 // A fuel gauge may expose charge_counter synthesized from integer SOC and
 // full/design capacity. Detect an exact proportional staircase, rather than
@@ -351,6 +356,16 @@ fn metrics(samples:&[Sample],target:u8)->Metrics{
     m.current_changes=first.local_changes.zip(last_valid.local_changes).and_then(|(x,y)|y.checked_sub(x));
     m.focus_interruptions=samples.iter().filter_map(|s|s.focus_epoch).max().unwrap_or(0);
     m.focus_recovery_s=samples.iter().filter_map(|s|s.focus_recovery_ms).max().unwrap_or(0) as f64/1000.0;
+    let mut in_gap=false;
+    for (i,s) in samples.iter().enumerate(){
+        if !s.connected{
+            if !in_gap{m.adb_interruptions+=1;in_gap=true;}
+            m.adb_last_error=Some(s.reason.clone());
+        }else if in_gap{m.adb_recovered+=1;in_gap=false;}
+        if i>0&&(!s.connected||!samples[i-1].connected){
+            m.adb_gap_s+=(s.elapsed_s-samples[i-1].elapsed_s).max(0.0);
+        }
+    }
     m.verified_work_s=ws;m.excluded_s=(coverage_duration-ws).max(0.0);
     if let Some((a,b))=first.wifi_bytes.zip(last_valid.wifi_bytes){
         m.wifi_received_bytes=b.checked_sub(a);
@@ -533,7 +548,7 @@ impl Connection<'_>{
                 let result=call(self.path,&["-s",s,"uninstall",PACKAGE],25,None);
                 if result.is_ok_and(|v|v.contains("Success")){out.push("Reproductor temporal eliminado.".into());}
                 else{out.push("No se pudo verificar la eliminación del reproductor; desinstala WindozeTrust Battery Test manualmente.".into());if revoke.is_err(){out.push("No se pudo confirmar la revocación del acceso a modificar ajustes del sistema.".into());}}
-            }else{out.push("No se pudo restaurar por ADB. El vigilante local detiene el vídeo en 25 s; desinstala WindozeTrust Battery Test manualmente.".into());}
+            }else{out.push("No se pudo restaurar por ADB. El servidor de carga ya está cerrado; el vigilante local detiene el vídeo al perder contacto; desinstala WindozeTrust Battery Test manualmente.".into());}
         }
         // Do this only after restoring settings and removing the helper, but
         // while the per-session identity witness and ADB transport still exist.
@@ -668,7 +683,7 @@ fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>,previous:&[Value])->Val
                 let mut distinct=std::collections::BTreeSet::new();
                 let hash=format!("{:x}",Sha256::digest(APK));
                 for prior in previous{
-                    if !prior["methodology"].as_str().is_some_and(|s|s.starts_with("WT-BATTERY-1.7;"))||prior["workload_hash"].as_str()!=Some(VIDEO_HASH)||prior["helper_hash"].as_str()!=Some(hash.as_str())||prior["commercial_mah"].as_f64()!=Some(r){continue;}
+                    if !prior["methodology"].as_str().is_some_and(|s|s.starts_with("WT-BATTERY-1.8;"))||prior["workload_hash"].as_str()!=Some(VIDEO_HASH)||prior["helper_hash"].as_str()!=Some(hash.as_str())||prior["commercial_mah"].as_f64()!=Some(r){continue;}
                     let old=&prior["metrics"];
                     if !matches!(old["quality"].as_str(),Some("alta (telemetría)"|"muy alta (telemetría)")){continue;}
                     let Some((a,z))=old["capacity_current_mah"].as_f64().zip(m.capacity_current_mah)else{continue;};
@@ -764,15 +779,15 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
         // Private AOSP settings are configured by shell, not assumed to be writable by apps.
         write_refresh_limits(path,&c.endpoint,&RefreshLimits{min:Some("60.0".into()),peak:Some("60.0".into())},Some(cancel))?;
         shell(path,&c.endpoint,&format!("am start -n {PACKAGE}/.BatteryActivity --es token {token} --ei target {target} --ei original_brightness {} --ei original_brightness_mode {} --es original_min_rate {} --es original_peak_rate {} --ei original_media_volume {volume} --es wifi_host {} --ei wifi_port {} --es wifi_phone {ip}",previous.brightness,previous.mode,refresh.min.as_deref().unwrap_or("null"),refresh.peak.as_deref().unwrap_or("null"),wifi_server.address.ip(),wifi_server.address.port()),10,Some(cancel))?;
-        let started=Instant::now();let mut last_good_device=None;let mut bad_since=None::<Instant>;let mut last_focus_attempt=None::<Instant>;
+        let started=Instant::now();let mut last_good_device=None;let mut bad_since=None::<Instant>;let mut consecutive_failures=0u32;let mut last_focus_attempt=None::<Instant>;
         loop{
             if cancel.load(Ordering::Relaxed){return Ok("Cancelación solicitada por el usuario".into());}
             if started.elapsed()>Duration::from_secs(24*3600){return Ok("Límite de 24 horas".into());}
             let next=started.elapsed().as_secs_f64();
             let sample=checked_sample(&c,&token,next,cancel).map(|mut s|{s.wifi_host_bytes=Some(wifi_server.sent());s});
             match sample{
-                Ok(s) if s.device_elapsed_ms.is_some()&&s.device_elapsed_ms!=last_good_device=>{
-                    last_good_device=s.device_elapsed_ms;bad_since=None;
+                Ok(s) if s.device_elapsed_ms.is_some_and(|t|last_good_device.is_none_or(|last|t>last))=>{
+                    last_good_device=s.device_elapsed_ms;bad_since=None;consecutive_failures=0;
                     // During player startup never count the initializing samples.
                     if samples.is_empty()&&!s.workload&&s.reason=="initializing"&&started.elapsed()<Duration::from_secs(30){wait_cancel(cancel,Duration::from_secs(1));continue;}
                     if samples.is_empty()&&s.reason=="recovering_focus"&&safety(&s,target).is_none(){
@@ -790,7 +805,8 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
                     csv_sample(&mut writer,&s)?;samples.push(s.clone());
                     let m=metrics(&samples,target);
                     let recovering=s.reason=="recovering_focus"&&reason.is_none();
-                    emit(Progress{phase:if recovering{"recovering_focus"}else{"running"}.into(),detail:if recovering{"Recuperando el reproductor; intervalo excluido de la medición"}else{"Prueba en curso"}.into(),latest:Some(s),metrics:Some(m)});
+                    let wifi_recovering=s.reason=="recovering_wifi"&&reason.is_none();
+                    emit(Progress{phase:if recovering{"recovering_focus"}else if wifi_recovering{"reconnecting"}else{"running"}.into(),detail:if recovering{"Recuperando el reproductor; intervalo excluido de la medición"}else if wifi_recovering{"Recuperando la carga Wi-Fi; intervalo excluido de la medición"}else{"Prueba en curso"}.into(),latest:Some(s),metrics:Some(m)});
                     if let Some(reason)=reason{return Ok(reason.into());}
                     // checked_sample has already proved identity using the witness.
                     // Bring the same activity to the front, not a new experiment.
@@ -799,16 +815,45 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
                         request_focus(&c,&token,cancel);
                     }
                 },
-                _=>{
-                    if samples.is_empty(){if started.elapsed()<Duration::from_secs(30){wait_cancel(cancel,Duration::from_secs(1));continue;}return Err("No se obtuvo una muestra inicial válida de la carga de trabajo.".into());}
+                invalid=>{
+                    if cancel.load(Ordering::Relaxed){return Ok("Cancelación solicitada por el usuario".into());}
+                    let detail=match invalid{
+                        Ok(s)=>format!("Instantánea no actualizada (recibida {:?}, última válida {:?})",s.device_elapsed_ms,last_good_device),
+                        Err(e)=>e.chars().take(400).collect::<String>(),
+                    };
+                    if samples.is_empty(){
+                        if started.elapsed()<Duration::from_secs(30){wait_cancel(cancel,Duration::from_secs(1));continue;}
+                        return Err(format!("No se obtuvo una muestra inicial válida de la carga de trabajo: {detail}"));
+                    }
                     let at=*bad_since.get_or_insert_with(Instant::now);
-                    let s=Sample{utc:chrono::Utc::now().to_rfc3339(),elapsed_s:next,reason:"ADB sin datos o instantánea repetida".into(),..Sample::default()};
+                    consecutive_failures=consecutive_failures.saturating_add(1);
+                    let recovery=at.elapsed().as_secs();
+                    let s=Sample{utc:chrono::Utc::now().to_rfc3339(),elapsed_s:next,reason:detail.clone(),wifi_host_bytes:Some(wifi_server.sent()),..Sample::default()};
                     csv_sample(&mut writer,&s)?;samples.push(s.clone());
-                    emit(Progress{phase:"reconnecting".into(),detail:"ADB interrumpido; no se integran muestras ausentes".into(),latest:Some(s),metrics:Some(metrics(&samples,target))});
-                    if at.elapsed()>=Duration::from_secs(20){return Ok("Pérdida prolongada de ADB; vigilante local detiene el vídeo".into());}
+                    emit(Progress{phase:"reconnecting".into(),detail:format!("Recuperando telemetría ADB ({recovery}/{ADB_RECOVERY_SECONDS} s). Intervalo sin datos excluido. {detail}"),latest:Some(s),metrics:Some(metrics(&samples,target))});
+                    if recovery>=ADB_RECOVERY_SECONDS{ return Ok(format!("Telemetría ADB no recuperada en {ADB_RECOVERY_SECONDS} s; se cierra la carga Wi-Fi. Último error: {detail}")); }
+                    // Reset only the session's transport periodically, not the global ADB server.
+                    // A valid Wi-Fi segment independently keeps the local safety watchdog alive.
+                    if consecutive_failures%3==0{
+                        let _=call(path,&["disconnect",&c.endpoint],4,Some(cancel));
+                    }
                     let _=call(path,&["connect",&c.endpoint],5,Some(cancel));
-                    // No further commands if IP points to another device.
-                    if let Ok(v)=shell(path,&c.endpoint,&format!("cat /data/local/tmp/{}",c.marker),4,Some(cancel)){if v.trim()!=c.marker{return Ok("El destino inalámbrico ya no se identifica inequívocamente".into());}}
+                    // A TLS listener may reopen on another port. Switch only after
+                    // the private session witness proves that it is the same phone.
+                    if !c.legacy&&consecutive_failures%3==0&&!cancel.load(Ordering::Relaxed){
+                        if let Some(port)=mdns_port(path,&ip){
+                            let candidate=format!("{ip}:{port}");
+                            if candidate!=c.endpoint{
+                                let _=call(path,&["connect",&candidate],5,Some(cancel));
+                                if shell(path,&candidate,&format!("cat /data/local/tmp/{}",c.marker),4,Some(cancel)).is_ok_and(|v|v.trim()==c.marker){
+                                    let _=call(path,&["disconnect",&c.endpoint],4,Some(cancel));
+                                    c.endpoint=candidate;
+                                }
+                            }
+                        }
+                    }
+                    // checked_sample verifies the session witness before every shell
+                    // command that can contact the helper; never act on an unverified phone.
                 }
             }
             let remaining=5.0-(started.elapsed().as_secs_f64()-next);
@@ -827,7 +872,7 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
     let chart_samples=chart_samples(&samples);
     let chart_data=battery_charts::ChartData::from_samples(&chart_samples,samples.len());
     let charts=battery_charts::render(&folder,&chart_data);
-    let report=Report{methodology:"WT-BATTERY-1.7; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; simulación Wi-Fi: 5 MB cada 10 s (4 Mbps nominal), recibidos por la interfaz Wi-Fi y contrastados con el servidor LAN; aplicación auxiliar 1.6; recuperación de foco hasta 45 s con exclusión de los intervalos afectados; integración local ~1 s y exportación ~5 s; capacidad por tramos completos de 10 puntos SOC; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
+    let report=Report{methodology:"WT-BATTERY-1.8; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; simulación Wi-Fi: 5 MB cada 10 s (4 Mbps nominal), recibidos por la interfaz Wi-Fi y contrastados con el servidor LAN; aplicación auxiliar 1.7 con vigilante de doble contacto ADB/Wi-Fi; recuperación ADB hasta 300 s y Wi-Fi hasta 60 s desde el último segmento completo, intervalos sin telemetría o carga verificada excluidos; recuperación de foco hasta 45 s con exclusión de los intervalos afectados; integración local ~1 s y exportación ~5 s; capacidad por tramos completos de 10 puntos SOC; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:m.initial_soc,recommended_start,end_target:target,
         connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,sample_count:samples.len(),first_sample:samples.first().cloned(),last_sample:samples.last().cloned(),samples:chart_samples,chart_data,chart_files:charts.files,chart_export_errors:charts.errors,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
         limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos, fuentes cambiantes o patrones proporcionales al SOC entero se rechazan como estimación independiente.".into(),"Se separa la integración total durante descarga de la integración de carga de trabajo verificada. Se rechazan tramos con saltos o huecos de corriente. La capacidad utiliza la mediana de tramos completos de 10 puntos entre 95 y 10 %. La autonomía extrapolada exige al menos dos tramos de trabajo íntegros, cobertura de trabajo del 95 % y cadencia Wi-Fi verificada. El rango de tramos y la incertidumbre temporal no incluyen errores de calibración del controlador.".into(),"El vídeo se decodifica desde el archivo local y se simulan las descargas del búfer por separado (5 MB cada 10 s); no es un servicio de streaming real. No se contabiliza el tráfico ADB, cabeceras ni retransmisiones en los bytes de carga útil. La intensidad de radio depende de la cobertura Wi-Fi y del punto de acceso.".into()]};
@@ -878,6 +923,24 @@ mod tests{
         let v=json!({"token":"abc","current_ua":1000000});assert_eq!(parse_sample(&v,"abc",0.0).unwrap().current_ma,Some(-1000.0));}
     #[test]fn gaps_and_recalibration(){let mut a=s(0.0,100.0,1000.0,5000000.0);let b=s(5.0,99.0,1000.0,4900000.0);let c=s(60.0,80.0,1000.0,4000000.0);let m=metrics(&[a.clone(),b,c],20);assert!(m.capacity_current_mah.is_none()&&!m.counter_valid);
         a.temperature_c=Some(45.0);assert!(safety(&a,20).unwrap().contains("Temperatura"));a.temperature_c=Some(30.0);a.plugged=Some(true);assert!(safety(&a,20).unwrap().contains("Alimentación"));}
+    #[test]fn adb_recovery_preserves_gaps_and_stop_reason(){
+        let a=s(0.0,80.0,1000.0,4_000_000.0);
+        let b=Sample{elapsed_s:5.0,reason:"ADB timeout".into(),..Sample::default()};
+        let c=s(20.0,80.0,1000.0,3_995_000.0);
+        let m=metrics(&[a,b,c.clone()],60);
+        assert_eq!(m.adb_interruptions,1);assert_eq!(m.adb_recovered,1);
+        assert_eq!(m.adb_gap_s,20.0);assert_eq!(m.workload_coverage,0.0);
+        let mut f=c;f.workload=false;f.reason="heartbeat_timeout".into();f.refresh_min_hz=None;
+        assert!(safety(&f,60).unwrap().contains("ambos canales"));
+        f.reason="target_reached".into();f.soc=Some(60.0);assert_eq!(safety(&f,60),Some("Objetivo alcanzado"));
+    }
+    #[test]fn wifi_recovery_excludes_unverified_work(){
+        let a=s(0.0,80.0,1000.0,4_000_000.0);
+        let mut b=s(5.0,80.0,1000.0,3_998_000.0);
+        b.reason="recovering_wifi".into();b.wifi_verified=Some(false);b.workload=false;
+        assert_eq!(safety(&b,60),None);assert_eq!(metrics(&[a,b.clone()],60).workload_coverage,0.0);
+        b.reason="wifi_stream_failed".into();assert!(safety(&b,60).unwrap().contains("Wi-Fi"));
+    }
     #[test]fn screen_sleep_verification(){
         assert_eq!(screen_sleep_status("mWakefulness=Asleep\nDisplay Power: state=OFF"),ScreenSleep::Off);
         assert_eq!(screen_sleep_status("Display Power: state=DOZE"),ScreenSleep::Dozing);

@@ -199,7 +199,7 @@ public final class BatteryActivity extends Activity {
             o.put("foreground_verified",resumed&&focused&&!recovering);
             o.put("focus_epoch",focusEpoch);
             o.put("focus_recovery_ms",completedRecoveryMs+(recovering?SystemClock.elapsedRealtime()-recoverySince:0L));
-            o.put("workload",ready&&conditionsReady&&wifiOk&&resumed&&focused&&!recovering&&!stopping&&video.isPlaying());o.put("reason",reason);
+            o.put("workload",ready&&conditionsReady&&wifiOk&&resumed&&focused&&!recovering&&!stopping&&video.isPlaying());o.put("reason",!stopping&&hadPlayback&&!recovering&&!wifiOk?"recovering_wifi":reason);
             o.put("position_ms",video==null?0:video.getCurrentPosition());
             o.put("brightness_system_raw",readBrightness());
             o.put("brightness_mode",readMode());
@@ -247,7 +247,11 @@ public final class BatteryActivity extends Activity {
         if(level<0||scale<=0){stop("soc_unknown");return;}
         if(100.0*level/scale<=target){stop("target_reached");return;}
         if(Build.VERSION.SDK_INT>=29 && ((PowerManager)getSystemService(POWER_SERVICE)).getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE){stop("thermal_status");return;}
-        if(SystemClock.elapsedRealtime()-heartbeat>25000){stop("heartbeat_timeout");return;}
+        // A complete session-specific LAN segment proves the desktop workload
+        // server is alive even if its independent ADB transport is unavailable.
+        WifiWorkload.Snapshot contact=wifi==null?null:wifi.snapshot();
+        long lastContact=contact!=null?Math.max(heartbeat,contact.lastComplete):heartbeat;
+        if(SystemClock.elapsedRealtime()-lastContact>(hadPlayback?75000L:25000L)){stop("heartbeat_timeout");return;}
         if(SystemClock.elapsedRealtime()-started>24*3600000L){stop("time_limit");return;}
         if(!brightnessVerified()){stop("brightness_changed_or_unverified");return;}
         if(mediaVolume()!=0){
@@ -260,7 +264,7 @@ public final class BatteryActivity extends Activity {
         if(recovering){
             if(SystemClock.elapsedRealtime()-recoverySince>45000L){stop("focus_recovery_timeout");return;}
             WifiWorkload.Snapshot w=wifi.snapshot();
-            if(w.failed||(w.bursts>0&&!w.verified())){stop("wifi_stream_failed");return;}
+            if(w.bursts==0||w.ageMs()>60000L){stop("wifi_stream_failed");return;}
             if(resumed&&focused&&ready){
                 if(!video.isPlaying())video.start();
                 int pos=video.getCurrentPosition();
@@ -281,10 +285,12 @@ public final class BatteryActivity extends Activity {
         if(ready&&conditionsReady){
             if(!wifiStarted){wifiStarted=true;wifi.start();}
             WifiWorkload.Snapshot w=wifi.snapshot();
-            if(w.failed||(w.bursts>0&&!w.verified())||(w.bursts==0&&SystemClock.elapsedRealtime()-started>25000L)){
+            if((!hadPlayback&&w.bursts==0&&SystemClock.elapsedRealtime()-started>25000L)||
+                    (w.bursts>0&&w.ageMs()>60000L)){
                 stop("wifi_stream_failed");return;
             }
             if(w.verified()&&resumed&&focused&&video.isPlaying()){reason="playing";hadPlayback=true;}
+            else if(hadPlayback&&!w.verified()){reason="recovering_wifi";}
         }
         if(!hadPlayback&&SystemClock.elapsedRealtime()-started>30000L){stop("playback_not_ready");return;}
         if(ready&&resumed&&focused){
