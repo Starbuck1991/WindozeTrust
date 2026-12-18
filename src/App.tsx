@@ -341,7 +341,7 @@ export default function App() {
   return <div className="shell">
     <AuditBlocked blocker={blocker} onClose={()=>setBlocker(null)} onRetry={()=>void scan()} onContinue={()=>void scan(true)}/>
     <PhoneAuthorization action={phoneAction} cancelling={cancelling} onCancel={()=>{if(phoneAction==="usb")setPhoneAction(null);else void cancelAudit();}}/>
-    <header><div className="brand"><ShieldCheck size={30}/><div><h1>WindozeTrust</h1><p>ANDROID SECURITY & PRIVACY · 0.1.0</p></div></div><button type="button" className="settings-trigger" aria-label="Configuración" aria-haspopup="dialog" title={updating?"Configuración · Actualizando":"Configuración"} disabled={!!shutdown} onClick={()=>{const dialog=settingsDialog.current;if(dialog&&!dialog.open)dialog.showModal();}}><Settings size={22} aria-hidden="true"/></button></header>
+    <header><div className="brand"><ShieldCheck size={30}/><h1>WindozeTrust</h1></div><button type="button" className="settings-trigger" aria-label="Configuración" aria-haspopup="dialog" title={updating?"Configuración · Actualizando":"Configuración"} disabled={!!shutdown} onClick={()=>{const dialog=settingsDialog.current;if(dialog&&!dialog.open)dialog.showModal();}}><Settings size={22} aria-hidden="true"/></button></header>
     <dialog ref={settingsDialog} className="settings-dialog" aria-labelledby="settings-title">
       <div className="settings-dialog-heading"><h2 id="settings-title"><Settings size={19} aria-hidden="true"/> Configuración</h2><button type="button" onClick={()=>settingsDialog.current?.close()}>Cerrar</button></div>
       <div className="settings-dialog-body">
