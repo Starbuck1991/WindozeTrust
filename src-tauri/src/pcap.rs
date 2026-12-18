@@ -56,6 +56,36 @@ fn control(path:&str,serial:&str,user:&str,args:&[&str])->Result<(),String>{
     if out.contains("Error:")||!out.contains("Starting:"){return Err("Android no inició la actividad de control de PCAPdroid.".into());}
     Ok(())
 }
+// Only operates on the session started by capture(), after its preflight
+// excluded an existing VPN/capture. Never clears app data or other PCAPs.
+fn cleanup_remote(path:&str,serial:&str,user:&str,remote:&str,stopped:bool,progress:&dyn Fn(String))->Result<(),String>{
+    progress("Red: eliminando captura temporal".into());
+    let mut warnings=Vec::new();
+    if !stopped{
+        // A start command can time out while the authorization UI is still
+        // open. Force-stop the capture app for this user on abnormal exit,
+        // preventing a late start or a still-running writer. Only invoked
+        // after we attempted to start our own capture, never during preflight.
+        let forced=shell(path,serial,&["am","force-stop","--user",user,PKG]);
+        if forced.is_err()||!matches!(active(path,serial),Ok(false)){warnings.push("No se pudo confirmar la detención de PCAPdroid.".to_owned());}
+    }
+    let mut removed=false;
+    for _ in 0..2{
+        if shell(path,serial,&["rm","-f",remote]).is_ok()&&shell(path,serial,&["test","!","-e",remote]).is_ok(){removed=true;break;}
+        thread::sleep(Duration::from_millis(300));
+    }
+    if !removed{warnings.push(format!("No se pudo verificar la eliminación de la captura temporal del teléfono: {remote}"));}
+    if warnings.is_empty(){Ok(())}else{Err(warnings.join(" "))}
+}
+fn with_cleanup(run:impl FnOnce()->Result<Capture,String>,cleanup:impl FnOnce()->Result<(),String>)->Result<Capture,String>{
+    let result=run();
+    let result_cleanup=cleanup();
+    match (result,result_cleanup){
+        (Ok(mut capture),Err(warning))=>{capture.cleanup_warning=Some(warning);Ok(capture)},
+        (Err(error),Err(warning))=>Err(format!("{error} {warning}")),
+        (result,Ok(()))=>result,
+    }
+}
 pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String),cancel:&std::sync::atomic::AtomicBool,phone:&dyn Fn(Option<PhoneAction>))->Result<Capture,String>{
     use std::sync::atomic::Ordering;
     if user.parse::<u32>().is_err(){return Err("Usuario Android desconocido.".into());}
@@ -92,6 +122,11 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     // Re-check immediately before starting. Never stop a pre-existing VPN.
     if active(path,serial)?||vpn_active(&shell(path,serial,&["dumpsys","connectivity"])?){return Err("Ha aparecido una VPN o captura activa.".into());}
     if cancel.load(Ordering::Relaxed){return Err("Captura cancelada antes de iniciar la VPN.".into());}
+    // The guard is armed immediately before the start request; every return
+    // from the capture closure runs the same cleanup (including failed start).
+    let stopped=std::cell::Cell::new(false);
+    let cleaned=std::cell::Cell::new(false);
+    with_cleanup(||{
     let start_prompt=PhonePrompt::new(phone,PhoneAction::CaptureStart);
     progress("Red: iniciando captura y VPN".into());
     control(path,serial,user,&["--es","action","start","--es","pcap_dump_mode","pcap_file","--es","pcap_name",&name,
@@ -102,9 +137,10 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     loop{
         if active(path,serial)?&&remote_size(path,serial,&remote).is_some(){break;}
         if start_wait.elapsed()>=Duration::from_secs(90){
-            return Err("No se confirmó el inicio de la captura en 90 s. Cancela el diálogo pendiente o detén PCAPdroid en el teléfono si llegó a iniciarse.".into());
+            return Err("No se confirmó el inicio de la captura en 90 s.".into());
         }
-        if cancel.load(Ordering::Relaxed){progress("Red: cancela la autorización pendiente en Android; si se inició la VPN se detendrá antes de salir.".into());}else{progress(format!("Red: esperando autorización en Android ({} s)",start_wait.elapsed().as_secs()));}
+        if cancel.load(Ordering::Relaxed){return Err("Captura cancelada durante la autorización.".into());}
+        progress(format!("Red: esperando autorización en Android ({} s)",start_wait.elapsed().as_secs()));
         thread::sleep(Duration::from_secs(2));
     }
     drop(start_prompt);
@@ -122,12 +158,14 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
         control(path,serial,user,&["--es","action","stop"])?;
         let wait=Instant::now();
         while active(path,serial)?{
-            if wait.elapsed()>=Duration::from_secs(90){return Err("No se confirmó la detención. Detén PCAPdroid en el teléfono; no se analizará una captura activa.".into());}
+            if cancel.load(Ordering::Relaxed){return Err("Captura cancelada durante la detención.".into());}
+            if wait.elapsed()>=Duration::from_secs(90){return Err("No se confirmó la detención normal; no se analizará una captura activa.".into());}
             progress(format!("Red: esperando detener captura ({} s)",wait.elapsed().as_secs()));
             thread::sleep(Duration::from_secs(2));
         }
     }
-    if cancel.load(Ordering::Relaxed){let _=shell(path,serial,&["rm","-f",&remote]);return Err("Captura interrumpida tras detener PCAPdroid.".into());}
+    stopped.set(true);
+    if cancel.load(Ordering::Relaxed){return Err("Captura interrumpida tras detener PCAPdroid.".into());}
     let size=remote_size(path,serial,&remote).ok_or("Archivo PCAP no accesible por ADB.")?;
     capped|=size>=16*1024*1024-65536;
     if size<24||size>LIMIT{return Err("Tamaño PCAP fuera de límites.".into());}
@@ -135,16 +173,32 @@ pub fn capture(path:&str,serial:&str,user:&str,root:&str,progress:&dyn Fn(String
     let dump=tmp.path().join("capture.pcap");
     let (code,_,err)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"pull",&remote,local(&dump)?],Duration::from_secs(60))?;
     if code!=0||fs::metadata(&dump).map(|m|m.len()).unwrap_or(0)!=size{return Err(format!("No se recuperó la captura completa: {err}"));}
-    let cleanup_warning=if shell(path,serial,&["rm","-f",&remote]).is_err(){Some(format!("No se pudo eliminar la captura temporal del teléfono: {remote}"))}else{None};
+    // Free the phone-side file as soon as the complete local copy exists;
+    // retry in the final cleanup if the immediate removal was unconfirmed.
+    if cleanup_remote(path,serial,user,&remote,true,progress).is_ok(){cleaned.set(true);}
     let out=tmp.path().join("flows.json");
     python(&exe,&["-I",local(&script)?,"--parse",local(&dump)?,local(&map_file)?,local(&out)?],90)?;
     if fs::metadata(&out).map_err(|e|e.to_string())?.len()>32*1024*1024{return Err("Metadatos demasiado grandes.".into());}
     let mut result:Capture=serde_json::from_slice(&fs::read(out).map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
-    result.seconds=seconds;result.installed=installed;result.capped=capped;result.cleanup_warning=cleanup_warning;
+    result.seconds=seconds;result.installed=installed;result.capped=capped;
     Ok(result)
+    },||if cleaned.get(){Ok(())}else{cleanup_remote(path,serial,user,&remote,stopped.get(),progress)})
 }
 #[cfg(test)]
 mod tests{
+    fn empty_capture()->super::Capture{super::Capture{packets:0,skipped:0,flows:vec![],seconds:0,installed:false,capped:false,cleanup_warning:None}}
+    #[test]fn cleanup_on_every_result(){
+        use std::cell::Cell;
+        for fail in [false,true]{
+            let called=Cell::new(false);
+            let result=super::with_cleanup(||if fail{Err("pull failed".into())}else{Ok(empty_capture())},||{called.set(true);Ok(())});
+            assert!(called.get());assert_eq!(result.is_err(),fail);
+        }
+        let result=super::with_cleanup(||Err("start failed".into()),||Err("cleanup failed".into()));
+        assert!(matches!(result,Err(e) if e.contains("start failed")&&e.contains("cleanup failed")));
+        let result=super::with_cleanup(||Ok(empty_capture()),||Err("cleanup failed".into())).unwrap();
+        assert_eq!(result.cleanup_warning.as_deref(),Some("cleanup failed"));
+    }
     #[test]fn shared_uid_unattributed(){let map=super::uid_map("package:com.a uid:1001\npackage:com.b uid:1001\npackage:com.c uid:1002");assert!(!map.contains_key("1001"));assert_eq!(map.get("1002").map(String::as_str),Some("com.c"));}
     #[test]fn vpn_detection(){assert!(super::vpn_active("NetworkAgentInfo{ network{100} Transports: VPN Capabilities: INTERNET }"));assert!(!super::vpn_active("NetworkRequest [ Transports: VPN ]"));}
 }
