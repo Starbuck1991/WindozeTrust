@@ -139,3 +139,7 @@ Las pruebas de Rust cubren IDs/revisiones persistentes, separación de destinos,
 ## Contrato de máquina
 
 El archivo [sync-openapi.yaml](sync-openapi.yaml) describe el protocolo para implementar el servidor independientemente del cliente.
+
+### Battery chart series (optional)
+
+Battery payloads may include `chart_data` with `schema: 1`, `columns: ["elapsed_s", "soc_pct", "current_ma", "power_w", "temperature_c"]`, `sample_count` (original telemetry host samples), and `points` (up to 400 ordered arrays matching columns). `elapsed_s` is relative to the first sample; missing values are JSON null. Plot each measurement against time, splitting lines at missing values; retain gaps rather than treating null as zero. The sequence is a compact visualization sample containing bucket extrema and missing markers, not full raw telemetry or an input for recalculating the capacity/energy estimates. `chart_files` and `chart_export_errors` refer to desktop-local PNG generation; PNG content and raw CSV are not transferred. The server can display graphs from this optional data without a filesystem path or new endpoint. Payloads before this addition may lack it.

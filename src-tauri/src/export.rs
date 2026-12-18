@@ -63,6 +63,9 @@ pub fn run(dir:&Path,category:&str,terminal:&str,json:&str)->Result<ExportResult
     if !value.is_object(){return Err("Informe JSON inválido".into());}
     let mut out=ExportResult{path:None,copied:false,errors:vec![]};
     match save(dir,category,terminal,json){Ok(p)=>out.path=Some(p),Err(e)=>out.errors.push(format!("No se pudo guardar: {e}"))}
+    // Reconstruct the individual PNGs and grid in a new battery export from
+    // the compact recorded series. Old reports without chart data are unchanged.
+    if category=="Bateria"{if let Some(path)=out.path.as_ref().and_then(|p|Path::new(p).parent()){out.errors.extend(crate::battery_test::regenerate_charts(path,&value));}}
     // Use the native clipboard, not WebView permissions or a blob download.
     let mut last=String::new();
     for _ in 0..5{

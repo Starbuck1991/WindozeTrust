@@ -6,6 +6,8 @@ use std::{fs,io::Write,net::Ipv4Addr,path::{Path,PathBuf},sync::atomic::{AtomicB
 use sha2::{Sha256,Digest};
 #[path="battery_wifi.rs"]
 mod battery_wifi;
+#[path="battery_charts.rs"]
+mod battery_charts;
 const PACKAGE:&str="org.windozetrust.batterytest";
 const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/battery-helper.apk"));
 const VIDEO_HASH:&str="3e36cae32e27449f75d5af92c4e46e8448270251e0ad9679157d9d751e365505";
@@ -408,14 +410,14 @@ fn emit_phase(emit:&dyn Fn(Progress),phase:&str,detail:&str){emit(Progress{phase
 pub struct Report{
     methodology:String,workload_hash:String,helper_hash:String,device:Probe,mode:String,start_target:Option<f64>,recommended_start:u8,end_target:u8,
     connection_mode:String,commercial_mah:Option<f64>,metrics:Metrics,comparisons:Value,reason:String,restoration:Vec<String>,
-    samples:Vec<Sample>,sample_count:usize,first_sample:Option<Sample>,last_sample:Option<Sample>,csv_path:String,json_path:String,limitations:Vec<String>,
+    samples:Vec<Sample>,sample_count:usize,first_sample:Option<Sample>,last_sample:Option<Sample>,csv_path:String,json_path:String,chart_data:battery_charts::ChartData,chart_files:Vec<String>,chart_export_errors:Vec<String>,limitations:Vec<String>,
 }
 impl Report {
     pub fn summary_json(&self)->Result<Value,String>{
     let mut summary=serde_json::to_value(self).map_err(|e|e.to_string())?;
     if let Some(obj)=summary.as_object_mut(){
         obj.remove("samples"); // CSV is the single source of full telemetry.
-        obj.insert("telemetry_format".into(),json!("CSV completo, una fila por muestra; JSON resumido con primera y última muestra"));
+        obj.insert("telemetry_format".into(),json!("CSV completo, una fila por muestra; JSON resumido con primera y última muestra y serie compacta de gráficos"));
     }
         Ok(summary)
     }
@@ -589,7 +591,27 @@ fn checked_sample(c:&Connection,token:&str,elapsed:f64,cancel:&AtomicBool)->Resu
 // chart to 400 representative points; retain the final status, including failures.
 fn chart_samples(samples:&[Sample])->Vec<Sample>{
     if samples.len()<=400{return samples.to_vec();}
-    (0..400).map(|i|samples[i*(samples.len()-1)/399].clone()).collect()
+    // Keep extrema and a missing-data marker for each measurement in every
+    // bucket, plus its endpoints; at most 28*14+2 points.
+    let mut indices=std::collections::BTreeSet::new();
+    indices.insert(0);indices.insert(samples.len()-1);
+    let extract:[fn(&Sample)->Option<f64>;4]=[|s|s.soc,|s|s.current_ma,Sample::power,|s|s.temperature_c];
+    for bucket in 0..28{
+        let start=bucket*samples.len()/28;let end=(bucket+1)*samples.len()/28;
+        indices.insert(start);indices.insert(end-1);
+        for value in extract{
+            let mut min:Option<(usize,f64)>=None;let mut max:Option<(usize,f64)>=None;let mut missing=None;
+            for (i,s) in samples.iter().enumerate().take(end).skip(start){
+                if let Some(v)=value(s){if min.is_none_or(|(_,n)|v<n){min=Some((i,v));}if max.is_none_or(|(_,n)|v>n){max=Some((i,v));}}
+                else if missing.is_none(){missing=Some(i);}
+            }
+            if let Some((i,_))=min{indices.insert(i);}if let Some((i,_))=max{indices.insert(i);}if let Some(i)=missing{indices.insert(i);}
+        }
+    }
+    indices.into_iter().map(|i|samples[i].clone()).collect()
+}
+pub(crate) fn regenerate_charts(folder:&Path,report:&Value)->Vec<String>{
+    if let Some(data)=report.get("chart_data"){battery_charts::regenerate(folder,data)}else{Vec::new()}
 }
 fn csv_sample(writer:&mut csv::Writer<fs::File>,sample:&Sample)->Result<(),String>{writer.serialize(sample).map_err(|e|e.to_string())?;writer.flush().map_err(|e|e.to_string())}
 fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>,previous:&[Value])->Value{
@@ -763,9 +785,12 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial,previous);
+    let chart_samples=chart_samples(&samples);
+    let chart_data=battery_charts::ChartData::from_samples(&chart_samples,samples.len());
+    let charts=battery_charts::render(&folder,&chart_data);
     let report=Report{methodology:"WT-BATTERY-1.7; nivel inicial medido en la primera muestra de descarga; vídeo H.264 1080p30 local en bucle, 10 s, patrón dinámico sin zonas fijas y recorte centrado a pantalla completa; simulación Wi-Fi: 5 MB cada 10 s (4 Mbps nominal), recibidos por la interfaz Wi-Fi y contrastados con el servidor LAN; aplicación auxiliar 1.6; recuperación de foco hasta 45 s con exclusión de los intervalos afectados; integración local ~1 s y exportación ~5 s; capacidad por tramos completos de 10 puntos SOC; límite 45 °C; brillo manual 128/255, multimedia 0 y modo de 60 Hz verificados".into(),
         workload_hash:VIDEO_HASH.into(),helper_hash:format!("{:x}",Sha256::digest(APK)),device:p,mode:config.mode,start_target:m.initial_soc,recommended_start,end_target:target,
-        connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,sample_count:samples.len(),first_sample:samples.first().cloned(),last_sample:samples.last().cloned(),samples:chart_samples(&samples),csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
+        connection_mode:if config.legacy{"TCP/IP tradicional (LAN)"}else{"ADB TLS inalámbrico"} .into(),commercial_mah:commercial,metrics:m,comparisons,reason,restoration,sample_count:samples.len(),first_sample:samples.first().cloned(),last_sample:samples.last().cloned(),samples:chart_samples,chart_data,chart_files:charts.files,chart_export_errors:charts.errors,csv_path:csv_path.to_string_lossy().into(),json_path:json_path.to_string_lossy().into(),
         limitations:vec!["Telemetría del circuito interno de batería, no una medición de laboratorio.".into(),"Brillo manual 128/255 (127–128 por redondeo) verificado en cada muestra; no equivale a igual luminancia física ni necesariamente a la mitad del recorrido del deslizador gráfico. Frecuencia del modo de pantalla comunicada por Android, no una medición física del panel; límites de 60 Hz verificados mediante ADB y volumen multimedia verificado por Android.".into(),"La extrapolación usa el intervalo de SOC realmente observado, no requiere partir del 100 % y no demuestra linealidad ni capacidad comercial. Un 100 % mostrado no garantiza carga electroquímica completa.".into(),"Las corrientes usan la convención BatteryManager; valores dudosos o ausentes no se sustituyen por cero. Contadores con saltos, fuentes cambiantes o patrones proporcionales al SOC entero se rechazan como estimación independiente.".into(),"Se separa la integración total durante descarga de la integración de carga de trabajo verificada. Se rechazan tramos con saltos o huecos de corriente. La capacidad utiliza la mediana de tramos completos de 10 puntos entre 95 y 10 %. La autonomía extrapolada exige al menos dos tramos de trabajo íntegros, cobertura de trabajo del 95 % y cadencia Wi-Fi verificada. El rango de tramos y la incertidumbre temporal no incluyen errores de calibración del controlador.".into(),"El vídeo se decodifica desde el archivo local y se simulan las descargas del búfer por separado (5 MB cada 10 s); no es un servicio de streaming real. No se contabiliza el tráfico ADB, cabeceras ni retransmisiones en los bytes de carga útil. La intensidad de radio depende de la cobertura Wi-Fi y del punto de acceso.".into()]};
     let mut file=fs::File::create(&json_path).map_err(|e|e.to_string())?;
     let summary=report.summary_json()?;
@@ -855,7 +880,16 @@ mod tests{
         assert_eq!(metrics(&v,10).charge_counter_mah,None);
         assert_eq!(chart_samples(&v).len(),6);
         let many=(0..1000).map(|i|s(i as f64,80.0,300.0,4_000_000.0)).collect::<Vec<_>>();
-        let chart=chart_samples(&many);assert_eq!(chart.len(),400);assert_eq!(chart.last().unwrap().elapsed_s,999.0);
+        let chart=chart_samples(&many);assert!(chart.len()<=400);assert_eq!(chart.first().unwrap().elapsed_s,0.0);assert_eq!(chart.last().unwrap().elapsed_s,999.0);
+    }
+    #[test]fn compact_chart_keeps_peaks_and_missing_values(){
+        let mut v=(0..2000).map(|i|s(i as f64,80.0,300.0,4_000_000.0)).collect::<Vec<_>>();
+        v[913].current_ma=Some(999.0);v[914].temperature_c=Some(44.0);v[915].soc=None;
+        let points=chart_samples(&v);
+        assert!(points.len()<=400);
+        assert!(points.iter().any(|p|p.elapsed_s==913.0&&p.current_ma==Some(999.0)));
+        assert!(points.iter().any(|p|p.elapsed_s==914.0&&p.temperature_c==Some(44.0)));
+        assert!(points.iter().any(|p|p.elapsed_s==915.0&&p.soc.is_none()));
     }
     #[test]fn wifi_verification_and_cadence(){
         let a=s(0.0,80.0,1000.0,5_000_000.0);
