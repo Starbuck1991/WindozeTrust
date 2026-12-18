@@ -494,7 +494,7 @@ fn restore_media_volume(path:&str,serial:&str,volume:u64)->Result<(),String>{
 }
 struct Connection<'a>{path:&'a str,usb:&'a str,endpoint:String,legacy:bool,tcp_enabled:bool,verified:bool,installed:bool,marker:String,brightness_previous:Option<ScreenSettings>,refresh_previous:Option<RefreshLimits>,volume_previous:Option<u64>}
 impl Connection<'_>{
-    fn clean(&mut self)->Vec<String>{
+    fn clean(&mut self,sleep_after:bool,cancel:&AtomicBool)->Vec<String>{
         let mut out=Vec::new();
         // Recheck identity before sending cleanup commands to a potentially reused IP.
         let remote=if self.verified&&shell(self.path,&self.endpoint,&format!("cat /data/local/tmp/{}",self.marker),5,None).is_ok_and(|v|v.trim()==self.marker){Some(self.endpoint.as_str())}else{None};
@@ -535,6 +535,12 @@ impl Connection<'_>{
                 else{out.push("No se pudo verificar la eliminación del reproductor; desinstala WindozeTrust Battery Test manualmente.".into());if revoke.is_err(){out.push("No se pudo confirmar la revocación del acceso a modificar ajustes del sistema.".into());}}
             }else{out.push("No se pudo restaurar por ADB. El vigilante local detiene el vídeo en 25 s; desinstala WindozeTrust Battery Test manualmente.".into());}
         }
+        // Do this only after restoring settings and removing the helper, but
+        // while the per-session identity witness and ADB transport still exist.
+        if sleep_after&&!cancel.load(Ordering::Relaxed){
+            if let Some(s)=selected{out.push(sleep_screen(self.path,s,&self.marker));}
+            else{out.push("No se pudo apagar la pantalla: conexión ADB verificada no disponible.".into());}
+        }
         if self.tcp_enabled{
             if let Some(s)=selected{
                 // adb usb restarts adbd on USB, not just the client connection.
@@ -547,6 +553,36 @@ impl Connection<'_>{
         if !self.endpoint.is_empty(){let _=call(self.path,&["disconnect",&self.endpoint],8,None);}
         if !self.legacy{out.push("Si activaste Depuración inalámbrica para la prueba, desactívala manualmente en Android; no se modificó ese ajuste.".into());}
         out
+    }
+}
+#[derive(Debug,PartialEq,Eq)]
+enum ScreenSleep{Off,Dozing,On,Unknown}
+fn screen_sleep_status(raw:&str)->ScreenSleep{
+    let states=raw.lines().filter_map(|line|line.trim().strip_prefix("Display Power: state=")).filter_map(|v|v.split_whitespace().next()).collect::<Vec<_>>();
+    if states.is_empty(){return ScreenSleep::Unknown;}
+    if states.iter().any(|s|*s=="ON"){ScreenSleep::On}
+    else if states.iter().any(|s|matches!(*s,"DOZE"|"DOZE_SUSPEND")){ScreenSleep::Dozing}
+    else if states.iter().all(|s|*s=="OFF"){ScreenSleep::Off}
+    else{ScreenSleep::Unknown}
+}
+fn sleep_screen(path:&str,serial:&str,marker:&str)->String{
+    // KEYCODE_SLEEP (223) is idempotent, unlike KEYCODE_POWER.
+    let command=format!("if [ \"$(cat /data/local/tmp/{marker})\" != \"{marker}\" ]; then exit 13; fi; input keyevent 223");
+    if let Err(e)=shell(path,serial,&command,5,None){return format!("No se pudo solicitar el apagado de pantalla: {e}");}
+    let mut status=ScreenSleep::Unknown;
+    for _ in 0..3{
+        thread::sleep(Duration::from_millis(350));
+        let check=format!("if [ \"$(cat /data/local/tmp/{marker})\" != \"{marker}\" ]; then exit 13; fi; dumpsys power");
+        if let Ok(raw)=shell(path,serial,&check,5,None){
+            status=screen_sleep_status(&raw);
+            if status==ScreenSleep::Off{break;}
+        }else{break;}
+    }
+    match status{
+        ScreenSleep::Off=>"Pantalla apagada y verificada antes de cerrar ADB.".into(),
+        ScreenSleep::Dozing=>"Reposo solicitado; Android mantiene un modo de pantalla ambiental (AOD/Doze).".into(),
+        ScreenSleep::On=>"Apagado solicitado, pero Android sigue comunicando pantalla encendida.".into(),
+        ScreenSleep::Unknown=>"Apagado solicitado; no se pudo verificar el estado final de pantalla.".into(),
     }
 }
 fn mdns_port(path:&str,ip:&str)->Option<u16>{
@@ -780,8 +816,11 @@ pub fn run(path:&str,usb:&str,config:Config,dir:&Path,previous:&[Value],cancel:&
         }
     })();
     emit_phase(emit,"restoring","Deteniendo la carga de trabajo y restaurando el dispositivo");
-    let restoration=c.clean();
     let reason=execution.unwrap_or_else(|e|e);
+    // Automatic termination of a real test, including safety stops. Do not
+    // lock the phone on manual cancellation or on a setup failure.
+    let sleep_after=samples.iter().any(|s|s.workload)&&!cancel.load(Ordering::Relaxed);
+    let restoration=c.clean(sleep_after,cancel);
     let m=metrics(&samples,target);
     let commercial=config.commercial_mah.filter(|v|v.is_finite()&&(100.0..=100000.0).contains(v));
     let comparisons=comparison(&m,&p,commercial,previous);
@@ -839,6 +878,12 @@ mod tests{
         let v=json!({"token":"abc","current_ua":1000000});assert_eq!(parse_sample(&v,"abc",0.0).unwrap().current_ma,Some(-1000.0));}
     #[test]fn gaps_and_recalibration(){let mut a=s(0.0,100.0,1000.0,5000000.0);let b=s(5.0,99.0,1000.0,4900000.0);let c=s(60.0,80.0,1000.0,4000000.0);let m=metrics(&[a.clone(),b,c],20);assert!(m.capacity_current_mah.is_none()&&!m.counter_valid);
         a.temperature_c=Some(45.0);assert!(safety(&a,20).unwrap().contains("Temperatura"));a.temperature_c=Some(30.0);a.plugged=Some(true);assert!(safety(&a,20).unwrap().contains("Alimentación"));}
+    #[test]fn screen_sleep_verification(){
+        assert_eq!(screen_sleep_status("mWakefulness=Asleep\nDisplay Power: state=OFF"),ScreenSleep::Off);
+        assert_eq!(screen_sleep_status("Display Power: state=DOZE"),ScreenSleep::Dozing);
+        assert_eq!(screen_sleep_status("Display Power: state=OFF\nDisplay Power: state=ON"),ScreenSleep::On);
+        assert_eq!(screen_sleep_status("mWakefulness=Asleep"),ScreenSleep::Unknown);
+    }
     #[test]fn screen_settings_and_invalid_brightness(){
         assert_eq!(parse_screen_settings("255\n1\n").unwrap(),ScreenSettings{brightness:255,mode:1});
         assert!(parse_screen_settings("1023\n0").is_err());
