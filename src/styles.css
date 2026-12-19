@@ -200,3 +200,12 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 
 /* Single-line application name in the header. */
 .brand h1{font-size:28px;line-height:1.15;letter-spacing:-.8px}
+
+/* History is a native disclosure, collapsed by default. */
+.history-sidebar>summary{display:flex;align-items:center;justify-content:space-between;gap:8px;list-style:none;margin:0}
+.history-sidebar>summary::-webkit-details-marker{display:none}
+.history-sidebar>summary::after{content:"";width:7px;height:7px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);margin-right:4px;flex-shrink:0}
+.history-sidebar[open]>summary::after{transform:rotate(45deg)}
+.history-sidebar-content{display:flex;flex-direction:column;gap:8px;margin-top:8px}
+.history-sidebar-content>button{width:100%;margin:0;padding:7px 10px}
+.history-sidebar:not([open]) .history-sidebar-content{display:none}
