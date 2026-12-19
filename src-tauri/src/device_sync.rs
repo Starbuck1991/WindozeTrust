@@ -109,7 +109,7 @@ fn handshake(net:&Client,c:&Config,token:&str)->Result<String,String>{
     }Ok(h.namespace_id)
 }
 fn next_record(conn:&Connection,dest:&str)->Result<Option<Record>,String>{
-    let mut q=conn.prepare("SELECT r.sync_id,r.sync_revision,r.device_id,d.manufacturer,d.model,r.firmware,r.kind,r.recorded_at,r.profile_at,r.valid,r.payload
+    let mut q=conn.prepare("SELECT r.sync_id,r.sync_revision,r.device_id,d.manufacturer,d.model,r.firmware,r.kind,r.recorded_at,r.profile_at,r.valid,r.payload,r.telemetry_csv
       FROM records r JOIN devices d ON d.id=r.device_id LEFT JOIN sync_ack a ON a.record_id=r.sync_id AND a.destination=?1
       WHERE a.revision IS NULL OR a.revision<r.sync_revision ORDER BY r.id LIMIT 1").map_err(db_err)?;
     let mut rows=q.query(params![dest]).map_err(db_err)?;
@@ -117,7 +117,15 @@ fn next_record(conn:&Connection,dest:&str)->Result<Option<Record>,String>{
     let kind:String=row.get(6).map_err(db_err)?;
     let valid:bool=row.get(9).map_err(db_err)?;
     let serialized:String=row.get(10).map_err(db_err)?;
-    Ok(Some(Record{protocol:PROTOCOL,record_id:row.get(0).map_err(db_err)?,revision:row.get(1).map_err(db_err)?,device_id:row.get(2).map_err(db_err)?,manufacturer:row.get(3).map_err(db_err)?,model:row.get(4).map_err(db_err)?,firmware_hash:row.get(5).map_err(db_err)?,kind:kind.clone(),recorded_at:row.get(7).map_err(db_err)?,profile_collected_at:row.get(8).map_err(db_err)?,phase_complete:matches!(kind.as_str(),"profile"|"verification").then_some(valid),payload:serde_json::from_str(&serialized).map_err(db_err)?}))
+    let mut payload:Value=serde_json::from_str(&serialized).map_err(db_err)?;
+    let csv:Option<String>=row.get(11).map_err(db_err)?;
+    if kind=="battery"{
+        if let Some(text)=csv{
+            let obj=payload.as_object_mut().ok_or("Informe de batería no válido")?;
+            obj.insert("telemetry_csv".into(),Value::String(text));
+        }
+    }
+    Ok(Some(Record{protocol:PROTOCOL,record_id:row.get(0).map_err(db_err)?,revision:row.get(1).map_err(db_err)?,device_id:row.get(2).map_err(db_err)?,manufacturer:row.get(3).map_err(db_err)?,model:row.get(4).map_err(db_err)?,firmware_hash:row.get(5).map_err(db_err)?,kind:kind.clone(),recorded_at:row.get(7).map_err(db_err)?,profile_collected_at:row.get(8).map_err(db_err)?,phase_complete:matches!(kind.as_str(),"profile"|"verification").then_some(valid),payload}))
 }
 fn ack(conn:&Connection,dest:&str,r:&Record,receipt:&Receipt)->Result<(),String>{
     if !receipt.accepted||receipt.record_id!=r.record_id||receipt.revision!=r.revision||receipt.stored_revision<r.revision{return Err("La confirmación no corresponde al registro enviado; queda pendiente.".into());}
@@ -188,6 +196,23 @@ mod tests{
         let mut c=config(&db).unwrap();c.endpoint=endpoint;
         upload_authenticated(&db,&mut c,"test-token").unwrap();assert_eq!(c.namespace,"fixture");assert_eq!(pending(&db,&destination(&c)).unwrap(),0);
         server.join().unwrap();
+    }
+    #[test]fn battery_csv_added_to_pending_revision(){
+        let dir=tempfile::tempdir().unwrap();let db=device_db::open(dir.path()).unwrap();
+        db.execute("INSERT INTO devices VALUES('dev','OEM','Model','date')",[]).unwrap();
+        db.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,payload) VALUES('dev','fw','battery','2026-01-01','{}')",[]).unwrap();
+        let first=next_record(&db,"server").unwrap().unwrap();
+        assert!(first.payload.get("telemetry_csv").is_none());
+        let receipt=Receipt{accepted:true,record_id:first.record_id.clone(),revision:1,stored_revision:1};
+        ack(&db,"server",&first,&receipt).unwrap();
+        let text="utc,elapsed_s\r\nfirst,0\r\nlast,5\r\n";
+        db.execute("UPDATE records SET telemetry_csv=?1",params![text]).unwrap();
+        let next=next_record(&db,"server").unwrap().unwrap();
+        assert_eq!(next.record_id,first.record_id);assert_eq!(next.revision,2);
+        assert_eq!(next.payload["telemetry_csv"].as_str(),Some(text));
+        let wire=serde_json::to_string(&next).unwrap();
+        let decoded:Value=serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded["payload"]["telemetry_csv"].as_str(),Some(text));
     }
     #[test]fn durable_queue_revisions_and_destinations(){
         let dir=tempfile::tempdir().unwrap();
