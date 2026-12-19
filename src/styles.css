@@ -209,3 +209,6 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .history-sidebar-content{display:flex;flex-direction:column;gap:8px;margin-top:8px}
 .history-sidebar-content>button{width:100%;margin:0;padding:7px 10px}
 .history-sidebar:not([open]) .history-sidebar-content{display:none}
+
+.sync-config-actions{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.settings-dialog-body .sync-config-actions button:last-child{margin-left:auto}
