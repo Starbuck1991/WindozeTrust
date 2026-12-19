@@ -430,13 +430,14 @@ pub struct Report{
 }
 impl Report {
     pub fn summary_json(&self)->Result<Value,String>{
-    let mut summary=serde_json::to_value(self).map_err(|e|e.to_string())?;
-    if let Some(obj)=summary.as_object_mut(){
-        obj.remove("samples"); // CSV is the single source of full telemetry.
-        obj.insert("telemetry_format".into(),json!("CSV completo, una fila por muestra; JSON resumido con primera y última muestra y serie compacta de gráficos"));
+        summarize_report(serde_json::to_value(self).map_err(|e|e.to_string())?)
     }
-        Ok(summary)
-    }
+}
+pub(crate) fn summarize_report(mut report:Value)->Result<Value,String>{
+    let obj=report.as_object_mut().ok_or("Informe JSON inválido")?;
+    obj.remove("samples"); // CSV is the single source of full telemetry.
+    obj.insert("telemetry_format".into(),json!("CSV completo, una fila por muestra; JSON resumido con primera y última muestra y serie compacta de gráficos"));
+    Ok(report)
 }
 #[derive(Clone,Copy,Debug,Serialize,PartialEq,Eq)]
 struct ScreenSettings{brightness:u8,mode:u8}
@@ -1024,6 +1025,14 @@ mod tests{
         assert!(!wifi_ok(&b));assert!(safety(&b,60).unwrap().contains("Wi-Fi"));
         let v=(0..=90).map(|i|s(i as f64*10.0,80.0-(i/3) as f64,1000.0,5_000_000.0-i as f64*2000.0)).collect::<Vec<_>>();
         let m=metrics(&v,50);assert_eq!(m.wifi_avg_mbps,Some(4.0));assert!(m.autonomy_extrapolated_s.is_some());
+    }
+    #[test]fn summary_keeps_current_run_and_removes_duplicate_samples(){
+        let value=json!({"reason":"Objetivo alcanzado","sample_count":14400,"metrics":{"elapsed_s":72000},"samples":[1,2],"chart_data":{"points":[]}});
+        let summary=summarize_report(value).unwrap();
+        assert_eq!(summary["reason"],"Objetivo alcanzado");
+        assert_eq!(summary["sample_count"],14400);
+        assert!(summary.get("samples").is_none());
+        assert_eq!(summary["metrics"]["elapsed_s"],72000);
     }
     #[test]fn stale_helper_exact_package_match(){
         assert!(package_list_contains("package:org.windozetrust.batterytest\n",PACKAGE));
