@@ -75,6 +75,7 @@ fn render_one(path:&Path,data:&ChartData,index:Option<usize>)->Result<(),String>
 pub(super) fn render(folder:&Path,data:&ChartData)->ChartFiles{
     let mut out=ChartFiles::default();
     if !data.valid(){out.errors.push("Serie de gráficos inválida; no se han generado imágenes.".into());return out;}
+    if data.points.is_empty(){return out;}
     for (i,name) in NAMES.iter().enumerate(){
         let path=folder.join(name);
         if path.exists(){out.errors.push(format!("{name}: el archivo ya existe"));continue;}
