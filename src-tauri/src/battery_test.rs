@@ -227,18 +227,36 @@ pub struct Metrics{
     counter_valid:bool,energy_counter_valid:bool,counter_soc_derived:bool,focus_interruptions:u64,focus_recovery_s:f64,adb_interruptions:u64,adb_recovered:u64,adb_gap_s:f64,adb_last_error:Option<String>,excluded_s:f64,discrepancy_pct:Option<f64>,quality:String,
 }
 // A fuel gauge may expose charge_counter synthesized from integer SOC and
-// full/design capacity. Detect an exact proportional staircase, rather than
-// treating it as independent coulomb-counting evidence.
-fn soc_linked_counter(samples:&[Sample])->bool{
-    let mut baseline=None::<f64>;let mut levels=std::collections::BTreeSet::new();let mut count=0usize;
+// full/design capacity. A single asynchronous read at a SOC transition must
+// not hide an otherwise exact proportional staircase. Require agreement
+// across both samples and distinct levels, not just a long SOC plateau.
+#[derive(Debug)]
+struct SocLinkedCounter{full_uah:f64,matched:usize,total:usize,matched_levels:usize,levels:usize}
+fn soc_linked_counter(samples:&[Sample])->Option<SocLinkedCounter>{
+    let mut total=0usize;
+    let mut ratios=Vec::new();
     for s in samples.iter().filter(|s|s.connected){
         let Some((soc,q))=s.soc.zip(s.charge_uah)else{continue;};
-        if soc<=0.0||soc.fract()!=0.0||q<=0.0{return false;}
-        let full=q*100.0/soc;
-        if let Some(b)=baseline{if (full-b).abs()>100.0{return false;}}else{baseline=Some(full);}
-        levels.insert(soc as u8);count+=1;
+        total+=1;
+        if !soc.is_finite()||soc<=0.0||soc>100.0||soc.fract()!=0.0||!q.is_finite()||q<=0.0{continue;}
+        ratios.push((soc as u8,q*100.0/soc));
     }
-    levels.len()>=3&&count>=levels.len()*2
+    let full_uah=median(ratios.iter().map(|(_,full)|*full).collect())?;
+    let mut levels=std::collections::BTreeMap::<u8,(usize,usize)>::new();
+    let mut matched=0usize;
+    for (soc,full) in ratios{
+        let counts=levels.entry(soc).or_default();
+        counts.0+=1;
+        // Full-scale agreement within 100 µAh (0.1 mAh), not a percent tolerance.
+        if (full-full_uah).abs()<=100.0{counts.1+=1;matched+=1;}
+    }
+    let matched_levels=levels.values().filter(|(n,agree)|*agree>=2&&*agree*2>*n).count();
+    // At least three repeated levels, >=99% of paired samples and >=95% of
+    // observed SOC levels with a majority agreeing; the latter avoids a single
+    // densely sampled plateau dominating the classification.
+    if matched_levels>=3&&matched*100>=total*99&&matched_levels*100>=levels.len()*95{
+        Some(SocLinkedCounter{full_uah,matched,total,matched_levels,levels:levels.len()})
+    }else{None}
 }
 fn median(mut v:Vec<f64>)->Option<f64>{
     v.retain(|n|n.is_finite());v.sort_by(f64::total_cmp);let n=v.len();
@@ -380,11 +398,12 @@ fn metrics(samples:&[Sample],target:u8)->Metrics{
     if total_energy_s>0.0{m.total_energy_wh=Some(total_e);}
     if cs>0.0&&q>0.0{m.charge_integrated_mah=Some(q);m.avg_ma=Some(q*3600.0/cs);}
     if es>0.0&&e>0.0{m.energy_integrated_wh=Some(e);m.avg_w=Some(e*3600.0/es);}
-    m.counter_soc_derived=soc_linked_counter(samples);
+    let soc_pattern=soc_linked_counter(samples);
+    m.counter_soc_derived=soc_pattern.is_some();
     if counter_ok&&!m.counter_soc_derived&&samples.len()>1{m.charge_counter_mah=first.charge_uah.zip(last.charge_uah).map(|(a,b)|(a-b)/1000.0).filter(|x|*x>0.0);}
     if energy_ok&&samples.len()>1{m.energy_counter_wh=first.energy_wh.zip(last.energy_wh).map(|(a,b)|a-b).filter(|x|*x>0.0);}
     m.counter_valid=m.charge_counter_mah.is_some();m.energy_counter_valid=m.energy_counter_wh.is_some();
-    m.counter_explanation=if m.counter_soc_derived{"Descartado: escalones exactamente proporcionales al SOC entero."}else if !m.counter_valid{"Sin contador válido de extremo a extremo (ausente, sin descenso, cambio de fuente, salto o intervalo perdido)."}else{"Coherente durante el intervalo; no se presupone que sea independiente del sensor de corriente."}.into();
+    m.counter_explanation=if let Some(p)=soc_pattern{format!("Descartado como medición independiente: {}/{} lecturas ({:.2} %) y {}/{} niveles de SOC coinciden con escalones proporcionales a {:.1} mAh de capacidad de referencia.",p.matched,p.total,100.0*p.matched as f64/p.total as f64,p.matched_levels,p.levels,p.full_uah/1000.0)}else if !m.counter_valid{"Sin contador válido de extremo a extremo (ausente, sin descenso, cambio de fuente, salto o intervalo perdido).".into()}else{"Coherente durante el intervalo; no se presupone que sea independiente del sensor de corriente.".into()};
     if m.counter_soc_derived{for block in &mut m.blocks{block.counter_capacity_mah=None;}}
     if temp_time>0.0{m.temp_avg_c=Some(temp_sum/temp_time);}
     m.analyzed_soc_points=m.blocks.iter().map(|b|(b.start_soc-b.end_soc) as u32).sum();
@@ -999,9 +1018,25 @@ mod tests{
         b.temperature_c=Some(45.0);assert!(safety(&b,60).unwrap().contains("Temperatura"));
         b.temperature_c=Some(30.0);b.reason="focus_recovery_timeout".into();assert!(safety(&b,60).unwrap().contains("45 segundos"));
     }
+    #[test]fn soc_staircase_tolerates_isolated_transition_but_not_real_variation(){
+        let mut v=(0..300).map(|i|{let soc=100.0-(i/100) as f64;s(i as f64*5.0,soc,370.0,soc*82400.0)}).collect::<Vec<_>>();
+        v[100].charge_uah=Some(100.0*82400.0); // asynchronous SOC/counter update
+        let p=soc_linked_counter(&v).unwrap();
+        assert_eq!((p.matched,p.total,p.matched_levels,p.levels),(299,300,3,3));
+        assert_eq!(p.full_uah,8240000.0);
+        assert!(metrics(&v,10).counter_soc_derived);
+        // A genuine continuously varying counter is not a SOC staircase.
+        for (i,s) in v.iter_mut().enumerate(){s.charge_uah=Some(8240000.0-i as f64*500.0);}
+        assert!(soc_linked_counter(&v).is_none());
+        // A single dominant plateau cannot establish agreement across SOC levels.
+        let mut plateau=(0..300).map(|i|s(i as f64,100.0,370.0,8240000.0)).collect::<Vec<_>>();
+        plateau.push(s(301.0,99.0,370.0,8100000.0));
+        plateau.push(s(302.0,98.0,370.0,8050000.0));
+        assert!(soc_linked_counter(&plateau).is_none());
+    }
     #[test]fn soc_staircase_is_not_independent(){
         let v=(0..6).map(|i|{let soc=100.0-(i/2) as f64;s(i as f64*5.0,soc,370.0,soc*82400.0)}).collect::<Vec<_>>();
-        assert!(soc_linked_counter(&v));assert!(metrics(&v,10).counter_soc_derived);
+        assert!(soc_linked_counter(&v).is_some());assert!(metrics(&v,10).counter_soc_derived);
         assert_eq!(metrics(&v,10).charge_counter_mah,None);
         assert_eq!(chart_samples(&v).len(),6);
         let many=(0..1000).map(|i|s(i as f64,80.0,300.0,4_000_000.0)).collect::<Vec<_>>();
