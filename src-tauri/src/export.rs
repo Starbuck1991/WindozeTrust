@@ -47,26 +47,52 @@ fn folder_for_date(downloads:&Path,category:&str,terminal:&str,date:&str)->Resul
 pub fn save(downloads:&Path,category:&str,terminal:&str,json:&str)->Result<String,String>{
     let folder=report_folder(downloads,category,terminal)?;
     let result=(||->Result<String,String>{
-        let mut file=tempfile::NamedTempFile::new_in(&folder).map_err(|e|e.to_string())?;
-        file.write_all(json.as_bytes()).map_err(|e|e.to_string())?;
-        file.as_file().sync_all().map_err(|e|e.to_string())?;
         let path=folder.join(if category=="Bateria"{"resultado.json"}else{"informe.json"});
-        file.persist_noclobber(&path).map_err(|e|e.error.to_string())?;
+        write_in_folder(&path,json)?;
         Ok(path.to_string_lossy().into_owned())
     })();
     if result.is_err(){let _=fs::remove_dir(&folder);}
     result
+}
+fn write_in_folder(path:&Path,json:&str)->Result<(),String>{
+    let folder=path.parent().ok_or("Ruta de informe inválida")?;
+    let mut file=tempfile::NamedTempFile::new_in(folder).map_err(|e|e.to_string())?;
+    file.write_all(json.as_bytes()).map_err(|e|e.to_string())?;
+    file.as_file().sync_all().map_err(|e|e.to_string())?;
+    file.persist_noclobber(path).map_err(|e|e.error.to_string())?;
+    Ok(())
+}
+// Rebuild using only the stored JSON. Original paths are not read or copied.
+// The complete CSV is not in SQLite; never imply that it has been recovered.
+fn recover_battery(dir:&Path,terminal:&str,mut value:serde_json::Value)->Result<(String,String,Vec<String>),String>{
+    if !value.is_object(){return Err("Informe JSON inválido".into());}
+    let folder=report_folder(dir,"Bateria",terminal)?;
+    let path=folder.join("resultado.json");
+    let (files,errors)=crate::battery_test::regenerate_charts(&folder,&value);
+    let obj=value.as_object_mut().ok_or("Informe JSON inválido")?;
+    obj.insert("json_path".into(),serde_json::json!(path.to_string_lossy()));
+    obj.insert("csv_path".into(),serde_json::Value::Null);
+    obj.insert("chart_files".into(),serde_json::json!(files));
+    obj.insert("chart_export_errors".into(),serde_json::json!(&errors));
+    obj.insert("telemetry_format".into(),serde_json::json!("Informe recuperado de la base de datos. Incluye la serie de gráficos almacenada, si existe. El CSV completo no se reconstruye."));
+    let json=serde_json::to_string_pretty(&value).map_err(|e|e.to_string())?;
+    write_in_folder(&path,&json)?;
+    Ok((path.to_string_lossy().into_owned(),json,errors))
 }
 pub fn run(dir:&Path,category:&str,terminal:&str,json:&str)->Result<ExportResult,String>{
     if json.len()>128*1024*1024{return Err("Informe demasiado grande para exportar".into());}
     let value:serde_json::Value=serde_json::from_str(json).map_err(|e|e.to_string())?;
     if !value.is_object(){return Err("Informe JSON inválido".into());}
     let mut out=ExportResult{path:None,copied:false,errors:vec![]};
-    match save(dir,category,terminal,json){Ok(p)=>out.path=Some(p),Err(e)=>out.errors.push(format!("No se pudo guardar: {e}"))}
-    // Reconstruct the individual PNGs and grid in a new battery export from
-    // the compact recorded series. Old reports without chart data are unchanged.
-    if category=="Bateria"{if let Some(path)=out.path.as_ref().and_then(|p|Path::new(p).parent()){out.errors.extend(crate::battery_test::regenerate_charts(path,&value));}}
-    match copy_json(json){Ok(())=>out.copied=true,Err(e)=>out.errors.push(e)}
+    let recovered;
+    let clipboard=if category=="Bateria"{
+        let (path,text,errors)=recover_battery(dir,terminal,value)?;
+        out.path=Some(path);out.errors.extend(errors);recovered=text;recovered.as_str()
+    }else{
+        match save(dir,category,terminal,json){Ok(p)=>out.path=Some(p),Err(e)=>out.errors.push(format!("No se pudo guardar: {e}"))}
+        json
+    };
+    match copy_json(clipboard){Ok(())=>out.copied=true,Err(e)=>out.errors.push(e)}
     Ok(out)
 }
 pub(crate) fn copy_json(json:&str)->Result<(),String>{
@@ -95,6 +121,21 @@ mod tests{
         assert!(b.ends_with("WindozeTrust/Auditoria/OUKITEL-P6-Plus-2026-12-18-02"));
         assert!(c.ends_with("WindozeTrust/Bateria/OUKITEL-P6-Plus-2026-12-18-01"));
         assert!(super::folder_for_date(t.path(),"../x","Test","2026-12-18").is_err());
+    }
+    #[test]fn battery_recovery_without_original_files(){
+        let t=tempfile::tempdir().unwrap();
+        let data=serde_json::json!({"reason":"Objetivo alcanzado","sample_count":14400,
+            "json_path":"missing-original/resultado.json","csv_path":"missing-original/telemetria.csv",
+            "chart_files":["old.png"],"metrics":{"elapsed_s":72000}});
+        let (path,text,errors)=super::recover_battery(t.path(),"P6",data).unwrap();
+        let value:serde_json::Value=serde_json::from_str(&text).unwrap();
+        assert_eq!(value["reason"],"Objetivo alcanzado");
+        assert_eq!(value["sample_count"],14400);
+        assert!(value["csv_path"].is_null());
+        assert_eq!(value["json_path"].as_str(),Some(path.as_str()));
+        assert_eq!(value["chart_files"],serde_json::json!([]));
+        assert!(errors.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(),text);
     }
     #[test]fn exact_bytes_and_unique_files(){
         let t=tempfile::tempdir().unwrap();
