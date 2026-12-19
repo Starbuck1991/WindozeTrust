@@ -130,7 +130,7 @@ pub fn save_verification(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     tx.commit().map_err(err)
 }
 #[derive(Serialize)]
-pub struct RecordSummary{pub id:i64,pub kind:String,pub recorded_at:String,pub current_firmware:bool,pub complete:bool}
+pub struct RecordSummary{pub id:i64,pub kind:String,pub recorded_at:String,pub current_firmware:bool,pub complete:bool,pub battery_sample_count:Option<u64>}
 #[derive(Serialize,Default)]
 pub struct History{pub device_key:Option<String>,pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
 pub fn history(root:&Path,id:&Identity)->Result<History,String>{
@@ -141,8 +141,8 @@ pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     }else{None};
     let recent:Option<(String,String,String)>=conn.query_row("SELECT payload,recorded_at,firmware FROM records WHERE device_id=?1 AND kind='security' ORDER BY id DESC LIMIT 1",params![id.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional().map_err(err)?;
     let (report,report_at,report_current_firmware)=match recent{Some((v,at,fw))=>(Some(decode(v)?),Some(at),fw==id.firmware&&fw!="unknown"),None=>(None,None,false)};
-    let mut stmt=conn.prepare("SELECT id,kind,recorded_at,firmware,valid FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
-    let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+    let mut stmt=conn.prepare("SELECT id,kind,recorded_at,firmware,valid,CASE WHEN kind='battery' THEN json_extract(payload,'$.sample_count') END FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
+    let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?,battery_sample_count:r.get(5)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
     Ok(History{device_key:Some(id.key.clone()),token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
 }
 #[derive(Serialize)]
@@ -151,11 +151,11 @@ pub fn saved_devices(root:&Path)->Result<Vec<SavedDevice>,String>{
     let conn=open(root)?;
     let mut devices=conn.prepare("SELECT id,manufacturer,model,last_seen FROM devices WHERE EXISTS(SELECT 1 FROM records WHERE device_id=devices.id) ORDER BY last_seen DESC").map_err(err)?;
     let rows=devices.query_map([],|r|Ok(SavedDevice{key:r.get(0)?,manufacturer:r.get(1)?,model:r.get(2)?,last_seen:r.get(3)?,records:Vec::new()})).map_err(err)?;
-    let mut records=conn.prepare("SELECT id,kind,recorded_at,valid FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
+    let mut records=conn.prepare("SELECT id,kind,recorded_at,valid,CASE WHEN kind='battery' THEN json_extract(payload,'$.sample_count') END FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
     let mut result=Vec::new();
     for row in rows{
         let mut device=row.map_err(err)?;
-        device.records=records.query_map(params![device.key],|r|Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:false,complete:r.get(3)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
+        device.records=records.query_map(params![device.key],|r|Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:false,complete:r.get(3)?,battery_sample_count:r.get(4)?})).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
         result.push(device);
     }
     Ok(result)
