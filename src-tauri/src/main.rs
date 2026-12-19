@@ -225,12 +225,12 @@ async fn export_saved_record(app:tauri::AppHandle,device_key:String,record_id:i6
     let dir=app.path().download_dir().or_else(|_|app.path().document_dir()).map_err(|e|e.to_string())?;
     tauri::async_runtime::spawn_blocking(move||{
         let id=device_db::saved_identity(&db,&device_key)?;
-        let record=device_db::read_record(&db,&id,record_id)?;
+        let (record,csv)=device_db::read_record_with_csv(&db,&id,record_id)?;
         let kind=record["kind"].as_str().ok_or("Tipo de registro inválido")?;
         let category=if kind=="battery"{"Bateria"}else{"Auditoria"};
         let data=if matches!(kind,"battery"|"security"){&record["result"]}else{&record};
         let json=serde_json::to_string_pretty(data).map_err(|e|e.to_string())?;
-        export::run(&dir,category,&export::terminal_label(&id.manufacturer,&id.model),&json)
+        export::run_with_csv(&dir,category,&export::terminal_label(&id.manufacturer,&id.model),&json,csv.as_deref())
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -265,7 +265,13 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
         // another device from an IP address. The battery module verifies its witness.
         match report.summary_json(){
             Ok(v) if v["sample_count"].as_u64().unwrap_or(0)>0=>{
-                if let Some(id)=identity.as_ref(){if let Err(e)=device_db::save_battery(&db,id,&v){storage_warning(&app,e);}}
+                if let Some(id)=identity.as_ref(){
+                    let csv=match device_db::read_battery_csv_file(&v){
+                        Ok(text)=>Some(text),
+                        Err(e)=>{storage_warning(&app,format!("No se pudo guardar la telemetría CSV; se conserva el informe resumido: {e}"));None}
+                    };
+                    if let Err(e)=device_db::save_battery(&db,id,&v,csv.as_deref()){storage_warning(&app,e);}
+                }
             },
             Ok(_)=>{}, // setup failures are not battery measurements
             Err(e)=>storage_warning(&app,e),
