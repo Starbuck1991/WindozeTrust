@@ -89,7 +89,13 @@ components:
         recorded_at: {type: string, format: date-time}
         profile_collected_at: {type: [string, 'null'], format: date-time}
         phase_complete: {type: [boolean, 'null']}
-        payload: {type: object, additionalProperties: true}
+        payload:
+          type: object
+          additionalProperties: true
+          properties:
+            telemetry_csv:
+              type: string
+              description: Optional battery-only original CSV, UTF-8 text without compression or Base64; absent if unavailable.
     Receipt:
       type: object
       required: [accepted, record_id, revision, stored_revision]
