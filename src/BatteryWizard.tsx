@@ -31,6 +31,13 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
  const [ready,setReady]=useState(false);
  const probePromise=useRef<Promise<Probe|null>|null>(null),mounted=useRef(false),startingRef=useRef(false);
  const [starting,setStarting]=useState(false);
+ const [copying,setCopying]=useState(false),[copyMessage,setCopyMessage]=useState("");
+ async function copyCurrentReport(){
+  if(!result||copying)return;
+  setCopying(true);setCopyMessage("");
+  try{await invoke("copy_battery_result",{report:result});setCopyMessage("JSON de esta prueba copiado al portapapeles.");}
+  catch(e){setCopyMessage(String(e));}finally{setCopying(false);}
+ }
  useEffect(()=>{let disposed=false;let stop:(()=>void)|undefined;
   listen<Progress>("battery-progress",e=>{if(disposed)return;setProgress(e.payload);if(e.payload.latest){const s=e.payload.latest;setSamples(prev=>prev.length>=1200?[...prev.filter((_,i)=>i%2===0||i===prev.length-1),s]:[...prev,s]);}})
    .then(f=>{if(disposed)f();else{stop=f;setReady(true);}}).catch(e=>{if(!disposed)setError(String(e));});
@@ -62,7 +69,7 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
   if(!mounted.current){startingRef.current=false;return;}
   const reasons=startBlockers(fresh);
   if(reasons.length){setError("No se inicia la descarga: "+reasons.join(" "));setStarting(false);startingRef.current=false;return;}
-  setStarting(false);startingRef.current=false;setRunning(true);setCancelling(false);setResult(null);setSamples([]);setProgress({phase:"preparing",detail:"Comprobando dispositivo y preparando el reproductor",latest:null,metrics:null});
+  setStarting(false);startingRef.current=false;setRunning(true);setCancelling(false);setResult(null);setCopyMessage("");setSamples([]);setProgress({phase:"preparing",detail:"Comprobando dispositivo y preparando el reproductor",latest:null,metrics:null});
   const validPort=(s:string)=>s.trim()?Number(s):null;
   try {const report=await invoke<Result>("run_battery_test",{adbPath,serial,config:{mode,legacy,legacy_consent:legacy,port:legacy?null:validPort(port),pair_port:legacy?null:validPort(pairPort),pair_code:legacy?null:code||null,commercial_mah:commercial?Number(commercial):null}});
    setResult(report);setSamples(report.samples);onReportSaved?.();
@@ -116,6 +123,7 @@ export function BatteryWizard({adbPath,serial,onClose,onReportSaved}:{adbPath:st
    </fieldset>}
    {(running||result)&&<>
      <p role="status" className="battery-phase">{result?<><ShieldCheck size={18}/> Finalizada: {result.reason}</>:progress?.detail??"Preparando…"}</p>
+     {result&&result.sample_count>0&&<><button disabled={copying} onClick={()=>void copyCurrentReport()}>{copying?"Copiando…":"Copiar JSON de esta prueba"}</button>{copyMessage&&<p role="status">{copyMessage}</p>}</>}
      {running&&<button disabled={cancelling} onClick={cancel}>{cancelling?"Cancelando y restaurando…":"Cancelar de forma segura"}</button>}
      <div className="battery-summary">
      <Metric label="Nivel inicial / actual / objetivo" value={n(m?.initial_soc??null,"%")+" / "+n(latest?.soc??m?.final_soc,"%")+" / "+selected.end+" %"}/>
