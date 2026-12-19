@@ -56,6 +56,7 @@ pub fn open(root:&Path)->Result<Connection,String>{
         let columns={let mut st=tx.prepare("PRAGMA table_info(records)").map_err(err)?;let rows=st.query_map([],|r|r.get::<_,String>(1)).map_err(err)?;rows.collect::<Result<Vec<_>,_>>().map_err(err)?};
         if !columns.iter().any(|c|c=="sync_id"){tx.execute_batch("ALTER TABLE records ADD COLUMN sync_id TEXT;").map_err(err)?;}
         if !columns.iter().any(|c|c=="sync_revision"){tx.execute_batch("ALTER TABLE records ADD COLUMN sync_revision INTEGER NOT NULL DEFAULT 1;").map_err(err)?;}
+        if !columns.iter().any(|c|c=="telemetry_csv"){tx.execute_batch("ALTER TABLE records ADD COLUMN telemetry_csv TEXT;").map_err(err)?;}
         tx.execute_batch("UPDATE records SET sync_id=lower(hex(randomblob(16))) WHERE sync_id IS NULL;
           CREATE UNIQUE INDEX IF NOT EXISTS records_sync_id ON records(sync_id);
           CREATE TRIGGER IF NOT EXISTS records_sync_insert AFTER INSERT ON records WHEN NEW.sync_id IS NULL BEGIN
@@ -63,6 +64,9 @@ pub fn open(root:&Path)->Result<Connection,String>{
           END;
           CREATE TRIGGER IF NOT EXISTS records_sync_update AFTER UPDATE OF recorded_at,valid,payload ON records
           WHEN OLD.recorded_at IS NOT NEW.recorded_at OR OLD.valid IS NOT NEW.valid OR OLD.payload IS NOT NEW.payload
+          BEGIN UPDATE records SET sync_revision=OLD.sync_revision+1 WHERE id=NEW.id; END;
+          CREATE TRIGGER IF NOT EXISTS records_sync_csv AFTER UPDATE OF telemetry_csv ON records
+          WHEN OLD.telemetry_csv IS NOT NEW.telemetry_csv AND NEW.sync_revision=OLD.sync_revision
           BEGIN UPDATE records SET sync_revision=OLD.sync_revision+1 WHERE id=NEW.id; END;
           CREATE TRIGGER IF NOT EXISTS devices_sync_metadata AFTER UPDATE OF manufacturer,model ON devices
           WHEN OLD.manufacturer IS NOT NEW.manufacturer OR OLD.model IS NOT NEW.model
@@ -95,10 +99,40 @@ pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,profile_at,payload) VALUES(?1,?2,'security',?3,?4,?5)",params![id.key,id.firmware,now(),p["collected_at"].as_str(),json(v)?]).map_err(err)?;
     tx.commit().map_err(err)
 }
-pub fn save_battery(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
+/// Preserve the original UTF-8 bytes (including line endings). Validation
+/// ensures that we attach the complete telemetry of this particular run.
+pub fn validate_battery_csv(v:&Value,text:&str)->Result<(),String>{
+    let expected=v["sample_count"].as_u64().filter(|n|*n>0).ok_or("Informe sin muestras de batería")?;
+    let first=v["first_sample"]["utc"].as_str().ok_or("Informe sin primera muestra")?;
+    let last=v["last_sample"]["utc"].as_str().ok_or("Informe sin última muestra")?;
+    let mut reader=csv::Reader::from_reader(text.as_bytes());
+    let utc=reader.headers().map_err(err)?.iter().position(|h|h=="utc").ok_or("CSV sin columna utc")?;
+    let mut count=0u64;let mut final_utc=String::new();
+    for row in reader.records(){
+        let row=row.map_err(err)?;
+        let timestamp=row.get(utc).ok_or("CSV sin marca temporal")?;
+        if timestamp.is_empty()||(count==0&&timestamp!=first){return Err("La primera muestra o una fecha del CSV no coincide".into());}
+        count+=1;final_utc.clear();final_utc.push_str(timestamp);
+    }
+    if count!=expected||final_utc!=last{return Err("El CSV no coincide con el número de muestras o la fecha final del informe".into());}
+    Ok(())
+}
+pub fn read_battery_csv_file(v:&Value)->Result<String,String>{
+    let path=Path::new(v["csv_path"].as_str().ok_or("Informe sin ruta de telemetría")?);
+    if path.file_name().and_then(|p|p.to_str())!=Some("telemetria.csv"){return Err("Nombre de archivo CSV inesperado".into());}
+    let text=std::fs::read_to_string(path).map_err(err)?;
+    validate_battery_csv(v,&text)?;
+    Ok(text)
+}
+pub fn save_battery(root:&Path,id:&Identity,v:&Value,csv:Option<&str>)->Result<(),String>{
     let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
-    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,valid,payload) VALUES(?1,?2,'battery',?3,?4,?5)",params![id.key,id.firmware,now(),v["reason"].as_str()==Some("Objetivo alcanzado"),json(v)?]).map_err(err)?;
+    tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,valid,payload,telemetry_csv) VALUES(?1,?2,'battery',?3,?4,?5,?6)",params![id.key,id.firmware,now(),v["reason"].as_str()==Some("Objetivo alcanzado"),json(v)?,csv]).map_err(err)?;
     tx.commit().map_err(err)
+}
+pub fn read_record_with_csv(root:&Path,id:&Identity,row:i64)->Result<(Value,Option<String>),String>{
+    let conn=open(root)?;
+    let (kind,at,payload,csv):(String,String,String,Option<String>)=conn.query_row("SELECT kind,recorded_at,payload,telemetry_csv FROM records WHERE id=?1 AND device_id=?2",params![row,id.key],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(err)?.ok_or("Registro no encontrado para este terminal")?;
+    Ok((serde_json::json!({"kind":kind,"recorded_at":at,"result":decode(payload)?}),csv))
 }
 fn get_profile(conn:&Connection,id:&Identity,complete:bool)->Result<Option<Value>,String>{
     // Without a known build fingerprint we keep historical records but never silently reuse them.
@@ -196,6 +230,30 @@ mod tests{
     use super::*;
     fn id(s:&str,fw:&str)->Identity{identity_from(s,s,s,"OUKITEL","P6 Plus","P6","").map(|mut i|{i.firmware=fw.into();i}).unwrap()}
     fn profile(at:&str,cancelled:bool)->Value{serde_json::json!({"schema":crate::technical_profile::PROFILE_SCHEMA,"collected_at":at,"cancelled":cancelled,"observed_fields":5,"sections":[]})}
+    #[test]fn telemetry_persists_without_original_file(){
+        let tmp=tempfile::tempdir().unwrap();
+        let a=id("ABC12345","fw1");let other=id("ABC12346","fw1");
+        let csv="utc,elapsed_s,current_ma\r\nfirst,0,500\r\nlast,5,600\r\n";
+        let path=tmp.path().join("telemetria.csv");std::fs::write(&path,csv).unwrap();
+        let report=serde_json::json!({"sample_count":2,"first_sample":{"utc":"first"},"last_sample":{"utc":"last"},"csv_path":path.to_string_lossy()});
+        let original=read_battery_csv_file(&report).unwrap();
+        assert_eq!(original,csv);
+        assert!(validate_battery_csv(&report,"utc,elapsed_s\nfirst,0\n").is_err());
+        assert!(validate_battery_csv(&report,"utc,elapsed_s\nfirst,0\nwrong,5\n").is_err());
+        save_battery(tmp.path(),&a,&report,Some(&original)).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let row=history(tmp.path(),&a).unwrap().records[0].id;
+        let (stored,telemetry)=read_record_with_csv(tmp.path(),&a,row).unwrap();
+        assert_eq!(stored["result"],report);assert_eq!(telemetry.as_deref(),Some(csv));
+        assert!(read_record_with_csv(tmp.path(),&other,row).is_err());
+        let conn=open(tmp.path()).unwrap();
+        conn.execute("UPDATE records SET telemetry_csv=NULL WHERE id=?1",params![row]).unwrap();
+        let revision:u64=conn.query_row("SELECT sync_revision FROM records WHERE id=?1",params![row],|r|r.get(0)).unwrap();
+        assert_eq!(revision,2);
+        conn.execute("UPDATE records SET telemetry_csv=?1,sync_revision=sync_revision+1 WHERE id=?2",params![csv,row]).unwrap();
+        let revision:u64=conn.query_row("SELECT sync_revision FROM records WHERE id=?1",params![row],|r|r.get(0)).unwrap();
+        assert_eq!(revision,3);
+    }
     #[test]fn identity_ignores_transport_and_distinguishes_devices(){
         let a=identity_from("192.168.1.4:5555","ABC12345","","OEM","Phone","p","fw").unwrap();
         let b=identity_from("ABC12345","ABC12345","","OEM","Phone","p","fw2").unwrap();
@@ -210,7 +268,7 @@ mod tests{
         save_profile(tmp.path(),&changed,&profile("second",false)).unwrap();
         save_security(tmp.path(),&a,&serde_json::json!({"privacy":{"score":42}})).unwrap();
         save_verification(tmp.path(),&a,&serde_json::json!({"schema":1,"profile_collected_at":"first","completed_at":"2026-01-01","entries":[],"complete":true})).unwrap();
-        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{}})).unwrap();
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{}}),None).unwrap();
         save_profile(tmp.path(),&b,&profile("other",false)).unwrap();
         let conn=open(tmp.path()).unwrap();
         conn.execute("INSERT INTO sync_ack(destination,record_id,revision) SELECT 'test',sync_id,1 FROM records",[]).unwrap();drop(conn);
@@ -231,8 +289,8 @@ mod tests{
         let v=serde_json::json!({"schema":1,"profile_collected_at":"first","completed_at":"2026-01-01","entries":[],"complete":true});
         save_verification(tmp.path(),&a,&v).unwrap();
         save_security(tmp.path(),&a,&serde_json::json!({"technical_profile":p,"security":{"score":42},"privacy":{"score":33}})).unwrap();
-        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5000}})).unwrap();
-        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5100},"reason":"Objetivo alcanzado"})).unwrap();
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5000}}),None).unwrap();
+        save_battery(tmp.path(),&a,&serde_json::json!({"metrics":{"capacity":5100},"reason":"Objetivo alcanzado"}),None).unwrap();
         let h=history(tmp.path(),&a).unwrap();assert_eq!(h.verification,Some(v));assert_eq!(h.report.unwrap()["privacy"]["score"],33);assert_eq!(h.records.len(),6);
         assert!(history(tmp.path(),&b).unwrap().records.is_empty());assert!(reusable(tmp.path(),&changed).unwrap().is_none());assert!(history(tmp.path(),&changed).unwrap().verification.is_none());
         assert!(read_record(tmp.path(),&b,h.records[0].id).is_err());
