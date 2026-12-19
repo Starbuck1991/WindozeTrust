@@ -153,7 +153,10 @@ export default function App() {
   const [history,setHistory]=useState<DeviceHistory|null>(null);
   const [savedDevices,setSavedDevices]=useState<SavedDevice[]>([]);
   const [savedKey,setSavedKey]=useState("");
+  const [savedRecordId,setSavedRecordId]=useState("");
   const selectedSaved=savedDevices.find(d=>d.key===savedKey);
+  const selectedRecord=selectedSaved?.records.length===1?selectedSaved.records[0]:selectedSaved?.records.find(r=>String(r.id)===savedRecordId);
+  useEffect(()=>{setSavedRecordId("");},[savedKey]);
   const [historyLoading,setHistoryLoading]=useState(false);
   const [storageError,setStorageError]=useState("");
   const [historyMessage,setHistoryMessage]=useState("");
@@ -227,7 +230,7 @@ export default function App() {
   async function exportHistoryRecord(record:RecordSummary){
     if(!savedKey||!selectedSaved)return;
     setExporting(true);setHistoryMessage("");
-    try{const data=await invoke<{kind:string;recorded_at:string;result:unknown}>("read_saved_record",{deviceKey:savedKey,recordId:record.id});const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_report",{category:data.kind==="battery"?"Bateria":"Auditoria",...exportTerminal(selectedSaved),json:JSON.stringify(data.kind==="battery"||data.kind==="security"?data.result:data,null,2)});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
+    try{const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_saved_record",{deviceKey:savedKey,recordId:record.id});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
     catch(e){setHistoryMessage(String(e));}finally{setExporting(false);}
   }
   const [update,setUpdate]=useState<UpdateStatus|null>(null);
@@ -360,7 +363,11 @@ export default function App() {
       <details className="panel sidebar-panel history-sidebar"><summary><h2><Database size={16}/> Historial del dispositivo</h2></summary><div className="history-sidebar-content">
       {savedDevices.length===0?<p className="muted">No hay informes guardados.</p>:<>
         <label>Dispositivo<select aria-label="Dispositivo del historial" value={savedKey} disabled={busy||exporting} onChange={e=>{setSavedKey(e.target.value);setConfirmDelete(null);setHistoryMessage("");}}>{savedDevices.map(d=><option key={d.key} value={d.key}>{d.manufacturer} {d.model} · {d.key.slice(0,8)}</option>)}</select></label>
-        {selectedSaved&&<><p className="muted">{selectedSaved.records.length} registros locales</p><div className="history-records">{selectedSaved.records.map(r=><div className="history-record" key={r.id}><strong>{recordNames[r.kind]}</strong><small>{new Date(r.recorded_at).toLocaleString()}{r.kind==="battery"?(r.complete?" · Completada":r.battery_sample_count===0?" · No iniciada":" · Incompleta"):(r.kind==="profile"||r.kind==="verification")&&!r.complete?" · Parcial":""}</small><button disabled={busy||exporting} onClick={()=>void exportHistoryRecord(r)}><FileJson size={15}/> Descargar JSON</button></div>)}</div>
+        {selectedSaved&&<><label>Informe<select aria-label="Informe para descargar" value={selectedRecord?String(selectedRecord.id):""} disabled={busy||exporting} onChange={e=>{setSavedRecordId(e.target.value);setHistoryMessage("");}}>
+          {!selectedRecord&&<option value="">Selecciona un informe ({selectedSaved.records.length})</option>}
+          {selectedSaved.records.map(r=><option key={r.id} value={String(r.id)}>{recordNames[r.kind]} · {new Date(r.recorded_at).toLocaleString("es-ES")}{r.kind==="battery"?(r.complete?" · Completada":r.battery_sample_count===0?" · No iniciada":" · Incompleta"):(r.kind==="profile"||r.kind==="verification")&&!r.complete?" · Parcial":""}</option>)}
+        </select></label>
+        <button title="Reconstruir el JSON desde la base de datos y copiarlo al portapapeles" disabled={busy||exporting||!selectedRecord} onClick={()=>{if(selectedRecord)void exportHistoryRecord(selectedRecord);}}><FileJson size={15}/> {exporting?"Exportando…":"Descargar y copiar JSON"}</button>
         <button disabled={busy||historyLoading||exporting||updating} onClick={()=>setConfirmDelete(savedKey)}>Borrar historial</button>
         {confirmDelete===savedKey&&<div className="battery-warning" role="alert"><p><strong>¿Borrar los {selectedSaved.records.length} registros de este dispositivo?</strong></p><p>No se borrarán los archivos exportados ni las copias del servidor.</p><button disabled={busy} onClick={()=>void deleteHistory()}>Confirmar borrado</button><button disabled={busy} onClick={()=>setConfirmDelete(null)}>Cancelar</button></div>}</>}
       </>}{historyMessage&&<p role="status">{historyMessage}</p>}</div></details>
