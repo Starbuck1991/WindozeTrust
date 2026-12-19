@@ -249,8 +249,22 @@ async fn run_battery_test(app:tauri::AppHandle,adb_path:String,serial:String,con
         let report=battery_test::run(&adb_path,&serial,config,&dir,&previous,&cancel,&|p|{let _=app.emit("battery-progress",p);})?;
         // Battery tests can intentionally switch to wireless ADB; never infer
         // another device from an IP address. The battery module verifies its witness.
-        if let Some(id)=identity.as_ref(){if let Err(e)=report.summary_json().and_then(|v|device_db::save_battery(&db,id,&v)){storage_warning(&app,e);}}
+        match report.summary_json(){
+            Ok(v) if v["sample_count"].as_u64().unwrap_or(0)>0=>{
+                if let Some(id)=identity.as_ref(){if let Err(e)=device_db::save_battery(&db,id,&v){storage_warning(&app,e);}}
+            },
+            Ok(_)=>{}, // setup failures are not battery measurements
+            Err(e)=>storage_warning(&app,e),
+        }
         Ok(report)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn copy_battery_result(report:serde_json::Value)->Result<(),String>{
+    tauri::async_runtime::spawn_blocking(move||{
+        let summary=battery_test::summarize_report(report)?;
+        let json=serde_json::to_string_pretty(&summary).map_err(|e|e.to_string())?;
+        export::copy_json(&json)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -367,7 +381,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
