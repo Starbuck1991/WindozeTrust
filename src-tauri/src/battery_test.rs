@@ -682,8 +682,12 @@ fn chart_samples(samples:&[Sample])->Vec<Sample>{
     }
     indices.into_iter().map(|i|samples[i].clone()).collect()
 }
-pub(crate) fn regenerate_charts(folder:&Path,report:&Value)->Vec<String>{
-    if let Some(data)=report.get("chart_data"){battery_charts::regenerate(folder,data)}else{Vec::new()}
+pub(crate) fn regenerate_charts(folder:&Path,report:&Value)->(Vec<String>,Vec<String>){
+    let Some(data)=report.get("chart_data")else{return (Vec::new(),Vec::new());};
+    match serde_json::from_value::<battery_charts::ChartData>(data.clone()){
+        Ok(data)=>{let rendered=battery_charts::render(folder,&data);(rendered.files,rendered.errors)},
+        Err(e)=>(Vec::new(),vec![format!("No se pudieron reconstruir los gráficos: {e}")]),
+    }
 }
 fn csv_sample(writer:&mut csv::Writer<fs::File>,sample:&Sample)->Result<(),String>{writer.serialize(sample).map_err(|e|e.to_string())?;writer.flush().map_err(|e|e.to_string())}
 fn comparison(m:&Metrics,p:&Probe,commercial:Option<f64>,previous:&[Value])->Value{
