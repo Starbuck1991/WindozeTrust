@@ -27,6 +27,7 @@ pub struct State {
     #[serde(default)] pub cve_file:String,
     #[serde(default)] pub nvd_file:String,
     pub sources:BTreeMap<String,Source>,
+    #[serde(default)] pub previous:BTreeMap<String,String>,
 }
 #[derive(Serialize)]
 pub struct UpdateStatus {
@@ -79,6 +80,15 @@ pub fn paths(root:&Path)->Paths{
         return Paths{engines:missing.clone(),rules:missing.join("rules"),trackers:missing.join("trackers.json")};
     }
     Paths{engines:root.to_path_buf(),rules:root.join("quark-rules/rules"),trackers:root.join("trackers.json")}
+}
+pub fn quark_catalog_candidates(root:&Path)->Vec<PathBuf>{
+    let mut candidates=vec![paths(root).rules];
+    if let Ok(state)=read(root){
+        if let Some(path)=state.previous.get("quark_rules").and_then(|s|managed_path(root,s)){
+            if !candidates.contains(&path){candidates.push(path);}
+        }
+    }
+    candidates
 }
 fn due(last:i64,now:i64)->bool{last<=0||last>now||now.saturating_sub(last)>=86400}
 fn engine_status(root:&Path)->UpdateStatus{
