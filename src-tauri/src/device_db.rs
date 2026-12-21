@@ -99,19 +99,33 @@ pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,profile_at,payload) VALUES(?1,?2,'security',?3,?4,?5)",params![id.key,id.firmware,now(),p["collected_at"].as_str(),json(v)?]).map_err(err)?;
     tx.commit().map_err(err)
 }
-/// Update only the selected historical security assessment. The original scan
-/// remains in the payload and the sync trigger advances the existing record.
-pub fn recalculate_security(root:&Path,analyzers:&Path,key:&str,row:i64)->Result<Value,String>{
+/// Startup migration: preserve identifiers, dates and raw evidence. The sync
+/// trigger increments the revision only when a report actually changes.
+#[derive(Clone,Default,Serialize)]
+pub struct QuarkRepairSummary{pub repaired:usize,pub errors:Vec<String>}
+pub fn repair_quark_history(root:&Path,analyzers:&Path)->Result<QuarkRepairSummary,String>{
     let mut conn=open(root)?;
-    let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
-    let payload:String=tx.query_row("SELECT payload FROM records WHERE id=?1 AND device_id=?2 AND kind='security'",params![row,key],|r|r.get(0))
-        .optional().map_err(err)?.ok_or("Informe de seguridad no encontrado para este terminal")?;
-    let mut report=decode(payload)?;
-    let changed=crate::audit::recalculate_quark(&mut report,analyzers)?;
-    if changed{tx.execute("UPDATE records SET payload=?1 WHERE id=?2 AND device_id=?3 AND kind='security'",params![json(&report)?,row,key]).map_err(err)?;}
-    tx.commit().map_err(err)?;
-    Ok(serde_json::json!({"changed":changed,"security":report["security"]["score"],"privacy":report["privacy"]["score"],
-        "security_coverage":report["security"]["coverage"],"privacy_coverage":report["privacy"]["coverage"]}))
+    let ids={
+        let mut st=conn.prepare("SELECT id FROM records WHERE kind='security' AND instr(payload,'reglas revisadas coinciden con la definición local')>0 ORDER BY id").map_err(err)?;
+        let rows=st.query_map([],|r|r.get::<_,i64>(0)).map_err(err)?;
+        rows.collect::<Result<Vec<_>,_>>().map_err(err)?
+    };
+    let mut summary=QuarkRepairSummary::default();
+    for row in ids{
+        let result=(||->Result<bool,String>{
+            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+            let payload:Option<String>=tx.query_row("SELECT payload FROM records WHERE id=?1 AND kind='security'",params![row],|r|r.get(0)).optional().map_err(err)?;
+            let Some(payload)=payload else{return Ok(false);};
+            let mut report=decode(payload)?;
+            if !crate::audit::needs_quark_repair(&report){return Ok(false);}
+            let changed=crate::audit::recalculate_quark(&mut report,analyzers)?;
+            if changed{tx.execute("UPDATE records SET payload=?1 WHERE id=?2 AND kind='security'",params![json(&report)?,row]).map_err(err)?;}
+            tx.commit().map_err(err)?;
+            Ok(changed)
+        })();
+        match result{Ok(true)=>summary.repaired+=1,Ok(false)=>{},Err(e)=>summary.errors.push(format!("Registro {row}: {e}"))}
+    }
+    Ok(summary)
 }
 /// Preserve the original UTF-8 bytes (including line endings). Validation
 /// ensures that we attach the complete telemetry of this particular run.
