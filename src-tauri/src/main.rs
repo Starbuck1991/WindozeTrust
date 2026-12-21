@@ -220,15 +220,7 @@ async fn read_saved_record(app:tauri::AppHandle,device_key:String,record_id:i64)
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
-async fn recalculate_saved_audit(app:tauri::AppHandle,device_key:String,record_id:i64)->Result<serde_json::Value,String>{
-    let db=database_root(&app)?;let root=managed_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move||{
-        check_open(&app)?;
-        let sync=app.state::<SyncControl>();let _sync=sync.0.try_lock().map_err(|_|"Hay una sincronización en curso; espera a que termine.")?;
-        let _lock=updates::lock(&root)?;
-        device_db::recalculate_security(&db,&root,&device_key,record_id)
-    }).await.map_err(|e|e.to_string())?
-}
+fn startup_repair_status(state:tauri::State<'_,device_db::QuarkRepairSummary>)->device_db::QuarkRepairSummary{state.inner().clone()}
 #[tauri::command]
 async fn export_saved_record(app:tauri::AppHandle,device_key:String,record_id:i64)->Result<export::ExportResult,String>{
     let db=database_root(&app)?;
@@ -407,11 +399,21 @@ fn main() {
         .manage(PatternOwner::default())
         .manage(CameraOwner::default())
         .manage(CameraRun::default())
+        .setup(|app|{
+            let repair=(||->Result<device_db::QuarkRepairSummary,String>{
+                let db=database_root(app.handle())?;
+                let root=managed_root(app.handle())?;
+                let _lock=updates::lock(&root)?;
+                device_db::repair_quark_history(&db,&root)
+            })();
+            app.manage(repair.unwrap_or_else(|e|device_db::QuarkRepairSummary{repaired:0,errors:vec![e]}));
+            Ok(())
+        })
         .on_window_event(|window,event|{if let tauri::WindowEvent::CloseRequested{api,..}=event{
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, recalculate_saved_audit, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
