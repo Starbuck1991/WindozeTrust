@@ -233,17 +233,6 @@ export default function App() {
     try{const r=await invoke<{path:string|null;copied:boolean;errors:string[]}>("export_saved_record",{deviceKey:savedKey,recordId:record.id});setHistoryMessage([r.copied?"Registro copiado al portapapeles.":"",r.path?"Archivo: "+r.path:"",...r.errors].filter(Boolean).join(" "));}
     catch(e){setHistoryMessage(String(e));}finally{setExporting(false);}
   }
-  async function recalculateHistoryRecord(record:RecordSummary){
-    if(!savedKey||record.kind!=="security")return;
-    setExporting(true);setHistoryMessage("Recalculando la evaluación con las evidencias guardadas…");
-    try{
-      const r=await invoke<{changed:boolean;security:number|null;privacy:number|null;security_coverage:number|null;privacy_coverage:number|null}>("recalculate_saved_audit",{deviceKey:savedKey,recordId:record.id});
-      await refreshSavedHistory(savedKey);
-      if(history?.device_key===savedKey&&history.report_at===record.recorded_at){try{applyHistory(await fetchHistory(),true);}catch{}}
-      setHistoryMessage((r.changed?"Evaluación recalculada y guardada.":"El informe ya está actualizado.")+
-        " Seguridad: "+(r.security??"No disponible")+"/100 · Privacidad: "+(r.privacy??"No disponible")+"/100. No se repitió el análisis de APK.");
-    }catch(e){setHistoryMessage(String(e));}finally{setExporting(false);}
-  }
   const [update,setUpdate]=useState<UpdateStatus|null>(null);
   const [updating,setUpdating]=useState(false);
   const [updateProgress,setUpdateProgress]=useState<{stage:string;completed:number;total:number;detail:string;elapsed_seconds:number}|null>(null);
@@ -260,6 +249,15 @@ export default function App() {
   function toggleAuto(value:boolean){setAutoUpdate(value);try{localStorage.setItem("windozetrust.autoUpdate",String(value));}catch{}}
   const [logs,setLogs]=useState<string[]>(["Conecta un dispositivo con depuración USB autorizada."]);
   const log=(msg:string)=>setLogs(old=>[...old, new Date().toLocaleTimeString()+"  "+msg]);
+  useEffect(()=>{
+    let disposed=false;
+    invoke<{repaired:number;errors:string[]}>("startup_repair_status").then(r=>{
+      if(disposed)return;
+      if(r.repaired>0)log("Evaluaciones históricas de Quark corregidas: "+r.repaired+".");
+      for(const error of r.errors)log("Corrección histórica de Quark pendiente: "+error);
+    }).catch(e=>{if(!disposed)log("No se pudo consultar la corrección histórica: "+String(e));});
+    return()=>{disposed=true;};
+  },[]);
   async function refresh(manual=false){
     const context=discoveryContext.current;
     if(context.shutdown||(!manual&&context.busy))return;
@@ -379,7 +377,6 @@ export default function App() {
           {selectedSaved.records.map(r=><option key={r.id} value={String(r.id)}>{recordNames[r.kind]} · {new Date(r.recorded_at).toLocaleString("es-ES")}{r.kind==="battery"?(r.complete?" · Completada":r.battery_sample_count===0?" · No iniciada":" · Incompleta"):(r.kind==="profile"||r.kind==="verification")&&!r.complete?" · Parcial":""}</option>)}
         </select></label>
         <button title="Reconstruir el JSON desde la base de datos y copiarlo al portapapeles" disabled={busy||exporting||!selectedRecord} onClick={()=>{if(selectedRecord)void exportHistoryRecord(selectedRecord);}}><FileJson size={15}/> {exporting?"Exportando…":"Descargar y copiar JSON"}</button>
-        {selectedRecord?.kind==="security"&&<button title="Reevaluar las reglas de Quark sobre las evidencias originales, sin repetir la auditoría" disabled={busy||exporting||updating} onClick={()=>{if(selectedRecord)void recalculateHistoryRecord(selectedRecord);}}><RefreshCw size={15}/> Recalcular evaluación</button>}
         <button disabled={busy||historyLoading||exporting||updating} onClick={()=>setConfirmDelete(savedKey)}>Borrar historial</button>
         {confirmDelete===savedKey&&<div className="battery-warning" role="alert"><p><strong>¿Borrar los {selectedSaved.records.length} registros de este dispositivo?</strong></p><p>No se borrarán los archivos exportados ni las copias del servidor.</p><button disabled={busy} onClick={()=>void deleteHistory()}>Confirmar borrado</button><button disabled={busy} onClick={()=>setConfirmDelete(null)}>Cancelar</button></div>}</>}
       </>}{historyMessage&&<p role="status">{historyMessage}</p>}</div></details>
