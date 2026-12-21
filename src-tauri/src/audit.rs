@@ -1098,6 +1098,17 @@ fn finish_control(privacy:&mut DomainAssessment,apps:&[AppExposure],catalog:&BTr
         privacy.detail.push_str(&format!(" Control estimado de aplicaciones relevantes: {coverage} %. Control desconocido: sin descuento, confianza reducida."));
     }
 }
+/// Recognise only the legacy Quark compatibility assessment that lost coverage.
+pub fn needs_quark_repair(report:&serde_json::Value)->bool{
+    if report["methodology"]!="observed-risk-static-v2"||!report["blocker"].is_null()||report["analysis"]["cancelled"].as_bool()!=Some(false)||report["quark_recalculation"].is_object(){return false;}
+    report["checks"].as_array().is_some_and(|checks|checks.iter().any(|c|{
+        if !matches!(c["id"].as_str(),Some("quark_security"|"quark_privacy")){return false;}
+        let Some((counts,suffix))=c["detail"].as_str().and_then(|s|s.split_once(" reglas revisadas coinciden con la definición local; ")) else{return false;};
+        let Some((matched,expected))=counts.split_once(" de ") else{return false;};
+        let (Ok(matched),Ok(expected),Some(installed))=(matched.parse::<usize>(),expected.parse::<usize>(),suffix.split_whitespace().next().and_then(|s|s.parse::<usize>().ok())) else{return false;};
+        matched<expected||matched<installed
+    }))
+}
 pub fn recalculate_quark(report:&mut serde_json::Value,root:&std::path::Path)->Result<bool,String>{
     if report["methodology"]!="observed-risk-static-v2"||!report["blocker"].is_null()||report["analysis"]["cancelled"].as_bool()!=Some(false){
         return Err("Informe incompatible o interrumpido; no se modifica.".into());
@@ -1179,7 +1190,7 @@ mod tests{
             for (_,_,items) in defs{
                 for &(id,_) in *items{
                     let mut c=check(id,"permissions",id,Status::Pass,"fixture",vec![]);c.domain=domain;
-                    if id.starts_with("quark_"){c.status=Status::Unknown;c.risk=Some(0.0);c.observed_fraction=Some(1.0/285.0);}
+                    if id.starts_with("quark_"){c.status=Status::Unknown;c.risk=Some(0.0);c.observed_fraction=Some(1.0/285.0);c.detail="1 de 282 reglas revisadas coinciden con la definición local; 285 instaladas.".into();}
                     checks.push(c);
                 }
             }
@@ -1189,12 +1200,33 @@ mod tests{
         let apps=vec![AppExposure{package:"com.test".into(),scope:"system".into(),permissions_observed:true,code_coverage:1.0,granted:vec!["CAMERA".into()],behavior:vec!["100% · 00002.json · camera".into()],..AppExposure::default()}];
         let mut report=serde_json::json!({"methodology":"observed-risk-static-v2","blocker":null,"analysis":{"cancelled":false,"engines":[{"engine":"Quark","status":"info","evidence":[catalog.inventory_evidence().unwrap()]}],"elapsed_seconds":42},
             "application_exposure":apps,"checks":checks,"security":{"score":0},"privacy":{"score":0},"app_recommendations":[]});
+        assert!(needs_quark_repair(&report));
         let original=report["analysis"].clone();let tmp=tempfile::tempdir().unwrap();
+        // Exercise the real startup database migration, including revision and
+        // identity preservation, rather than only testing the scoring function.
+        let db=crate::device_db::open(tmp.path()).unwrap();
+        db.execute("INSERT INTO devices(id,manufacturer,model,last_seen) VALUES ('test','Test','Device','original')",[]).unwrap();
+        db.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,payload) VALUES ('test','fw','security','original',?1)",[report.to_string()]).unwrap();
+        let original_row:(i64,String,i64)=db.query_row("SELECT id,sync_id,sync_revision FROM records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        let migration=crate::device_db::repair_quark_history(tmp.path(),tmp.path()).unwrap();
+        assert_eq!(migration.repaired,1);assert!(migration.errors.is_empty());
+        let migrated:(i64,String,i64,String,String)=db.query_row("SELECT id,sync_id,sync_revision,recorded_at,payload FROM records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_eq!((migrated.0,migrated.1,migrated.2),(original_row.0,original_row.1,original_row.2+1));
+        assert_eq!(migrated.3,"original");
+        let migrated_report:serde_json::Value=serde_json::from_str(&migrated.4).unwrap();
+        assert_eq!(migrated_report["analysis"],original);
+        assert!(!needs_quark_repair(&migrated_report));
+        let again=crate::device_db::repair_quark_history(tmp.path(),tmp.path()).unwrap();
+        assert_eq!(again.repaired,0);assert!(again.errors.is_empty());
+        let revision:i64=db.query_row("SELECT sync_revision FROM records",[],|r|r.get(0)).unwrap();
+        assert_eq!(revision,original_row.2+1);
+
         assert!(recalculate_quark(&mut report,tmp.path()).unwrap());
         assert_eq!(report["analysis"],original);
         assert_eq!(report["privacy"]["coverage"],100);
         assert!(report["privacy"]["score"].as_u64().unwrap()>0);
         assert_eq!(report["quark_recalculation"]["original"]["privacy"]["score"],0);
+        assert!(!needs_quark_repair(&report));
         let saved=report.clone();assert!(!recalculate_quark(&mut report,tmp.path()).unwrap());assert_eq!(report,saved);
     }
     #[test]fn credential_is_user_scoped(){
