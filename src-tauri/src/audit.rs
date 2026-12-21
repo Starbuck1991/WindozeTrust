@@ -1,16 +1,16 @@
 use crate::{adb,privacy,audit_gate::{Blocker,Gate},audit_session::Session};
 use chrono::{NaiveDate, Utc};
-use serde::Serialize;
+use serde::{Serialize,Deserialize};
 use std::collections::{BTreeMap,BTreeSet};
 use sha2::{Digest,Sha256};
 
 #[derive(Serialize)]
 pub struct Observation { id: &'static str, label: &'static str, value: Option<String>, error: Option<String> }
-#[derive(Serialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
 #[serde(rename_all="snake_case")]
 enum Status { Pass, Warning, Info, Unknown, Simulated, Disabled }
 #[derive(Serialize)]
-struct Check { domain: &'static str, id: &'static str, module: &'static str, title: &'static str, status: Status, detail: String, evidence: Vec<String>, #[serde(skip_serializing_if="Option::is_none")] penalty_points:Option<u8>, #[serde(skip_serializing_if="Option::is_none")] risk:Option<f64>, #[serde(skip_serializing_if="Option::is_none")] observed_fraction:Option<f64> }
+struct Check { domain: &'static str, id: &'static str, module: &'static str, title: String, status: Status, detail: String, evidence: Vec<String>, #[serde(skip_serializing_if="Option::is_none")] penalty_points:Option<u8>, #[serde(skip_serializing_if="Option::is_none")] risk:Option<f64>, #[serde(skip_serializing_if="Option::is_none")] observed_fraction:Option<f64> }
 #[derive(Serialize)]
 struct DomainAssessment { score: Option<u8>, verdict: &'static str, coverage: Option<u8>, risk_level:&'static str, confidence:&'static str, #[serde(skip_serializing_if="Option::is_none")] control_coverage:Option<u8>, priority_findings:Vec<String>, main_findings:Vec<String>, categories: Vec<CategoryScore>, detail:String }
 #[derive(Serialize)]
@@ -44,7 +44,7 @@ fn observe(path:&str,serial:&str,id:&'static str,label:&'static str,cmd:&[&str])
     }
 }
 fn check(id:&'static str,module:&'static str,title:&'static str,status:Status,detail:impl Into<String>,evidence:Vec<String>)->Check{
-    Check{domain: if matches!(module,"integrity"|"patch"|"cve"|"root"|"configuration"|"isolation"|"administration"|"network_security"|"security_code") {"security"} else {"privacy"},id,module,title,status,detail:detail.into(),evidence,penalty_points:None,risk:None,observed_fraction:None}
+    Check{domain: if matches!(module,"integrity"|"patch"|"cve"|"root"|"configuration"|"isolation"|"administration"|"network_security"|"security_code") {"security"} else {"privacy"},id,module,title:title.to_owned(),status,detail:detail.into(),evidence,penalty_points:None,risk:None,observed_fraction:None}
 }
 fn unknown(id:&'static str,module:&'static str,title:&'static str,detail:impl Into<String>)->Check{
     check(id,module,title,Status::Unknown,detail,vec![])
@@ -433,15 +433,15 @@ fn aggregate_check(checks:&[Check],id:&'static str,module:&'static str,title:&'s
     let risk=found.iter().map(|c|check_risk(c)).fold(0.0,f64::max);
     risk_check(id,module,title,coverage,risk,found.iter().map(|c|format!("{}: {:?} · {}",c.title,c.status,c.evidence.join(", "))).collect(),"Indicadores correlacionados de configuración; se usa el más severo, sin sumar manifestaciones de la misma exposición.")
 }
-#[derive(Serialize,Default)]
+#[derive(Serialize,Deserialize,Default)]
 struct AppExposure{
-    package:String,scope:&'static str,granted:Vec<String>,privileged:Option<bool>,app_id:Option<u32>,
+    package:String,scope:String,granted:Vec<String>,privileged:Option<bool>,app_id:Option<u32>,
     fixed_runtime:Vec<String>,behavior:Vec<String>,trackers:Vec<String>,code_complete:bool,trackers_complete:bool,
     code_coverage:f64,trackers_coverage:f64,permissions_observed:bool,
     special_access:Vec<String>,
     control:AppControl, control_reason:String, launcher_visible:Option<bool>, enabled_state:Option<u8>,
 }
-#[derive(Serialize,Default,Clone,Copy,PartialEq,Eq,Debug)]
+#[derive(Serialize,Deserialize,Default,Clone,Copy,PartialEq,Eq,Debug)]
 #[serde(rename_all="snake_case")]
 enum AppControl { Uninstallable, Disableable, Integrated, #[default] Unknown }
 impl AppControl{
@@ -500,7 +500,7 @@ fn app_coverage(p:&privacy::PackageResult,engine:&str)->f64{
 fn app_exposures(known:&BTreeSet<String>,system:&[String],data:Option<&PermissionData>,analysis:&privacy::ScanReport,checks:&[Check])->Vec<AppExposure>{
     known.iter().map(|name|{
         let p=analysis.packages.iter().find(|p|&p.package==name);
-        let mut app=AppExposure{package:name.clone(),scope:if system.contains(name){"system"}else{"third_party"},..AppExposure::default()};
+        let mut app=AppExposure{package:name.clone(),scope:if system.contains(name){"system".into()}else{"third_party".into()},..AppExposure::default()};
         if let Some(d)=data{
             app.permissions_observed=d.packages.contains(name)&&d.user_packages.contains(name);
             app.granted=d.grants.get(name).into_iter().flatten().cloned().collect();
@@ -552,22 +552,71 @@ fn canonical_json(v:&serde_json::Value)->String{
         _=>v.to_string(),
     }
 }
-fn reviewed_rules(root:&str)->(BTreeMap<String,ReviewedRule>,usize,usize){
-    let dir=crate::updates::paths(std::path::Path::new(root)).rules;
-    let mut reviewed=BTreeMap::new();
-    let mut expected=0;
+// Restore only the reviewed numeric score before hashing. This is equivalent
+// to a score-independent semantic fingerprint, but retains the original
+// reviewed SHA-256 as the trust anchor. Missing/non-numeric scores are rejected.
+fn reviewed_digest(mut v:serde_json::Value,score:&str)->Option<String>{
+    let obj=v.as_object_mut()?;
+    if !obj.get("score")?.is_number(){return None;}
+    let original:serde_json::Value=serde_json::from_str(score).ok()?;
+    if !original.is_number(){return None;}
+    obj.insert("score".into(),original);
+    Some(format!("{:x}",Sha256::digest(canonical_json(&v).as_bytes())))
+}
+struct RuleCatalog{
+    reviewed:BTreeMap<String,ReviewedRule>,expected:usize,installed:usize,
+    new_rules:usize,modified:usize,missing:usize,inventory:Option<String>,
+}
+impl RuleCatalog{
+    fn detail(&self)->String{format!("{} de {} reglas revisadas compatibles; {} instaladas. Nuevas: {}; modificadas o ilegibles: {}; ausentes: {}. Se ignora únicamente la ponderación numérica score de Quark; los cambios funcionales no puntúan.",self.reviewed.len(),self.expected,self.installed,self.new_rules,self.modified,self.missing)}
+    fn inventory_evidence(&self)->Option<String>{self.inventory.as_ref().map(|h|format!("Reglas JSON: {}; SHA-256 del inventario: {h}",self.installed))}
+}
+fn reviewed_definitions()->BTreeMap<&'static str,(ReviewedRule,&'static str,&'static str)>{
+    let mut definitions=BTreeMap::new();
     for line in include_str!("quark_risk_catalog.tsv").lines().filter(|l|!l.starts_with('#')){
         let fields:Vec<_>=line.split('\t').collect();
-        if fields.len()!=5{continue;}
-        expected+=1;
-        let Some(v)=std::fs::read(dir.join(fields[0])).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())else{continue;};
-        let digest=format!("{:x}",Sha256::digest(canonical_json(&v).as_bytes()));
-        if digest!=fields[3]{continue;}
+        if fields.len()!=6{continue;}
         let Ok(level)=fields[1].parse::<u8>()else{continue;};
-        reviewed.insert(fields[0].to_owned(),ReviewedRule{level,family:fields[2],security:fields[4].contains("seguridad"),privacy:fields[4].contains("privacidad")});
+        definitions.insert(fields[0],(ReviewedRule{level,family:fields[2],security:fields[4].contains("seguridad"),privacy:fields[4].contains("privacidad")},fields[3],fields[5]));
     }
-    let installed=std::fs::read_dir(dir).ok().into_iter().flatten().flatten().filter(|e|e.path().extension().is_some_and(|x|x=="json")).count();
-    (reviewed,expected,installed)
+
+    definitions
+}
+// Raw inventory hashes verified against all 285 upstream files in revision
+// 5812c95... and the exact score-only reverse patch to revision 9dbe0d0....
+// This permits recovery even if the updater has removed those snapshots.
+fn known_historical_catalog(proof:&str)->Option<RuleCatalog>{
+    let (installed,hash)=match proof{
+        "Reglas JSON: 285; SHA-256 del inventario: 6a3cc6ec086a3d5acffb8e4d09886f1171355cb3f45fb106a162b55a6fbcb7ed"=>(285,"6a3cc6ec086a3d5acffb8e4d09886f1171355cb3f45fb106a162b55a6fbcb7ed"),
+        "Reglas JSON: 282; SHA-256 del inventario: 0dd21ea303c9a88312769e0313e3a5cdfc80f34edc7d64f0924bd473df911591"=>(282,"0dd21ea303c9a88312769e0313e3a5cdfc80f34edc7d64f0924bd473df911591"),
+        _=>return None,
+    };
+    let definitions=reviewed_definitions();
+    let expected=definitions.len();
+    let reviewed=definitions.into_iter().filter(|(id,_)|id.trim_end_matches(".json").parse::<usize>().is_ok_and(|n|n<=installed))
+        .map(|(id,(rule,_,_))|(id.to_owned(),rule)).collect::<BTreeMap<_,_>>();
+    if reviewed.len()!=installed{return None;}
+    Some(RuleCatalog{reviewed,expected,installed,new_rules:0,modified:0,missing:expected.saturating_sub(installed),inventory:Some(hash.into())})
+}
+fn inspect_rules(dir:&std::path::Path)->RuleCatalog{
+    let definitions=reviewed_definitions();
+    let mut c=RuleCatalog{reviewed:BTreeMap::new(),expected:definitions.len(),installed:0,new_rules:0,modified:0,missing:definitions.len(),inventory:None};
+    let Ok(entries)=std::fs::read_dir(dir)else{return c;};
+    let Ok(mut paths)=entries.map(|e|e.map(|e|e.path())).collect::<Result<Vec<_>,_>>()else{return c;};
+    paths.retain(|p|p.extension().is_some_and(|x|x=="json"));paths.sort();
+    c.installed=paths.len();let mut hash=Sha256::new();let mut complete=true;
+    for path in paths{
+        let Some(name)=path.file_name().and_then(|n|n.to_str())else{complete=false;continue;};
+        let definition=definitions.get(name);
+        if definition.is_some(){c.missing-=1;}else{c.new_rules+=1;}
+        let Ok(bytes)=std::fs::read(&path)else{complete=false;if definition.is_some(){c.modified+=1;}continue;};
+        hash.update(name.as_bytes());hash.update(format!("{:x}",Sha256::digest(&bytes)).as_bytes());
+        let Some(&(rule,digest,score))=definition else{continue;};
+        let actual=serde_json::from_slice(&bytes).ok().and_then(|v|reviewed_digest(v,score));
+        if actual.as_deref()==Some(digest){c.reviewed.insert(name.to_owned(),rule);}else{c.modified+=1;}
+    }
+    if complete&&c.installed>0{c.inventory=Some(format!("{:x}",hash.finalize()));}
+    c
 }
 fn permission_risk(app:&AppExposure,group:&[&str])->f64{
     if !has_any(app,group){return 0.0;}
@@ -608,7 +657,8 @@ fn rule_risk(app:&AppExposure,rule:ReviewedRule,confidence:&str)->(&'static str,
     };
     (group,risk)
 }
-fn quark_check(apps:&[AppExposure],inventory:f64,catalog:&BTreeMap<String,ReviewedRule>,expected:usize,installed:usize,security:bool)->Check{
+fn quark_check(apps:&[AppExposure],inventory:f64,rules:&RuleCatalog,security:bool)->Check{
+    let catalog=&rules.reviewed;
     let mut evidence=vec![];let mut risk:f64=0.0;
     for app in apps{
         let mut families:BTreeMap<&str,(f64,&str)>=BTreeMap::new();
@@ -629,13 +679,12 @@ fn quark_check(apps:&[AppExposure],inventory:f64,catalog:&BTreeMap<String,Review
             evidence.push(format!("{} · {} · {} · relevancia {:.0}/100{} · {entry}",app.package,app.scope,family,severity*100.0,if security{String::new()}else{format!(" · control ×{}",app.control.multiplier())}));
         }
     }
-    let coverage=inventory*if apps.is_empty(){0.0}else{apps.iter().map(|a|a.code_coverage*if a.permissions_observed{1.0}else{0.75}).sum::<f64>()/apps.len() as f64}*fraction(catalog.len(),expected.max(installed));
+    let coverage=inventory*if apps.is_empty(){0.0}else{apps.iter().map(|a|a.code_coverage*if a.permissions_observed{1.0}else{0.75}).sum::<f64>()/apps.len() as f64}*fraction(catalog.len(),rules.expected.max(rules.installed));
     risk_check(if security{"quark_security"}else{"quark_privacy"},if security{"security_code"}else{"code"},if security{"Quark: capacidades de seguridad"}else{"Quark: capacidades sensibles de privacidad"},coverage,risk,evidence,
-        format!("{} de {expected} reglas revisadas coinciden con la definición local; {installed} instaladas. Nuevas o modificadas quedan sin puntuación. Máxima relevancia por capacidad y paquete; 80/100 % es coincidencia de API, no probabilidad. Niveles 0 y 1 no puntúan; nivel 2 se contextualiza; nivel 3 requiere revisión prioritaria. No prueba ejecución ni transferencia.",catalog.len()))
+        format!("{} Máxima relevancia por capacidad y paquete; 80/100 % es coincidencia de API, no probabilidad. Niveles 0 y 1 no puntúan; nivel 2 se contextualiza; nivel 3 requiere revisión prioritaria. No prueba ejecución ni transferencia.",rules.detail()))
 }
-fn tracking_classes(root:&str)->BTreeMap<String,String>{
+fn tracking_classes(path:&std::path::Path)->BTreeMap<String,String>{
     // Use the catalogue's declared categories, not guessed company names.
-    let path=crate::updates::paths(std::path::Path::new(root)).trackers;
     let Some(value)=std::fs::read(path).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok())else{return BTreeMap::new();};
     value.get("trackers").and_then(|v|v.as_object()).into_iter().flat_map(|v|v.values()).filter_map(|v|{
         let id=v.get("id")?.as_u64()?.to_string();
@@ -694,7 +743,7 @@ fn control_coverage(apps:&[AppExposure],catalog:&BTreeMap<String,ReviewedRule>)-
     if relevant.is_empty(){return None;}
     Some((100.0*fraction(relevant.iter().filter(|a|a.control!=AppControl::Unknown).count(),relevant.len())).round() as u8)
 }
-fn static_checks(checks:&[Check],data:Option<&PermissionData>,apps:&[AppExposure],catalog:&BTreeMap<String,ReviewedRule>,expected:usize,installed:usize,tracking:&BTreeMap<String,String>)->Vec<Check>{
+fn static_checks(checks:&[Check],data:Option<&PermissionData>,apps:&[AppExposure],rules:&RuleCatalog,tracking:&BTreeMap<String,String>)->Vec<Check>{
     let mut result=vec![
         aggregate_check(checks,"boot_chain","integrity","Cadena de arranque y compilación",&["boot","lock","verity","build_type","tags"]),
         aggregate_check(checks,"debug_exposure","administration","Protección de depuración",&["debug","secure"]),
@@ -727,8 +776,8 @@ fn static_checks(checks:&[Check],data:Option<&PermissionData>,apps:&[AppExposure
         }
         result.push(risk_check(id,"permissions",title,privileged_coverage,risk,evidence,"Permisos concedidos: exposición ordinaria baja, elevada si hay privilegios o acceso especialmente amplio. No verifica AppOps ni actividad real."));
     }
-    result.push(quark_check(apps,inventory,catalog,expected,installed,true));
-    result.push(quark_check(apps,inventory,catalog,expected,installed,false));
+    result.push(quark_check(apps,inventory,rules,true));
+    result.push(quark_check(apps,inventory,rules,false));
     // Each special-access surface has independent coverage. A failed owner
     // query must not invalidate an observed keyboard or accessibility service.
     for (id,title,source,severity) in [
@@ -940,10 +989,19 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     // collecting privacy evidence. Only transport/cancellation can stop the run.
     let system=system_packages.as_deref().unwrap_or(&[]);
     let third=third_party_packages.as_deref().unwrap_or(&[]);
-    let engines=if gate.stopped(){vec![]}else{
+    let paths=crate::updates::paths(std::path::Path::new(analyzers));
+    let rules=inspect_rules(&paths.rules);
+    let mut engines=if gate.stopped(){vec![]}else{
         progress("Verificando disponibilidad de los motores locales".into());
         privacy::engine_metadata(analyzers)
     };
+    if let Some(q)=engines.iter_mut().find(|e|e.engine=="Quark"){
+        progress(format!("Quark: {}",rules.detail()));
+        q.evidence.push(rules.detail());
+        if q.status=="info"&&(rules.reviewed.is_empty()||rules.inventory_evidence().as_ref().is_none_or(|proof|!q.evidence.contains(proof))){
+            q.status="unknown";q.detail="Quark omitido: no hay catálogo revisado verificable; se conservan las comprobaciones independientes.".into();
+        }
+    }
     let mut permission_data=None;
     // Configuration/permissions are live observations, not trusted cache hits.
     if !gate.stopped(){
@@ -976,10 +1034,9 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     };
     let empty_known=BTreeSet::new();
     let application_exposure=app_exposures(known.as_ref().unwrap_or(&empty_known),system,permission_data.as_ref(),&analysis,&checks);
-    let (catalog,expected,installed)=reviewed_rules(analyzers);
-    let tracking=tracking_classes(analyzers);
-    let static_results=static_checks(&checks,permission_data.as_ref(),&application_exposure,&catalog,expected,installed,&tracking);
-    let app_recommendations=app_recommendations(&application_exposure,&catalog,&tracking);
+    let tracking=tracking_classes(&paths.trackers);
+    let static_results=static_checks(&checks,permission_data.as_ref(),&application_exposure,&rules,&tracking);
+    let app_recommendations=app_recommendations(&application_exposure,&rules.reviewed,&tracking);
     checks.extend(static_results);
     checks.extend(disabled_dynamic_checks());
     // Export consistent risk/coverage values for each weighted check, including
@@ -992,12 +1049,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     let blocker=gate.reason();
     let mut security=security_score(&checks);
     let mut privacy=privacy_score(&checks);
-    privacy.control_coverage=control_coverage(&application_exposure,&catalog);
-    if let Some(coverage)=privacy.control_coverage{
-        if coverage<60{privacy.confidence="low";}
-        else if coverage<90&&privacy.confidence=="high"{privacy.confidence="medium";}
-        privacy.detail.push_str(&format!(" Control estimado de aplicaciones relevantes: {coverage} %. Control desconocido: sin descuento, confianza reducida."));
-    }
+    finish_control(&mut privacy,&application_exposure,&rules.reviewed);
     if blocker.is_some()||analysis.cancelled{
         // A cancelled run is explicitly provisional. Never turn its partial
         // observations into a clean result; security and privacy remain separate.
@@ -1010,9 +1062,141 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
     Ok(Report{methodology:"observed-risk-static-v2",blocker,partial_mode,observations,technical_profile,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure,app_recommendations})
 }
 
+// Re-evaluate only derived fields; never recollect evidence or change the
+// audit time, Android configuration, engine output, or independent checks.
+#[derive(Deserialize)]
+struct StoredCheck{
+    title:String,status:Status,detail:String,evidence:Vec<String>,
+    penalty_points:Option<u8>,risk:Option<f64>,observed_fraction:Option<f64>,
+}
+fn stored_check(values:&[serde_json::Value],domain:&'static str,id:&'static str)->Result<Check,String>{
+    let mut found=values.iter().filter(|v|v["id"]==id&&v["domain"]==domain);
+    let value=found.next().ok_or_else(||format!("Comprobación histórica ausente: {id}"))?;
+    if found.next().is_some(){return Err(format!("Comprobación histórica duplicada: {id}"));}
+    let c:StoredCheck=serde_json::from_value(value.clone()).map_err(|e|e.to_string())?;
+    Ok(Check{domain,id,module:"historical",title:c.title,status:c.status,detail:c.detail,evidence:c.evidence,penalty_points:c.penalty_points,risk:c.risk,observed_fraction:c.observed_fraction})
+}
+fn historical_tracking(values:&[serde_json::Value])->Result<BTreeMap<String,String>,String>{
+    // Use the original categorized Exodus evidence, not today's tracker list.
+    let mut tracking=BTreeMap::new();
+    for row in stored_check(values,"privacy","tracking_exposure")?.evidence{
+        let (_,rest)=row.split_once(" · Rastreador ").ok_or("Evidencia histórica Exodus no reconocida")?;
+        let (id,rest)=rest.split_once(" · ").ok_or("Identificador de rastreador ausente")?;
+        let (name_category,_)=rest.rsplit_once(" · control ×").ok_or("Categoría histórica Exodus ausente")?;
+        let (_,category)=name_category.rsplit_once(" · ").ok_or("Categoría histórica Exodus no reconocida")?;
+        if let Some(old)=tracking.insert(id.to_owned(),category.to_owned()){
+            if old!=category{return Err("Categorías históricas Exodus contradictorias".into());}
+        }
+    }
+    Ok(tracking)
+}
+fn finish_control(privacy:&mut DomainAssessment,apps:&[AppExposure],catalog:&BTreeMap<String,ReviewedRule>){
+    privacy.control_coverage=control_coverage(apps,catalog);
+    if let Some(coverage)=privacy.control_coverage{
+        if coverage<60{privacy.confidence="low";}
+        else if coverage<90&&privacy.confidence=="high"{privacy.confidence="medium";}
+        privacy.detail.push_str(&format!(" Control estimado de aplicaciones relevantes: {coverage} %. Control desconocido: sin descuento, confianza reducida."));
+    }
+}
+pub fn recalculate_quark(report:&mut serde_json::Value,root:&std::path::Path)->Result<bool,String>{
+    if report["methodology"]!="observed-risk-static-v2"||!report["blocker"].is_null()||report["analysis"]["cancelled"].as_bool()!=Some(false){
+        return Err("Informe incompatible o interrumpido; no se modifica.".into());
+    }
+    let engine=report["analysis"]["engines"].as_array().and_then(|a|a.iter().find(|e|e["engine"]=="Quark"&&e["status"]=="info")).ok_or("El informe no acredita una ejecución de Quark")?;
+    let evidence=engine["evidence"].as_array().ok_or("Inventario de reglas histórico no disponible")?;
+    let proof=evidence.iter().filter_map(|v|v.as_str()).find(|s|s.starts_with("Reglas JSON: ")&&s.contains("SHA-256 del inventario: ")).ok_or("Huella del inventario histórico ausente")?;
+    let rules=known_historical_catalog(proof).or_else(||crate::updates::quark_catalog_candidates(root).into_iter().map(|p|inspect_rules(&p))
+        .find(|c|c.inventory_evidence().as_deref()==Some(proof))).ok_or("No se conserva un catálogo de Quark con la huella exacta del informe. Los resultados se mantienen sin cambios.")?;
+    recalculate_with_catalog(report,&rules)
+}
+fn recalculate_with_catalog(report:&mut serde_json::Value,rules:&RuleCatalog)->Result<bool,String>{
+    if rules.reviewed.is_empty(){return Err("Ninguna regla histórica es compatible con el catálogo revisado".into());}
+    let apps:Vec<AppExposure>=serde_json::from_value(report["application_exposure"].clone()).map_err(|e|format!("Exposición histórica incompatible: {e}"))?;
+    if apps.is_empty()||apps.iter().any(|a|!a.code_coverage.is_finite()||!(0.0..=1.0).contains(&a.code_coverage)){
+        return Err("Exposición histórica vacía o inválida".into());
+    }
+    let original=report["checks"].as_array().ok_or("Comprobaciones históricas ausentes")?;
+    let inventory=fraction(["system_packages","third_party_packages"].iter().filter(|id|original.iter().any(|v|v["id"]==**id&&v["status"]=="info")).count(),2);
+    let tracking=historical_tracking(original)?;
+    let mut checks=Vec::new();
+    for (domain,defs) in [("security",SECURITY_CATEGORIES),("privacy",PRIVACY_CATEGORIES)]{
+        for (_,_,items) in defs{
+            for &(id,_) in *items{if !matches!(id,"quark_security"|"quark_privacy"){checks.push(stored_check(original,domain,id)?);}}
+        }
+    }
+    for id in ["boot","lock"]{checks.push(stored_check(original,"security",id)?);}
+    let sec=quark_check(&apps,inventory,rules,true);let privc=quark_check(&apps,inventory,rules,false);
+    for c in [&sec,&privc]{
+        let prior=stored_check(original,c.domain,c.id)?;
+        if check_coverage(c)+1e-12<check_coverage(&prior){return Err("El catálogo disponible reduciría la cobertura histórica; no se modifica.".into());}
+    }
+    let sec_value=serde_json::to_value(&sec).map_err(|e|e.to_string())?;
+    let priv_value=serde_json::to_value(&privc).map_err(|e|e.to_string())?;
+    checks.push(sec);checks.push(privc);
+    let security=serde_json::to_value(security_score(&checks)).map_err(|e|e.to_string())?;
+    let mut privacy=privacy_score(&checks);finish_control(&mut privacy,&apps,&rules.reviewed);
+    let privacy=serde_json::to_value(privacy).map_err(|e|e.to_string())?;
+    let recommendations=serde_json::to_value(app_recommendations(&apps,&rules.reviewed,&tracking)).map_err(|e|e.to_string())?;
+    let mut rewritten=original.clone();
+    for v in &mut rewritten{
+        if v["id"]=="quark_security"&&v["domain"]=="security"{*v=sec_value.clone();}
+        if v["id"]=="quark_privacy"&&v["domain"]=="privacy"{*v=priv_value.clone();}
+    }
+    if report["security"]==security&&report["privacy"]==privacy&&report["app_recommendations"]==recommendations&&*original==rewritten{return Ok(false);}
+    let previous=if report["quark_recalculation"].is_object(){report["quark_recalculation"]["original"].clone()}else{
+        serde_json::json!({"security":report["security"],"privacy":report["privacy"],"app_recommendations":report["app_recommendations"],
+            "checks":original.iter().filter(|v|matches!(v["id"].as_str(),Some("quark_security"|"quark_privacy"))).collect::<Vec<_>>()})
+    };
+    report["quark_recalculation"]=serde_json::json!({"method":"quark-score-independent-v1","recalculated_at":Utc::now().to_rfc3339(),
+        "reviewed":rules.reviewed.len(),"installed":rules.installed,"inventory_sha256":rules.inventory,
+        "original":previous,"detail":"Recálculo de la evaluación, no una nueva auditoría. Evidencias y fecha originales conservadas."});
+    report["security"]=security;report["privacy"]=privacy;report["app_recommendations"]=recommendations;report["checks"]=serde_json::Value::Array(rewritten);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn quark_statistical_score_change_does_not_invalidate_review(){
+        let mut rule:serde_json::Value=serde_json::from_str(r#"{"crime":"Open the camera and take picture","permission":[],"api":[{"class":"Landroid/hardware/Camera;","method":"open","descriptor":"(I)Landroid/hardware/Camera;"},{"class":"Landroid/hardware/Camera;","method":"takePicture","descriptor":"(Landroid/hardware/Camera$ShutterCallback; Landroid/hardware/Camera$PictureCallback; Landroid/hardware/Camera$PictureCallback;)V"}],"score":0.95,"label":["camera"]}"#).unwrap();
+        let definitions=reviewed_definitions();
+        assert_eq!(definitions.len(),285);
+        let (_,hash,score)=definitions["00002.json"];
+        assert_eq!(reviewed_digest(rule.clone(),score).as_deref(),Some(hash));
+        rule["score"]=serde_json::json!(-123.45);
+        assert_eq!(reviewed_digest(rule.clone(),score).as_deref(),Some(hash));
+        rule["api"][0]["method"]=serde_json::json!("differentMethod");
+        assert_ne!(reviewed_digest(rule.clone(),score).as_deref(),Some(hash));
+        rule["score"]=serde_json::json!("not numeric");
+        assert!(reviewed_digest(rule,score).is_none());
+    }
+    #[test]fn historical_recalculation_uses_original_evidence(){
+        let catalog=known_historical_catalog("Reglas JSON: 285; SHA-256 del inventario: 6a3cc6ec086a3d5acffb8e4d09886f1171355cb3f45fb106a162b55a6fbcb7ed").unwrap();
+        assert_eq!(catalog.reviewed.len(),285);
+        assert!(known_historical_catalog("Reglas JSON: 285; SHA-256 del inventario: unknown").is_none());
+        let mut checks=vec![];
+        for (domain,defs) in [("security",SECURITY_CATEGORIES),("privacy",PRIVACY_CATEGORIES)]{
+            for (_,_,items) in defs{
+                for &(id,_) in *items{
+                    let mut c=check(id,"permissions",id,Status::Pass,"fixture",vec![]);c.domain=domain;
+                    if id.starts_with("quark_"){c.status=Status::Unknown;c.risk=Some(0.0);c.observed_fraction=Some(1.0/285.0);}
+                    checks.push(c);
+                }
+            }
+        }
+        for id in ["boot","lock"]{checks.push(check(id,"integrity",id,Status::Pass,"fixture",vec![]));}
+        for id in ["system_packages","third_party_packages"]{checks.push(check(id,"inventory",id,Status::Info,"fixture",vec![]));}
+        let apps=vec![AppExposure{package:"com.test".into(),scope:"system".into(),permissions_observed:true,code_coverage:1.0,granted:vec!["CAMERA".into()],behavior:vec!["100% · 00002.json · camera".into()],..AppExposure::default()}];
+        let mut report=serde_json::json!({"methodology":"observed-risk-static-v2","blocker":null,"analysis":{"cancelled":false,"engines":[{"engine":"Quark","status":"info","evidence":[catalog.inventory_evidence().unwrap()]}],"elapsed_seconds":42},
+            "application_exposure":apps,"checks":checks,"security":{"score":0},"privacy":{"score":0},"app_recommendations":[]});
+        let original=report["analysis"].clone();let tmp=tempfile::tempdir().unwrap();
+        assert!(recalculate_quark(&mut report,tmp.path()).unwrap());
+        assert_eq!(report["analysis"],original);
+        assert_eq!(report["privacy"]["coverage"],100);
+        assert!(report["privacy"]["score"].as_u64().unwrap()>0);
+        assert_eq!(report["quark_recalculation"]["original"]["privacy"]["score"],0);
+        let saved=report.clone();assert!(!recalculate_quark(&mut report,tmp.path()).unwrap());assert_eq!(report,saved);
+    }
     #[test]fn credential_is_user_scoped(){
         let data="User State:\n User 0\n CredentialType: NONE\n User 10\n CredentialType: PIN\nKeys in namespace:\n";
         assert_eq!(credential(data,"0").as_deref(),Some("NONE"));
@@ -1069,11 +1253,11 @@ mod tests{
         let raw="Packages:\n  Package [com.test.app] (123):\n    flags=[ HAS_CODE ]\n    privateFlags=[ ]\n    appId=10234\n    User 0: installed=true hidden=false enabled=0\n    User 10: installed=true blockUninstall=true enabled=0";
         let mut d=parse_permissions(raw,"0",&known);
         d.control_context=ControlContext{launchers:Some(known.clone()),homes:Some(BTreeSet::new()),admins:Some(BTreeSet::new()),user_restricted:Some(false)};
-        let mut app=AppExposure{package:"com.test.app".into(),scope:"third_party",privileged:Some(false),app_id:Some(10234),launcher_visible:Some(true),granted:vec!["RECORD_AUDIO".into()],..AppExposure::default()};
+        let mut app=AppExposure{package:"com.test.app".into(),scope:"third_party".into(),privileged:Some(false),app_id:Some(10234),launcher_visible:Some(true),granted:vec!["RECORD_AUDIO".into()],..AppExposure::default()};
         app.control=classify_control(&app,&d).0;
         assert_eq!(app.control,AppControl::Uninstallable);
         assert_eq!(permission_risk(&app,MIC_CAMERA),0.075);
-        app.scope="system";
+        app.scope="system".into();
         app.control=classify_control(&app,&d).0;
         assert_eq!(app.control,AppControl::Disableable);
         assert!((permission_risk(&app,MIC_CAMERA)-0.1125).abs()<0.000001);
