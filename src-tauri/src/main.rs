@@ -173,6 +173,30 @@ async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:Stri
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
+async fn repeat_storage_benchmark(app:tauri::AppHandle,adb_path:String,serial:String,token:String,profile_at:String)->Result<serde_json::Value,String>{
+    let db=database_root(&app)?;let root=managed_root(&app)?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;check_open(&app)?;
+        if guard.is_some()||app.state::<BatteryActive>().0.load(Ordering::Acquire){return Err("Hay otra operación en ejecución.".into());}*guard=Some(cancel.clone());}
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{
+        let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
+        let id=device_db::identify(&adb_path,&serial)?.ok_or("Identidad del terminal no verificable.")?;
+        if id.token()!=token{return Err("El terminal o el firmware han cambiado.".into());}
+        let profile=device_db::reusable(&db,&id)?.ok_or("No hay ficha completa reutilizable.")?;
+        if profile["collected_at"].as_str()!=Some(profile_at.as_str()){return Err("La ficha del terminal ha cambiado.".into());}
+        let path=if adb_path.is_empty(){"adb"}else{adb_path.as_str()};
+        let (code,raw,_)=adb::capture_cancel(path,&["-s",&serial,"shell","getprop ro.product.cpu.abilist; getprop ro.product.cpu.abi"],std::time::Duration::from_secs(8),Some(&cancel))?;
+        let abis=raw.lines().map(str::trim).filter(|x|!x.is_empty()).collect::<Vec<_>>().join(",");
+        if code!=0||abis.is_empty(){return Err("No se pudo identificar la arquitectura del terminal.".into());}
+        let _=app.emit("audit-progress","Midiendo almacenamiento interno (E/S directa; hasta 3 minutos)");
+        let benchmark=storage_bench::run(&adb_path,&serial,Some(&abis),&cancel);
+        if cancel.load(Ordering::Relaxed){return Err("Prueba cancelada; se conservan los resultados anteriores.".into());}
+        if !same_identity(&app,&adb_path,&serial,&id){return Err("No se pudo confirmar la identidad del terminal.".into());}
+        device_db::replace_storage_benchmark(&db,&id,&profile_at,&benchmark)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn load_device_history(app:tauri::AppHandle,adb_path:String,serial:String)->Result<device_db::History,String>{
     let db=database_root(&app)?;
     tauri::async_runtime::spawn_blocking(move||{
@@ -476,7 +500,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_enabled_apps, read_technical_profile, load_device_history, recover_app_metadata, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_enabled_apps, read_technical_profile, repeat_storage_benchmark, load_device_history, recover_app_metadata, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
