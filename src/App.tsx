@@ -277,6 +277,55 @@ export default function App() {
   function toggleAuto(value:boolean){setAutoUpdate(value);try{localStorage.setItem("windozetrust.autoUpdate",String(value));}catch{}}
   const [logs,setLogs]=useState<string[]>(["Conecta un dispositivo con depuración USB autorizada."]);
   const log=(msg:string)=>setLogs(old=>[...old, new Date().toLocaleTimeString()+"  "+msg]);
+  const metadataAttempted=useRef("");
+  const metadataRunning=useRef(false);
+  useEffect(()=>{
+    let disposed=false;let stop:(()=>void)|undefined;
+    listen<string>("metadata-progress",e=>{if(!disposed&&metadataRunning.current)setProgress(e.payload);}).then(f=>{if(disposed)f();else stop=f;}).catch(()=>{});
+    return()=>{disposed=true;stop?.();};
+  },[]);
+  useEffect(()=>{
+    if(!selectedAuthorized){metadataAttempted.current="";return;}
+    if(!history?.token||historyLoading||busy||updating||shutdown||metadataRunning.current)return;
+    const token=history.token;
+    const key=JSON.stringify([adbPath.trim(),selected,token,history.report_at]);
+    if(metadataAttempted.current===key)return;
+    metadataAttempted.current=key;metadataRunning.current=true;setBusy(true);
+    const originalReport=report;
+    void (async()=>{
+      try{
+        const r=await invoke<{reports:number;packages:number;warnings:string[]}>("recover_app_metadata",{adbPath:adbPath.trim(),serial:selected,token});
+        if(r.reports>0){
+          const h=await fetchHistory();
+          if(h.token===token){
+            applyHistory(h,false);
+            if(h.report&&!originalReport?.historical){
+              const loaded=h.report;
+              setReport(old=>{
+                if(!old||old!==originalReport)return old;
+                const proof=(p:PackageResult)=>p.apks.length&&p.apks.every(a=>a.sha256&&!a.error)?p.apks.map(a=>a.sha256).sort().join(","):"";
+                const names=new Map<string,string>();
+                const packages=old.analysis.packages.map(p=>{
+                  const digest=proof(p);
+                  const fresh=loaded.analysis.packages.find(q=>q.package===p.package&&digest&&proof(q)===digest);
+                  if(!fresh?.metadata)return p;
+                  if(fresh.metadata.name)names.set(p.package,fresh.metadata.name);
+                  return {...p,metadata:fresh.metadata};
+                });
+                return {...old,analysis:{...old.analysis,packages},
+                  app_recommendations:old.app_recommendations?.map(p=>names.has(p.package)?{...p,app_name:names.get(p.package)}:p),
+                  application_exposure:(old.application_exposure??[]).map(p=>names.has(p.package)?{...p,app_name:names.get(p.package)}:p)};
+              });
+            }
+            void refreshSavedHistory(h.device_key);
+          }
+          log("Metadatos verificados: "+r.packages+" aplicaciones en "+r.reports+" informes.");
+        }
+        for(const warning of r.warnings)log("Metadatos: "+warning);
+      }catch(e){log("Metadatos pendientes: "+String(e));}
+      finally{metadataRunning.current=false;setProgress("");setBusy(false);}
+    })();
+  },[selectedAuthorized,selected,adbPath,history?.token,history?.report_at,historyLoading,busy,updating,shutdown]);
   const canRemove=!!history?.token&&history.report_current_firmware&&selectedAuthorized&&!busy&&!updating&&!historyLoading&&!report?.historical&&!report?.blocker&&!report?.analysis.cancelled&&!!report;
   async function removeApp(a:AppRecommendation){
     if(!canRemove||a.action==="review"||!history?.token)return;
