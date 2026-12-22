@@ -10,10 +10,10 @@ const APK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/metadata-helper.apk"));
 
 #[derive(Clone,Debug,Deserialize,Serialize)]
 pub struct Recovered{
-    pub package:String,pub hashes:Vec<String>,pub name:Option<String>,pub icon_png_base64:Option<String>,
+    pub package:String,pub hashes:Vec<String>,pub name:Option<String>,pub icon_png_base64:Option<String>,#[serde(default)] pub warnings:Vec<String>,
 }
 #[derive(Default,Serialize)]
-pub struct RecoveryResult{pub reports:usize,pub packages:usize,pub warnings:Vec<String>}
+pub struct RecoveryResult{pub reports:usize,pub packages:usize,pub current:usize,pub warnings:Vec<String>}
 #[derive(Serialize,Deserialize)]
 struct Ownership{sha:String,user:String}
 pub fn valid_package(s:&str)->bool{
@@ -85,18 +85,26 @@ fn install(root:&Path,path:&str,serial:&str,id:&device_db::Identity,user:&str,ca
     Ok(())
 }
 fn valid_row(mut row:Recovered,allowed:&BTreeSet<String>)->Option<Recovered>{
-    if !allowed.contains(&row.package)||row.hashes.is_empty()||row.hashes.len()>128||row.hashes.iter().any(|h|!valid_hash(h)){return None;}
+    if !allowed.contains(&row.package){return None;}
+    if row.hashes.len()>128||row.hashes.iter().any(|h|!valid_hash(h)){row.hashes.clear();row.warnings.push("Huellas de APK inválidas; solo metadatos de presentación.".into());}
     row.hashes.iter_mut().for_each(|h|h.make_ascii_lowercase());row.hashes.sort();
     row.name=row.name.and_then(|s|{
         let clean=s.split_whitespace().collect::<Vec<_>>().join(" ");
         (!clean.is_empty()&&clean!=row.package&&clean.chars().count()<=200).then_some(clean)
     });
+    let had_icon=row.icon_png_base64.is_some();
     row.icon_png_base64=row.icon_png_base64.filter(|s|s.starts_with("iVBORw0KGgo")&&s.len()<=65536&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b"+/=".contains(&b)));
+    if had_icon&&row.icon_png_base64.is_none(){row.warnings.push("PNG inválido o demasiado grande.".into());}
+    row.warnings.truncate(12);
+    for warning in &mut row.warnings{*warning=warning.chars().take(250).collect();}
     Some(row)
 }
-fn read_batch(path:&str,serial:&str,user:&str,names:&[String],cancel:&AtomicBool)->Result<Vec<Recovered>,String>{
+fn read_batch(path:&str,serial:&str,user:&str,names:&[String],proof:&BTreeSet<String>,cancel:&AtomicBool)->Result<Vec<Recovered>,String>{
     let joined=names.join(",");
-    let out=adb_call(path,serial,&["shell","am","instrument","-r","-w","--user",user,"-e","packages",&joined,RUNNER],120,Some(cancel))?;
+    let proofs=names.iter().filter(|n|proof.contains(*n)).cloned().collect::<Vec<_>>().join(",");
+    // Avoid an empty shell argument which Android's adb shell might collapse.
+    let proofs=if proofs.is_empty(){"-"}else{proofs.as_str()};
+    let out=adb_call(path,serial,&["shell","am","instrument","-r","-w","--user",user,"-e","packages",&joined,"-e","proof",proofs,RUNNER],120,Some(cancel))?;
     if !out.lines().any(|l|l=="INSTRUMENTATION_CODE: -1"){return Err("Android no confirmó la consulta de metadatos.".into());}
     let data=out.lines().find_map(|l|l.strip_prefix("INSTRUMENTATION_RESULT: metadata=")).ok_or("Respuesta del auxiliar no disponible")?;
     let rows:Vec<Recovered>=serde_json::from_str(data).map_err(|e|e.to_string())?;
@@ -107,21 +115,46 @@ pub fn recover(root:&Path,path:&str,serial:&str,id:&device_db::Identity,cancel:&
     let mut summary=RecoveryResult::default();
     cleanup(root,path,serial,id)?;
     let user=active_user(path,serial)?;
-    let names=device_db::metadata_candidates(root,id,&user)?.into_iter().collect::<Vec<_>>();
+    let (targets,proof)=device_db::metadata_targets(root,id,&user)?;
+    if targets.is_empty(){return Ok(summary);}
+    let installed=adb_call(path,serial,&["shell","pm","list","packages","--user",&user],15,Some(cancel))?;
+    let installed=installed.lines().map(|l|l.strip_prefix("package:").filter(|p|valid_package(p)).ok_or("Inventario de aplicaciones no reconocido.")).collect::<Result<BTreeSet<_>,_>>()?;
+    if installed.is_empty(){return Err("Inventario de aplicaciones vacío; no se recuperan metadatos.".into());}
+    let names=targets.into_iter().filter(|n|installed.contains(n.as_str())).collect::<Vec<_>>();
     if names.is_empty(){return Ok(summary);}
     progress(format!("Recuperando nombres e iconos: {} aplicaciones pendientes",names.len()));
     let result=(||->Result<(),String>{
         install(root,path,serial,id,&user,cancel)?;
         let mut rows=BTreeMap::new();
+        let same_target=||!cancel.load(Ordering::Relaxed)&&physical_matches(path,serial,&id.key)&&active_user(path,serial).ok().as_deref()==Some(user.as_str());
+        let mut consume=|batch:&[String],found:Vec<Recovered>|{
+            for name in batch{
+                if !found.iter().any(|p|&p.package==name){summary.warnings.push(format!("{name}: sin respuesta del auxiliar."));}
+            }
+            for item in found{
+                for warning in &item.warnings{summary.warnings.push(format!("{}: {warning}",item.package));}
+                if item.name.is_some()||item.icon_png_base64.is_some(){rows.insert(item.package.clone(),item);}
+            }
+        };
+        // Isolate failures: retry a failed batch one package at a time and
+        // continue with the rest of the inventory whenever the device is present.
         for (i,batch) in names.chunks(5).enumerate(){
-            if cancel.load(Ordering::Relaxed)||!physical_matches(path,serial,&id.key)||active_user(path,serial)?!=user{break;}
+            if !same_target(){break;}
             progress(format!("Metadatos de aplicaciones: {}/{}",(i*5).min(names.len()),names.len()));
-            match read_batch(path,serial,&user,batch,cancel){
-                Ok(found)=>for item in found{rows.insert(item.package.clone(),item);},
-                Err(e)=>{summary.warnings.push(e);break;}
+            match read_batch(path,serial,&user,batch,&proof,cancel){
+                Ok(found)=>consume(batch,found),
+                Err(_)=>for name in batch{
+                    if !same_target(){break;}
+                    match read_batch(path,serial,&user,std::slice::from_ref(name),&proof,cancel){
+                        Ok(found)=>consume(std::slice::from_ref(name),found),
+                        Err(e)=>consume(std::slice::from_ref(name),vec![Recovered{package:name.clone(),hashes:vec![],name:None,icon_png_base64:None,warnings:vec![e]}]),
+                    }
+                }
             }
         }
+        drop(consume);
         if !cancel.load(Ordering::Relaxed)&&physical_matches(path,serial,&id.key)&&active_user(path,serial)?==user{
+            summary.current=device_db::save_current_metadata(root,id,&user,&rows)?;
             let (reports,packages)=device_db::apply_recovered_metadata(root,id,&user,&rows)?;
             summary.reports=reports;summary.packages=packages;
         }
@@ -136,8 +169,10 @@ mod tests{
     use super::*;
     #[test]fn metadata_input_validation(){
         assert!(valid_package("com.test.app"));assert!(!valid_package("com.test;reboot"));assert!(!valid_package("--user"));assert!(!valid_package("a,,b"));
-        let row=Recovered{package:"com.test".into(),hashes:vec!["a".repeat(64)],name:Some("Test".into()),icon_png_base64:Some("javascript:bad".into())};
+        let row=Recovered{package:"com.test".into(),hashes:vec!["a".repeat(64)],name:Some("Test".into()),icon_png_base64:Some("javascript:bad".into()),warnings:vec![]};
         let row=valid_row(row,&BTreeSet::from(["com.test".into()])).unwrap();
         assert_eq!(row.name.as_deref(),Some("Test"));assert!(row.icon_png_base64.is_none());
+        let current=Recovered{package:"com.test".into(),hashes:vec![],name:Some("Test actual".into()),icon_png_base64:None,warnings:vec![]};
+        assert!(valid_row(current,&BTreeSet::from(["com.test".into()])).is_some());
     }
 }
