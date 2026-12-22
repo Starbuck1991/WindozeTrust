@@ -82,6 +82,24 @@ fn parse_packages(raw:&str)->Result<Vec<String>,String>{
 fn packages(path:&str,serial:&str,user:&str,flag:&str)->Result<Vec<String>,String>{
     parse_packages(&shell(path,serial,&["pm","list","packages",flag,"--user",user])?)
 }
+#[derive(Serialize)]
+pub struct EnabledApps{pub user:String,pub packages:Vec<String>}
+fn parse_enabled_apps(raw:&str)->Result<Vec<String>,String>{
+    let list=parse_packages(raw)?;
+    if list.is_empty(){return Err("Inventario de aplicaciones activas vacío o no verificable.".into());}
+    Ok(list)
+}
+pub fn enabled_apps(path:&str,serial:&str,expected_user:Option<&str>)->Result<EnabledApps,String>{
+    let user=shell(path,serial,&["am","get-current-user"])?;
+    if user.parse::<u32>().is_err()||expected_user.is_some_and(|u|u!=user.as_str()){
+        return Err("El usuario Android actual no coincide con la auditoría.".into());
+    }
+    // Without -u, Android excludes packages uninstalled for the user.
+    // -e additionally excludes disabled packages, including system APKs.
+    let packages=parse_enabled_apps(&shell(path,serial,&["pm","list","packages","-e","--user",&user])?)?;
+    if shell(path,serial,&["am","get-current-user"])?!=user{return Err("El usuario Android ha cambiado.".into());}
+    Ok(EnabledApps{user,packages})
+}
 fn setting(path:&str,serial:&str,user:&str,key:&'static str,title:&'static str,review:bool)->Check{
     match shell(path,serial,&["settings","--user",user,"get","secure",key]){
         Ok(s) if s=="null"=>check(key,"permissions",title,Status::Info,"Sin componentes configurados en este ajuste.",vec![]),
@@ -1298,6 +1316,12 @@ fn recalculate_with_catalog(report:&mut serde_json::Value,rules:&RuleCatalog)->R
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn live_enabled_inventory_rejects_empty_or_invalid_responses(){
+        assert_eq!(parse_enabled_apps("package:com.example.one\npackage:com.example.one\npackage:android\n").unwrap(),vec!["android","com.example.one"]);
+        for raw in ["","\n","Permission denied","package:android\nError: failure"]{
+            assert!(parse_enabled_apps(raw).is_err());
+        }
+    }
     #[test]fn quark_statistical_score_change_does_not_invalidate_review(){
         let mut rule:serde_json::Value=serde_json::from_str(r#"{"crime":"Open the camera and take picture","permission":[],"api":[{"class":"Landroid/hardware/Camera;","method":"open","descriptor":"(I)Landroid/hardware/Camera;"},{"class":"Landroid/hardware/Camera;","method":"takePicture","descriptor":"(Landroid/hardware/Camera$ShutterCallback; Landroid/hardware/Camera$PictureCallback; Landroid/hardware/Camera$PictureCallback;)V"}],"score":0.95,"label":["camera"]}"#).unwrap();
         let definitions=reviewed_definitions();
