@@ -280,7 +280,7 @@ pub fn save_verification(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
 #[derive(Serialize)]
 pub struct RecordSummary{pub id:i64,pub kind:String,pub recorded_at:String,pub current_firmware:bool,pub complete:bool,pub battery_sample_count:Option<u64>}
 #[derive(Serialize,Default)]
-pub struct History{pub device_key:Option<String>,pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
+pub struct History{pub system_app_uninstall_allowed:Option<bool>,pub device_key:Option<String>,pub token:Option<String>,pub profile:Option<Value>,pub verification:Option<Value>,pub report:Option<Value>,pub report_at:Option<String>,pub report_current_firmware:bool,pub records:Vec<RecordSummary>,pub warning:Option<String>}
 pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     let conn=open(root)?;touch(&conn,id)?;
     let profile=get_profile(&conn,id,false)?;
@@ -291,7 +291,7 @@ pub fn history(root:&Path,id:&Identity)->Result<History,String>{
     let (report,report_at,report_current_firmware)=match recent{Some((v,at,fw))=>(Some(decode(v)?),Some(at),fw==id.firmware&&fw!="unknown"),None=>(None,None,false)};
     let mut stmt=conn.prepare("SELECT id,kind,recorded_at,firmware,valid,CASE WHEN kind='battery' THEN json_extract(payload,'$.sample_count') END FROM records WHERE device_id=?1 ORDER BY id DESC").map_err(err)?;
     let records=stmt.query_map(params![id.key],|r|{let fw:String=r.get(3)?;Ok(RecordSummary{id:r.get(0)?,kind:r.get(1)?,recorded_at:r.get(2)?,current_firmware:fw==id.firmware&&fw!="unknown",complete:r.get(4)?,battery_sample_count:r.get(5)?})}).map_err(err)?.collect::<Result<Vec<_>,_>>().map_err(err)?;
-    Ok(History{device_key:Some(id.key.clone()),token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
+    Ok(History{system_app_uninstall_allowed:None,device_key:Some(id.key.clone()),token:Some(id.token()),profile,verification,report,report_at,report_current_firmware,records,warning:(id.firmware=="unknown").then(||"No se pudo identificar la compilación Android; no se reutilizan automáticamente fichas anteriores.".into())})
 }
 #[derive(Serialize)]
 pub struct SavedDevice{pub key:String,pub manufacturer:String,pub model:String,pub last_seen:String,pub records:Vec<RecordSummary>}
