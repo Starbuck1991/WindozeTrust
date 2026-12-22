@@ -228,3 +228,30 @@ button:focus-visible, input:focus-visible { outline:2px solid var(--accent-text)
 .app-recommendation .check-status{white-space:normal;text-align:right}
 
 .app-removal-options{display:flex;flex-direction:column;gap:4px;align-items:stretch;flex-shrink:0;margin-top:8px}.app-removal-options .app-remove-button{margin-top:0;min-height:30px;font-size:12px}
+
+/* Audit results live in a scrollable modal; the catalog stays at the top. */
+.audit-group-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px}
+.audit-group-heading h3{margin:0}
+.audit-json{padding:5px 10px;min-height:30px;font-size:12px}
+.audit-catalog .result-status{background:transparent;border:1px solid transparent;border-radius:6px;padding:4px 6px;text-decoration:underline;text-underline-offset:3px;white-space:normal;line-height:1.25}
+.audit-catalog .result-status:hover,.audit-catalog .result-status:focus-visible{background:var(--selected);border-color:var(--accent)}
+.audit-result-dialog{width:min(920px,calc(100vw - 32px))}
+.audit-result-body{display:block;overflow:auto;overscroll-behavior:contain}
+.audit-result-body>div+div,.audit-result-body>details{margin-top:16px}
+.audit-result-body .check-result summary{flex-wrap:wrap}
+.audit-result-body .check-result summary strong{min-width:0;overflow-wrap:anywhere}
+.audit-result-body .app-inventory{grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr))}
+.audit-result-inventory h3{font-size:14px;margin:12px 0 0}
+.audit-result-network .observation span{min-width:0;overflow-wrap:anywhere}
+.app-analysis-panel>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none;margin:0}
+.app-analysis-panel>summary::-webkit-details-marker{display:none}
+.app-analysis-panel>summary::after{content:"";width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(-45deg);margin-right:4px;flex-shrink:0}
+.app-analysis-panel[open]>summary::after{transform:rotate(45deg)}
+.app-analysis-panel>summary>.check-status{margin-left:auto}
+.app-analysis-content{padding-top:12px}
+.hardware-field-description{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 240px}
+.hardware-field-label{font-weight:600;overflow-wrap:anywhere}
+.observation .hardware-field-source{display:block;color:var(--muted);font-weight:400;font-size:11px;line-height:1.4;overflow-wrap:anywhere}
+.technical-sheet .hardware-field>strong{min-width:0;overflow-wrap:anywhere}
+
+main{align-content:start}
