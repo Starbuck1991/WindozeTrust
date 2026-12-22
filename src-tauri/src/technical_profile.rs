@@ -15,6 +15,7 @@ pub struct TechnicalProfile{
     elapsed_ms:u64,
     inventory_elapsed_ms:u64,
     storage_benchmark:crate::storage_bench::StorageBenchmark,
+    storage_benchmark_at:String,
     observed_fields:usize,
     requested_fields:usize,
     cancelled:bool,
@@ -1311,7 +1312,7 @@ pub fn collect(path:&str,serial:&str,catalog_root:&std::path::Path,cancel:&Atomi
     let sections=vec![identity,cpu,graphics,memory,storage,display,cameras,power,sensors_section,connectivity,media,kernel_devices];
     let requested_fields=sections.iter().map(|s|s.fields.len()).sum();
     let observed_fields=sections.iter().flat_map(|s|s.fields.iter()).filter(|f|f.value.is_some()).count();
-    TechnicalProfile{schema:PROFILE_SCHEMA,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),inventory_elapsed_ms,storage_benchmark,sections}
+    TechnicalProfile{schema:PROFILE_SCHEMA,collected_at,elapsed_ms:start.elapsed().as_millis() as u64,observed_fields,requested_fields,cancelled:cancel.load(Ordering::Relaxed),inventory_elapsed_ms,storage_benchmark,storage_benchmark_at:chrono::Utc::now().to_rfc3339(),sections}
 }
 
 #[cfg(test)]
