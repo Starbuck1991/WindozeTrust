@@ -140,11 +140,19 @@ async fn remove_recommended_app(app:tauri::AppHandle,adb_path:String,serial:Stri
         if !h.report_current_firmware{return Err("No se dispone de una auditoría de este firmware.".into());}
         let report=h.report.ok_or("No hay una auditoría guardada de este dispositivo.")?;
         if !report["blocker"].is_null()||report["analysis"]["cancelled"].as_bool()!=Some(false)||report["historical"].as_bool()==Some(true){return Err("La auditoría guardada no está completa.".into());}
-        if !report["app_recommendations"].as_array().is_some_and(|items|items.iter().any(|r|r["package"].as_str()==Some(package.as_str())&&r["action"].as_str()==Some(if action=="uninstall_user"{"disable"}else{action.as_str()}))){return Err("La operación no está respaldada por la última recomendación guardada.".into());}
+        if !report["app_recommendations"].as_array().is_some_and(|items|items.iter().any(|r|r["package"].as_str()==Some(package.as_str())&&r["action"].as_str()==Some(if matches!(action.as_str(),"uninstall_user"|"disable_clean"){"disable"}else{action.as_str()}))){return Err("La operación no está respaldada por la última recomendación guardada.".into());}
         let user=audit::validate_app_removal(&adb_path,&serial,&package,&action,report["android_user"].as_str())?;
         check_open(&app)?;
         if cancel.load(Ordering::Relaxed)||device_db::identify_physical(&adb_path,&serial)?.as_ref().is_none_or(|current|current.token()!=token){return Err("Operación cancelada o identidad del dispositivo cambiada.".into());}
-        audit::execute_app_removal(&adb_path,&serial,&user,&package,&action)
+        if action=="disable_clean"{
+            audit::execute_app_cleanup(&adb_path,&serial,&user,&package,||{
+                check_open(&app)?;
+                if cancel.load(Ordering::Relaxed)||device_db::identify_physical(&adb_path,&serial)?.as_ref().is_none_or(|current|current.token()!=token){
+                    return Err("Operación cancelada o identidad del dispositivo cambiada.".into());
+                }
+                Ok(())
+            })
+        }else{audit::execute_app_removal(&adb_path,&serial,&user,&package,&action)}
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
