@@ -94,6 +94,32 @@ fn put_profile(conn:&Connection,id:&Identity,v:&Value)->Result<(),String>{
 pub fn save_profile(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;put_profile(&tx,id,v)?;tx.commit().map_err(err)
 }
+/// Update only the benchmark within the existing inventory. The inventory
+/// timestamp is also the foreign reference of the camera/screen verification.
+pub fn replace_storage_benchmark(root:&Path,id:&Identity,profile_at:&str,benchmark:&crate::storage_bench::StorageBenchmark)->Result<Value,String>{
+    if id.firmware=="unknown"{return Err("No se puede identificar el firmware.".into());}
+    let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;
+    let mut v=get_profile(&tx,id,true)?.ok_or("No hay una ficha completa reutilizable.")?;
+    if v["collected_at"].as_str()!=Some(profile_at){return Err("La ficha del terminal ha cambiado.".into());}
+    let sections=v["sections"].as_array_mut().ok_or("Ficha sin secciones")?;
+    let fields=sections.iter_mut().find(|s|s["id"]=="storage").and_then(|s|s["fields"].as_array_mut()).ok_or("Ficha sin sección de almacenamiento")?;
+    for (kind,label) in [("seq_read","Lectura secuencial"),("seq_write","Escritura secuencial"),("rand_read","Lectura aleatoria 4 KiB"),("rand_write","Escritura aleatoria 4 KiB")]{
+        let key=format!("benchmark_{kind}");let value=benchmark.summary(kind);let status=if value.is_some(){"observed"}else{"unavailable"};
+        let field=serde_json::json!({"id":key,"label":label,"source":"WT-STORAGE-1.0 · E/S directa en /data/local/tmp","value":value,"status":status,"note":"Mediana de tres ensayos válidos; latencia media por operación. Consultar resultados individuales en la prueba de almacenamiento."});
+        if let Some(old)=fields.iter_mut().find(|f|f["id"].as_str()==Some(key.as_str())){*old=field;}else{fields.push(field);}
+    }
+    let requested=sections.iter().filter_map(|s|s["fields"].as_array()).map(Vec::len).sum::<usize>();
+    let observed=sections.iter().filter_map(|s|s["fields"].as_array()).flatten().filter(|f|!f["value"].is_null()).count();
+    let inventory=v["inventory_elapsed_ms"].as_u64().unwrap_or_else(||v["elapsed_ms"].as_u64().unwrap_or(0).saturating_sub(v["storage_benchmark"]["elapsed_ms"].as_u64().unwrap_or(0)));
+    v["storage_benchmark"]=serde_json::to_value(benchmark).map_err(err)?;
+    v["storage_benchmark_at"]=serde_json::json!(now());
+    v["inventory_elapsed_ms"]=serde_json::json!(inventory);
+    v["elapsed_ms"]=serde_json::json!(inventory.saturating_add(benchmark.elapsed_ms));
+    v["observed_fields"]=serde_json::json!(observed);v["requested_fields"]=serde_json::json!(requested);
+    let count=tx.execute("UPDATE records SET payload=?1 WHERE device_id=?2 AND firmware=?3 AND kind='profile' AND profile_at=?4 AND valid=1",params![json(&v)?,id.key,id.firmware,profile_at]).map_err(err)?;
+    if count!=1{return Err("No se pudo actualizar la ficha de almacenamiento.".into());}
+    tx.commit().map_err(err)?;Ok(v)
+}
 pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     let mut conn=open(root)?;let tx=conn.transaction().map_err(err)?;touch(&tx,id)?;
     let p=&v["technical_profile"];if p.is_object(){put_profile(&tx,id,p)?;}
@@ -388,6 +414,28 @@ mod tests{
     use super::*;
     fn id(s:&str,fw:&str)->Identity{identity_from(s,s,s,"OUKITEL","P6 Plus","P6","").map(|mut i|{i.firmware=fw.into();i}).unwrap()}
     fn profile(at:&str,cancelled:bool)->Value{serde_json::json!({"schema":crate::technical_profile::PROFILE_SCHEMA,"collected_at":at,"cancelled":cancelled,"observed_fields":5,"sections":[]})}
+    #[test]fn storage_repeat_preserves_inventory_and_camera_record(){
+        let tmp=tempfile::tempdir().unwrap();let device=id("ABC12345","fw1");
+        let mut p=profile("2026-01-01T00:00:00Z",false);
+        p["inventory_elapsed_ms"]=serde_json::json!(1000);
+        p["sections"]=serde_json::json!([{"id":"storage","fields":[{"id":"chip","value":"UFS"},{"id":"benchmark_seq_read","value":"old"}]},{"id":"cpu","fields":[{"id":"model","value":"ARM"}]}]);
+        save_profile(tmp.path(),&device,&p).unwrap();
+        let verification=serde_json::json!({"schema":1,"profile_collected_at":p["collected_at"],"completed_at":"2026-01-01T01:00:00Z","entries":[],"complete":true});
+        save_verification(tmp.path(),&device,&verification).unwrap();
+        let b=crate::storage_bench::run("","",None,&std::sync::atomic::AtomicBool::new(false));
+        assert!(replace_storage_benchmark(tmp.path(),&device,"wrong",&b).is_err());
+        let next=replace_storage_benchmark(tmp.path(),&device,p["collected_at"].as_str().unwrap(),&b).unwrap();
+        assert_eq!(next["collected_at"],p["collected_at"]);
+        assert_eq!(next["inventory_elapsed_ms"],p["inventory_elapsed_ms"]);
+        assert_eq!(next["sections"][1],p["sections"][1]);
+        assert_eq!(next["sections"][0]["fields"][0],p["sections"][0]["fields"][0]);
+        assert!(next["sections"][0]["fields"][1]["value"].is_null());
+        let h=history(tmp.path(),&device).unwrap();
+        assert_eq!(h.verification,Some(verification));assert_eq!(h.profile,Some(next));assert_eq!(h.records.len(),2);
+        let conn=open(tmp.path()).unwrap();
+        let rev:i64=conn.query_row("SELECT sync_revision FROM records WHERE kind='profile'",[],|r|r.get(0)).unwrap();
+        assert_eq!(rev,2);
+    }
     #[test]fn metadata_enrichment_requires_exact_apks_and_preserves_audit(){
         let tmp=tempfile::tempdir().unwrap();let device=id("ABC12345","fw1");
         let hash="a".repeat(64);
