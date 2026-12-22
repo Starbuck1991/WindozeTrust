@@ -110,6 +110,20 @@ async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, c
         Ok(report)})
         .await.map_err(|e| e.to_string())?
 }
+// Read-only live package status, independent of stored audit evidence.
+#[tauri::command]
+async fn read_enabled_apps(app:tauri::AppHandle,adb_path:String,serial:String,token:String,expected_user:Option<String>)->Result<audit::EnabledApps,String>{
+    check_open(&app)?;
+    tauri::async_runtime::spawn_blocking(move||{
+        let id=device_db::identify_physical(&adb_path,&serial)?.ok_or("Identidad del dispositivo no verificable.")?;
+        if id.token()!=token{return Err("El dispositivo o firmware ha cambiado.".into());}
+        let result=audit::enabled_apps(&adb_path,&serial,expected_user.as_deref())?;
+        if device_db::identify_physical(&adb_path,&serial)?.as_ref().is_none_or(|current|current.token()!=token){
+            return Err("El dispositivo o firmware ha cambiado.".into());
+        }
+        Ok(result)
+    }).await.map_err(|e|e.to_string())?
+}
 // Standalone read-only inventory: no analyzer preparation or APK scan needed.
 #[tauri::command]
 async fn remove_recommended_app(app:tauri::AppHandle,adb_path:String,serial:String,token:String,package:String,action:String)->Result<String,String>{
@@ -454,7 +468,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_technical_profile, load_device_history, recover_app_metadata, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_enabled_apps, read_technical_profile, load_device_history, recover_app_metadata, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
