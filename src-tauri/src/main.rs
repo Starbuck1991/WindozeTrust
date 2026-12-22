@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod adb;
+mod app_metadata;
 mod audit;
 mod technical_profile;
 mod storage_bench;
@@ -157,6 +158,20 @@ async fn load_device_history(app:tauri::AppHandle,adb_path:String,serial:String)
             Some(id)=>device_db::history(&db,&id),
             None=>Ok(device_db::History{warning:Some("Sin identificador inequívoco; no se asociarán datos históricos a este terminal.".into()),..Default::default()})
         }
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
+async fn recover_app_metadata(app:tauri::AppHandle,adb_path:String,serial:String,token:String)->Result<app_metadata::RecoveryResult,String>{
+    let db=database_root(&app)?;let root=managed_root(&app)?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;check_open(&app)?;
+        if guard.is_some()||app.state::<BatteryActive>().0.load(Ordering::Acquire){return Err("Hay otra operación en ejecución.".into());}*guard=Some(cancel.clone());}
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{
+        let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
+        let id=device_db::identify_physical(&adb_path,&serial)?.ok_or("Identidad del terminal no verificable.")?;
+        if id.token()!=token{return Err("El terminal o firmware ha cambiado.".into());}
+        app_metadata::recover(&db,&adb_path,&serial,&id,&cancel,&|msg|{let _=app.emit("metadata-progress",msg);})
     }).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
@@ -435,7 +450,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_technical_profile, load_device_history, recover_app_metadata, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
