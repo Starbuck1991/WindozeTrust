@@ -175,6 +175,8 @@ mod tests{
             for step in 0..2{
                 let began=Instant::now();
                 let mut stream=loop{match listener.accept(){Ok((s,_))=>break s,Err(e) if e.kind()==std::io::ErrorKind::WouldBlock&&began.elapsed()<Duration::from_secs(8)=>thread::sleep(Duration::from_millis(10)),Err(e)=>panic!("mock server: {e}")}};
+                // Accepted sockets may inherit the listener’s non-blocking mode on Windows.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut reader=BufReader::new(&mut stream);let mut line=String::new();reader.read_line(&mut line).unwrap();
                 assert!(line.starts_with(if step==0{"GET /api/v1/status "}else{"POST /api/v1/records "}));
