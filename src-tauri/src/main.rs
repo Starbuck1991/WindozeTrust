@@ -155,7 +155,11 @@ async fn load_device_history(app:tauri::AppHandle,adb_path:String,serial:String)
     let db=database_root(&app)?;
     tauri::async_runtime::spawn_blocking(move||{
         match device_db::identify(&adb_path,&serial)?{
-            Some(id)=>device_db::history(&db,&id),
+            Some(id)=>{
+                let mut history=device_db::history(&db,&id)?;
+                history.system_app_uninstall_allowed=audit::system_app_uninstall_allowed(&adb_path,&serial);
+                Ok(history)
+            },
             None=>Ok(device_db::History{warning:Some("Sin identificador inequívoco; no se asociarán datos históricos a este terminal.".into()),..Default::default()})
         }
     }).await.map_err(|e|e.to_string())?
