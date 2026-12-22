@@ -111,6 +111,28 @@ async fn audit_device(app: tauri::AppHandle, adb_path: String, serial: String, c
 }
 // Standalone read-only inventory: no analyzer preparation or APK scan needed.
 #[tauri::command]
+async fn remove_recommended_app(app:tauri::AppHandle,adb_path:String,serial:String,token:String,package:String,action:String)->Result<String,String>{
+    let db=database_root(&app)?;let root=managed_root(&app)?;
+    let cancel=Arc::new(AtomicBool::new(false));
+    {let state=app.state::<AuditControl>();let mut guard=state.0.lock().map_err(|_|"Estado de auditoría inválido")?;check_open(&app)?;
+        if guard.is_some()||app.state::<BatteryActive>().0.load(Ordering::Acquire){return Err("Hay otra operación en ejecución.".into());}*guard=Some(cancel.clone());}
+    let audit_guard=AuditGuard(app.clone());
+    tauri::async_runtime::spawn_blocking(move||{
+        let _audit_guard=audit_guard;let _lock=updates::lock(&root)?;
+        let id=device_db::identify_physical(&adb_path,&serial)?.ok_or("Identidad del dispositivo no verificable.")?;
+        if id.token()!=token{return Err("El dispositivo o firmware ha cambiado.".into());}
+        let h=device_db::history(&db,&id)?;
+        if !h.report_current_firmware{return Err("No se dispone de una auditoría de este firmware.".into());}
+        let report=h.report.ok_or("No hay una auditoría guardada de este dispositivo.")?;
+        if !report["blocker"].is_null()||report["analysis"]["cancelled"].as_bool()!=Some(false)||report["historical"].as_bool()==Some(true){return Err("La auditoría guardada no está completa.".into());}
+        if !report["app_recommendations"].as_array().is_some_and(|items|items.iter().any(|r|r["package"].as_str()==Some(package.as_str())&&r["action"].as_str()==Some(action.as_str()))){return Err("La operación no está respaldada por la última recomendación guardada.".into());}
+        let user=audit::validate_app_removal(&adb_path,&serial,&package,&action,report["android_user"].as_str())?;
+        check_open(&app)?;
+        if cancel.load(Ordering::Relaxed)||device_db::identify_physical(&adb_path,&serial)?.as_ref().is_none_or(|current|current.token()!=token){return Err("Operación cancelada o identidad del dispositivo cambiada.".into());}
+        audit::execute_app_removal(&adb_path,&serial,&user,&package,&action)
+    }).await.map_err(|e|e.to_string())?
+}
+#[tauri::command]
 async fn read_technical_profile(app:tauri::AppHandle,adb_path:String,serial:String)->Result<technical_profile::TechnicalProfile,String>{
     let catalog_root=managed_root(&app)?;
     let db=database_root(&app)?;
@@ -413,7 +435,7 @@ fn main() {
             api.prevent_close();
             if !window.state::<Closing>().0.swap(true,Ordering::AcqRel){request_shutdown(window.app_handle().clone());}
         }})
-        .invoke_handler(tauri::generate_handler![list_devices, audit_device, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
+        .invoke_handler(tauri::generate_handler![list_devices, audit_device, remove_recommended_app, read_technical_profile, load_device_history, save_hardware_verification, read_device_record, delete_device_history, list_saved_devices, read_saved_record, startup_repair_status, export_saved_record, delete_saved_history, sync_status, sync_configure, sync_run, hardware_step_start, hardware_step_finish, hardware_camera_inventory, hardware_camera_test, hardware_camera_cancel, hardware_camera_stop, hardware_pattern_start, hardware_pattern_stop, battery_probe, run_battery_test, update_status, update_analyzers, update_hardware_catalog, export_report, copy_battery_result, cancel_audit, select_audit_device, previous_audit])
         .run(tauri::generate_context!())
         .expect("error starting WindozeTrust");
 }
