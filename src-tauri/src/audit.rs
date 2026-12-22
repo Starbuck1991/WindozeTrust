@@ -590,13 +590,13 @@ pub fn system_app_uninstall_allowed(path:&str,serial:&str)->Option<bool>{
     system_uninstall_for_sdk(&shell(path,serial,&["getprop","ro.build.version.sdk"]).ok()?)
 }
 pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected_user:Option<&str>)->Result<String,String>{
-    if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"|"uninstall_user"){return Err("Aplicación o acción no válida.".into());}
+    if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"|"uninstall_user"|"disable_clean"){return Err("Aplicación o acción no válida.".into());}
     let user=shell(path,serial,&["am","get-current-user"])?;
     if user.parse::<u32>().is_err()||expected_user.is_some_and(|u|u!=user.as_str()){return Err("El usuario Android ha cambiado o no está identificado.".into());}
     let sys=packages(path,serial,&user,"-s")?;
     let third=packages(path,serial,&user,"-3")?;
     let scope=if sys.iter().any(|p|p==name){"system"}else if third.iter().any(|p|p==name){"third_party"}else{return Err("La aplicación ya no está instalada para este usuario.".into());};
-    if (action=="uninstall"&&scope!="third_party")||(matches!(action,"disable"|"uninstall_user")&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
+    if (action=="uninstall"&&scope!="third_party")||(matches!(action,"disable"|"uninstall_user"|"disable_clean")&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
     if action=="uninstall_user"{
         match system_app_uninstall_allowed(path,serial){
             Some(true)=>{},
@@ -623,7 +623,7 @@ pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected
     let (owners,_source)=read_owners(path,serial,&user)?;
     if owners.iter().any(|p|p==name){return Err("La aplicación tiene funciones de administración. No se modifica.".into());}
     let (control,reason)=classify_control(&app,&d);
-    if (action=="uninstall"&&control!=AppControl::Uninstallable)||(matches!(action,"disable"|"uninstall_user")&&control!=AppControl::Disableable){return Err(format!("La aplicación ya no reúne las condiciones de retirada: {reason}"));}
+    if (action=="uninstall"&&control!=AppControl::Uninstallable)||(matches!(action,"disable"|"uninstall_user"|"disable_clean")&&control!=AppControl::Disableable){return Err(format!("La aplicación ya no reúne las condiciones de retirada: {reason}"));}
     Ok(user)
 }
 pub fn execute_app_removal(path:&str,serial:&str,user:&str,name:&str,action:&str)->Result<String,String>{
@@ -640,6 +640,79 @@ pub fn execute_app_removal(path:&str,serial:&str,user:&str,name:&str,action:&str
         else{packages(path,serial,user,"-d")?.iter().any(|p|p==name)};
     if !confirmed{return Err("No se pudo verificar el resultado en Android. Comprueba el estado antes de reintentar.".into());}
     Ok((if action=="uninstall_user"{"Retirada del usuario"}else if action=="uninstall"{"Desinstalada"}else{"Inhabilitada"}).into())
+}
+// Identify the full UID, including the Android user, to detect custom process names.
+fn package_uid(raw:&str,name:&str,user:u32)->Result<u32,String>{
+    let wanted=format!("package:{name}");
+    let mut found=None;
+    for line in raw.lines().filter(|l|!l.trim().is_empty()){
+        let mut fields=line.split_whitespace();
+        let package=fields.next().ok_or("Inventario de UID inválido.")?;
+        if !package.starts_with("package:"){return Err("Inventario de UID no reconocido.".into());}
+        let uid=fields.next().and_then(|f|f.strip_prefix("uid:")).and_then(|v|v.parse::<u32>().ok()).ok_or("UID de paquete no reconocido.")?;
+        if fields.next().is_some(){return Err("Inventario de UID no reconocido.".into());}
+        if package==wanted.as_str()&&found.replace(uid).is_some(){return Err("UID de paquete ambiguo.".into());}
+    }
+    found.filter(|uid|*uid/100000==user&&*uid%100000>=10000).ok_or("UID de aplicación no verificable para este usuario.".into())
+}
+fn visible_app_processes(raw:&str,name:&str,uid:u32)->Result<usize,String>{
+    let mut lines=raw.lines().filter(|l|!l.trim().is_empty());
+    let header=lines.next().ok_or("Inventario de procesos vacío.")?;
+    if header.split_whitespace().collect::<Vec<_>>()!=["UID","NAME"]{return Err("Formato de procesos no reconocido.".into());}
+    let mut rows=0;let mut associated=0;
+    for line in lines{
+        let mut fields=line.split_whitespace();
+        let process_uid=fields.next().and_then(|s|s.parse::<u32>().ok()).ok_or("UID de proceso no reconocido.")?;
+        let process=fields.next().ok_or("Nombre de proceso no disponible.")?;
+        rows+=1;
+        if process_uid==uid||(process_uid/100000==uid/100000&&(process==name||process.strip_prefix(name).is_some_and(|s|s.starts_with(':')))){
+            associated+=1;
+        }
+    }
+    if rows==0{return Err("Inventario de procesos sin filas.".into());}
+    Ok(associated)
+}
+pub fn execute_app_cleanup(path:&str,serial:&str,user:&str,name:&str,ensure_target:impl Fn()->Result<(),String>)->Result<String,String>{
+    if !valid_removal_package(name)||user.parse::<u32>().is_err(){return Err("Aplicación o usuario no válido.".into());}
+    let check_target=||{
+        ensure_target()?;
+        if shell(path,serial,&["am","get-current-user"])?!=user{return Err("El usuario Android ha cambiado.".into());}
+        Ok::<(),String>(())
+    };
+    let run=|cmd:&[&str],expect_success:bool|->Result<(),String>{
+        let mut args=vec!["-s",serial,"shell"];args.extend_from_slice(cmd);
+        let (code,out,err)=adb::capture(if path.is_empty(){"adb"}else{path},&args,std::time::Duration::from_secs(60))?;
+        let ok=if expect_success{out.trim()=="Success"}else{out.trim().is_empty()};
+        if code!=0||!ok||!err.trim().is_empty(){return Err(format!("Android no confirmó la operación: {} {}",out.trim(),err.trim()));}
+        Ok(())
+    };
+    check_target()?;
+    let uid=package_uid(&shell(path,serial,&["pm","list","packages","-U","--user",user,name])?,name,user.parse::<u32>().map_err(|e|e.to_string())?)?;
+    check_target()?;
+    run(&["am","force-stop","--user",user,name],false).map_err(|e|format!("No se confirmó la detención; no se inicia la limpieza: {e}"))?;
+    check_target()?;
+    execute_app_removal(path,serial,user,name,"disable").map_err(|e|format!("No se confirmó la inhabilitación; no se borran datos: {e}"))?;
+    // Verify the same device, user and disabled state before clearing data.
+    check_target().map_err(|e|format!("Inhabilitada; no se inicia el borrado de datos: {e}"))?;
+    if !packages(path,serial,user,"-d").map_err(|e|format!("Inhabilitación previa confirmada; estado actual no verificable; no se borran datos: {e}"))?.iter().any(|p|p==name){
+        return Err("La aplicación ya no figura como inhabilitada; no se borran datos.".into());
+    }
+    run(&["pm","clear","--user",user,name],true).map_err(|e|format!("Inhabilitada; borrado de datos y caché no confirmado: {e}"))?;
+    let partial="Inhabilitación previa y borrado de datos confirmados por Android";
+    for attempt in 0..3{
+        if attempt>0{std::thread::sleep(std::time::Duration::from_millis(300));}
+        check_target().map_err(|e|format!("{partial}; comprobación de procesos pendiente: {e}"))?;
+        let raw=shell(path,serial,&["ps","-A","-o","UID,NAME"]).map_err(|e|format!("{partial}; procesos no verificables: {e}"))?;
+        let count=visible_app_processes(&raw,name,uid).map_err(|e|format!("{partial}; procesos no verificables: {e}"))?;
+        if count==0{
+            check_target().map_err(|e|format!("{partial}; identidad final no verificada: {e}"))?;
+            if !packages(path,serial,user,"-d").map_err(|e|format!("{partial}; estado final no verificable: {e}"))?.iter().any(|p|p==name){
+                return Err(format!("{partial}; Android no mantiene la aplicación inhabilitada."));
+            }
+            return Ok("Inhabilitada, datos y caché borrados según Android; sin procesos con UID o nombre asociado detectados".into());
+        }
+    }
+    Err(format!("{partial}; todavía se detectan procesos con el UID o nombre asociado (posible UID compartido)."))
 }
 fn app_coverage(p:&privacy::PackageResult,engine:&str)->f64{
     if p.error.is_some(){return 0.0;}
@@ -1316,6 +1389,15 @@ fn recalculate_with_catalog(report:&mut serde_json::Value,rules:&RuleCatalog)->R
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn cleanup_process_checks_are_user_specific_and_fail_closed(){
+        assert_eq!(package_uid("package:com.test uid:10123\npackage:com.test.other uid:10124","com.test",0).unwrap(),10123);
+        assert!(package_uid("package:com.test uid:10123","com.test",10).is_err());
+        assert!(package_uid("package:com.test uid:10123\npackage:com.test uid:10124","com.test",0).is_err());
+        assert!(package_uid("Permission denied","com.test",0).is_err());
+        assert_eq!(visible_app_processes("UID NAME\n0 init\n10124 com.test.other\n1010123 com.test","com.test",10123).unwrap(),0);
+        assert_eq!(visible_app_processes("UID NAME\n0 init\n10123 custom.process\n99001 com.test:isolated","com.test",10123).unwrap(),2);
+        for raw in ["","UID NAME","USER NAME\nroot init","UID NAME\nPermission denied"]{assert!(visible_app_processes(raw,"com.test",10123).is_err());}
+    }
     #[test]fn live_enabled_inventory_rejects_empty_or_invalid_responses(){
         assert_eq!(parse_enabled_apps("package:com.example.one\npackage:com.example.one\npackage:android\n").unwrap(),vec!["android","com.example.one"]);
         for raw in ["","\n","Permission denied","package:android\nError: failure"]{
