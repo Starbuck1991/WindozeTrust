@@ -548,7 +548,7 @@ fn classify_control(app:&AppExposure,d:&PermissionData)->(AppControl,String){
         return (Unknown,"No se identificó como aplicación ordinaria visible; control no acreditado.".into());
     }
     if system{
-        (Disableable,"Estimación: aplicación de sistema visible, no privilegiada, sin restricciones observadas; Puede inhabilitarse o intentarse la retirada para el usuario activo mediante ADB; el fabricante puede impedirlo. El APK de fábrica permanece en el sistema.".into())
+        (Disableable,"Estimación: aplicación de sistema visible, no privilegiada, sin restricciones observadas; Puede inhabilitarse mediante ADB; la retirada para el usuario depende de la versión de Android y de las restricciones del fabricante. El APK de fábrica permanece en el sistema.".into())
     }else{
         (Uninstallable,"Estimación: aplicación ordinaria de terceros, visible y sin restricciones observadas; normalmente desinstalable desde Ajustes.".into())
     }
@@ -562,6 +562,15 @@ fn valid_removal_package(name:&str)->bool{
         bytes.next().is_some_and(|b|b.is_ascii_alphabetic())&&bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_')
     })
 }
+/// Android 17 (API 37) refuses per-user system APK removal by the ADB
+/// shell. A successful OS probe supplies eligibility, not a guarantee:
+/// OEM restrictions on older versions are still enforced by Android.
+fn system_uninstall_for_sdk(raw:&str)->Option<bool>{
+    raw.trim().parse::<u32>().ok().filter(|sdk|*sdk>0).map(|sdk|sdk<37)
+}
+pub fn system_app_uninstall_allowed(path:&str,serial:&str)->Option<bool>{
+    system_uninstall_for_sdk(&shell(path,serial,&["getprop","ro.build.version.sdk"]).ok()?)
+}
 pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected_user:Option<&str>)->Result<String,String>{
     if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"|"uninstall_user"){return Err("Aplicación o acción no válida.".into());}
     let user=shell(path,serial,&["am","get-current-user"])?;
@@ -570,6 +579,13 @@ pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected
     let third=packages(path,serial,&user,"-3")?;
     let scope=if sys.iter().any(|p|p==name){"system"}else if third.iter().any(|p|p==name){"third_party"}else{return Err("La aplicación ya no está instalada para este usuario.".into());};
     if (action=="uninstall"&&scope!="third_party")||(matches!(action,"disable"|"uninstall_user")&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
+    if action=="uninstall_user"{
+        match system_app_uninstall_allowed(path,serial){
+            Some(true)=>{},
+            Some(false)=>return Err("Android 17 o posterior no permite retirar aplicaciones del sistema mediante ADB sin root. Usa Inhabilitar.".into()),
+            None=>return Err("Versión de Android no verificada; usa Inhabilitar.".into()),
+        }
+    }
     let known=BTreeSet::from([name.to_owned()]);
     let (_,data)=permission_checks(path,serial,&user,&known);
     let d=data.ok_or("No se pudo verificar el control actual de la aplicación.")?;
@@ -598,6 +614,9 @@ pub fn execute_app_removal(path:&str,serial:&str,user:&str,name:&str,action:&str
     let uninstall=matches!(action,"uninstall"|"uninstall_user");
     let op=if uninstall{"uninstall"}else{"disable-user"};
     let (code,out,err)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"shell","pm",op,"--user",user,name],std::time::Duration::from_secs(60))?;
+    if uninstall&&(out.contains("only root can delete system app for a particular user")||err.contains("only root can delete system app for a particular user")){
+        return Err("Android no permite retirar aplicaciones del sistema mediante ADB sin root. Usa Inhabilitar.".into());
+    }
     if code!=0||out.contains("Failure")||out.contains("Error")||!err.trim().is_empty(){return Err(format!("Android no confirmó la operación: {} {}",out.trim(),err.trim()));}
     let confirmed=if uninstall{out.trim()=="Success"&&!parse_packages(&shell(path,serial,&["pm","list","packages","--user",user,name])?)?.iter().any(|p|p==name)}
         else{packages(path,serial,user,"-d")?.iter().any(|p|p==name)};
@@ -1350,6 +1369,12 @@ mod tests{
         assert_eq!(parse_dump_owners(owned,"0"),Some(vec!["com.test".into()]));
         assert!(parse_dump_owners(empty,"10").is_none());
         assert!(parse_dump_owners("Current Device Policy Manager state:","0").is_none());
+    }
+    #[test]fn system_uninstall_depends_on_android_api(){
+        assert_eq!(system_uninstall_for_sdk("36"),Some(true));
+        assert_eq!(system_uninstall_for_sdk("37"),Some(false));
+        assert_eq!(system_uninstall_for_sdk("38"),Some(false));
+        for unknown in ["","0","not available"]{assert_eq!(system_uninstall_for_sdk(unknown),None);}
     }
     #[test]fn removal_package_validation(){
         assert!(valid_removal_package("com.test.app"));
