@@ -233,6 +233,69 @@ fn admin_packages(raw:&str,user:&str)->Option<BTreeSet<String>>{
     }
     observed.then_some(admins)
 }
+/// AOSP prints "no owners" for an empty list, not "0 owners".
+fn owner_package_from_component(component:&str)->Option<&str>{
+    let component=component.trim().strip_prefix("ComponentInfo{").unwrap_or(component.trim()).trim_end_matches('}');
+    let (name,class)=component.split_once('/')?;
+    (!name.is_empty()&&!class.is_empty()&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_')&&class.bytes().all(|b|b.is_ascii_alphanumeric()||b"._$".contains(&b))).then_some(name)
+}
+fn parse_dpm_owners(raw:&str)->Option<Vec<String>>{
+    let mut lines=raw.lines().map(str::trim).filter(|l|!l.is_empty());
+    let first=lines.next()?;
+    if matches!(first,"no owners"|"0 owners"|"0 owners:"){return lines.next().is_none().then(Vec::new);}
+    let (number,label)=first.split_once(' ')?;
+    let count=number.parse::<usize>().ok()?;
+    if count==0||count>1024||!matches!(label,"owner:"|"owners:"){return None;}
+    let mut owners=Vec::new();
+    for line in lines{
+        let (user,rest)=line.strip_prefix("User ")?.split_once(':')?;
+        user.trim().parse::<u32>().ok()?;
+        let component=rest.trim().strip_prefix("admin=")?.split(',').next()?;
+        owners.push(owner_package_from_component(component)?.to_owned());
+    }
+    (owners.len()==count).then_some(owners)
+}
+/// The AOSP dump writes owner sections before the active-admin blocks, and
+/// emits an owner entry only when one exists. Require a recognisable,
+/// complete dump (including the selected user's admin block).
+fn parse_dump_owners(raw:&str,user:&str)->Option<Vec<String>>{
+    admin_packages(raw,user)?;
+    if !raw.lines().any(|l|l.trim().starts_with("mPasswordOwner=")){return None;}
+    let mut owners=Vec::new();let mut pending=false;let mut in_owner=false;
+    for line in raw.lines().map(str::trim){
+        if line=="Device Owner:"||line.starts_with("Profile Owner (User ")&&line.ends_with("):"){
+            if pending{return None;}pending=true;in_owner=true;continue;
+        }
+        if line.starts_with("Enabled Device Admins (User "){
+            if pending{return None;}break;
+        }
+        if in_owner&&pending{
+            if let Some(component)=line.strip_prefix("admin="){
+                owners.push(owner_package_from_component(component)?.to_owned());pending=false;
+            }else if let Some(name)=line.strip_prefix("package="){
+                if name.is_empty()||!name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'.'||b==b'_'){return None;}
+                owners.push(name.to_owned());pending=false;
+            }
+        }
+        if line.is_empty(){if pending{return None;}in_owner=false;}
+    }
+    (!pending).then_some(owners)
+}
+fn read_owners(path:&str,serial:&str,user:&str)->Result<(Vec<String>,&'static str),String>{
+    let mut diagnostics=Vec::new();
+    for (command,args) in [("dpm list-owners",vec!["dpm","list-owners"]),("cmd device_policy list-owners",vec!["cmd","device_policy","list-owners"])]{
+        match shell(path,serial,&args){
+            Ok(raw)=>{if let Some(owners)=parse_dpm_owners(&raw){return Ok((owners,command));}
+                diagnostics.push(format!("{command}: {}",if raw.is_empty(){String::from("sin salida")}else{raw.chars().take(200).collect::<String>()}));},
+            Err(e)=>diagnostics.push(format!("{command}: {e}")),
+        }
+    }
+    match shell(path,serial,&["dumpsys","device_policy"]){
+        Ok(raw)=>{if let Some(owners)=parse_dump_owners(&raw,user){return Ok((owners,"dumpsys device_policy"));}diagnostics.push("dumpsys device_policy: formato incompleto o no reconocido".into());},
+        Err(e)=>diagnostics.push(format!("dumpsys device_policy: {e}")),
+    }
+    Err(format!("No se pudieron verificar los propietarios de administración. {}",diagnostics.join(" · ")))
+}
 fn control_context(path:&str,serial:&str,user:&str)->ControlContext{
     let query=|category:&str|shell(path,serial,&["cmd","package","query-activities","--components","--user",user,"-a","android.intent.action.MAIN","-c",category]).ok().and_then(|s|activity_packages(&s));
     let user_restricted=shell(path,serial,&["dumpsys","user"]).ok().and_then(|s|user_control_restriction(&s,user));
@@ -485,7 +548,7 @@ fn classify_control(app:&AppExposure,d:&PermissionData)->(AppControl,String){
         return (Unknown,"No se identificó como aplicación ordinaria visible; control no acreditado.".into());
     }
     if system{
-        (Disableable,"Estimación: aplicación de sistema visible, no privilegiada, sin restricciones observadas; Android suele permitir inhabilitarla. El fabricante puede impedirlo.".into())
+        (Disableable,"Estimación: aplicación de sistema visible, no privilegiada, sin restricciones observadas; Puede inhabilitarse o intentarse la retirada para el usuario activo mediante ADB; el fabricante puede impedirlo. El APK de fábrica permanece en el sistema.".into())
     }else{
         (Uninstallable,"Estimación: aplicación ordinaria de terceros, visible y sin restricciones observadas; normalmente desinstalable desde Ajustes.".into())
     }
@@ -500,13 +563,13 @@ fn valid_removal_package(name:&str)->bool{
     })
 }
 pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected_user:Option<&str>)->Result<String,String>{
-    if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"){return Err("Aplicación o acción no válida.".into());}
+    if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"|"uninstall_user"){return Err("Aplicación o acción no válida.".into());}
     let user=shell(path,serial,&["am","get-current-user"])?;
     if user.parse::<u32>().is_err()||expected_user.is_some_and(|u|u!=user.as_str()){return Err("El usuario Android ha cambiado o no está identificado.".into());}
     let sys=packages(path,serial,&user,"-s")?;
     let third=packages(path,serial,&user,"-3")?;
     let scope=if sys.iter().any(|p|p==name){"system"}else if third.iter().any(|p|p==name){"third_party"}else{return Err("La aplicación ya no está instalada para este usuario.".into());};
-    if (action=="uninstall"&&scope!="third_party")||(action=="disable"&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
+    if (action=="uninstall"&&scope!="third_party")||(matches!(action,"disable"|"uninstall_user")&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
     let known=BTreeSet::from([name.to_owned()]);
     let (_,data)=permission_checks(path,serial,&user,&known);
     let d=data.ok_or("No se pudo verificar el control actual de la aplicación.")?;
@@ -523,23 +586,23 @@ pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected
         if value.is_empty()||value.contains('\n')||value.contains("Exception")||value.contains("Error")||value.contains("Permission denial"){return Err("No se pudo verificar un acceso especial actual.".into());}
         if refers(&value){return Err("La aplicación tiene un acceso especial activo. No se modifica.".into());}
     }
-    let owners=shell(path,serial,&["dpm","list-owners"])?;
-    if !(owners=="0 owners:"||owners=="0 owners"||owners.lines().next().is_some_and(|l|l.contains("owner")&&l.split_whitespace().next().and_then(|n|n.parse::<usize>().ok()).is_some_and(|n|n>0&&owners.lines().skip(1).filter(|v|!v.trim().is_empty()).count()>=n))){return Err("No se pudieron verificar los propietarios de administración.".into());}
-    if refers(&owners){return Err("La aplicación tiene funciones de administración. No se modifica.".into());}
+    let (owners,_source)=read_owners(path,serial,&user)?;
+    if owners.iter().any(|p|p==name){return Err("La aplicación tiene funciones de administración. No se modifica.".into());}
     let (control,reason)=classify_control(&app,&d);
-    if (action=="uninstall"&&control!=AppControl::Uninstallable)||(action=="disable"&&control!=AppControl::Disableable){return Err(format!("La aplicación ya no reúne las condiciones de retirada: {reason}"));}
+    if (action=="uninstall"&&control!=AppControl::Uninstallable)||(matches!(action,"disable"|"uninstall_user")&&control!=AppControl::Disableable){return Err(format!("La aplicación ya no reúne las condiciones de retirada: {reason}"));}
     Ok(user)
 }
 pub fn execute_app_removal(path:&str,serial:&str,user:&str,name:&str,action:&str)->Result<String,String>{
-    if !valid_removal_package(name)||user.parse::<u32>().is_err()||!matches!(action,"uninstall"|"disable"){return Err("Acción no válida.".into());}
+    if !valid_removal_package(name)||user.parse::<u32>().is_err()||!matches!(action,"uninstall"|"disable"|"uninstall_user"){return Err("Acción no válida.".into());}
     if shell(path,serial,&["am","get-current-user"])?!=user{return Err("El usuario Android ha cambiado.".into());}
-    let op=if action=="uninstall"{"uninstall"}else{"disable-user"};
+    let uninstall=matches!(action,"uninstall"|"uninstall_user");
+    let op=if uninstall{"uninstall"}else{"disable-user"};
     let (code,out,err)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"shell","pm",op,"--user",user,name],std::time::Duration::from_secs(60))?;
     if code!=0||out.contains("Failure")||out.contains("Error")||!err.trim().is_empty(){return Err(format!("Android no confirmó la operación: {} {}",out.trim(),err.trim()));}
-    let confirmed=if action=="uninstall"{out.trim()=="Success"&&!packages(path,serial,user,"-3")?.iter().any(|p|p==name)}
+    let confirmed=if uninstall{out.trim()=="Success"&&!parse_packages(&shell(path,serial,&["pm","list","packages","--user",user,name])?)?.iter().any(|p|p==name)}
         else{packages(path,serial,user,"-d")?.iter().any(|p|p==name)};
     if !confirmed{return Err("No se pudo verificar el resultado en Android. Comprueba el estado antes de reintentar.".into());}
-    Ok((if action=="uninstall"{"Desinstalada"}else{"Inhabilitada"}).into())
+    Ok((if action=="uninstall_user"{"Retirada del usuario"}else if action=="uninstall"{"Desinstalada"}else{"Inhabilitada"}).into())
 }
 fn app_coverage(p:&privacy::PackageResult,engine:&str)->f64{
     if p.error.is_some(){return 0.0;}
@@ -1064,10 +1127,8 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
             ("default_input_method","Teclado predeterminado",false),
             ("always_on_vpn_app","VPN permanente",false),
         ]{checks.push(setting(path,serial,user,key,title,review));}
-        match shell(path,serial,&["dpm","list-owners"]){
-            Ok(s) if s=="0 owners:"||s=="0 owners"=>checks.push(check("owners","permissions","Propietarios de administración",Status::Info,"Android no declara propietarios de dispositivo o perfil.",vec![])),
-            Ok(s) if s.lines().next().is_some_and(|l|l.split_whitespace().next().and_then(|n|n.parse::<usize>().ok()).is_some_and(|n|n>0&&s.lines().skip(1).filter(|v|!v.trim().is_empty()).count()>=n)&&l.contains("owner"))=>checks.push(check("owners","permissions","Propietarios de administración",Status::Info,"Propietarios declarados; no enumera todos los administradores activos.",s.lines().skip(1).map(str::to_owned).collect())),
-            Ok(raw)=>checks.push(check("owners","permissions","Propietarios de administración",Status::Unknown,"Comando no compatible o formato no reconocido; se conserva la respuesta para diagnóstico.",raw.lines().take(20).map(|l|l.chars().take(400).collect::<String>()).collect())),
+        match read_owners(path,serial,user){
+            Ok((owners,source))=>checks.push(check("owners","permissions","Propietarios de administración",Status::Info,format!("{} · Fuente: {source}.",if owners.is_empty(){"Android no declara propietarios de dispositivo o perfil"}else{"Propietarios declarados; no enumera todos los administradores activos"}),owners)),
             Err(e)=>checks.push(unknown("owners","permissions","Propietarios de administración",e)),
         }
         if let Some(known)=known.as_ref(){
@@ -1278,6 +1339,17 @@ mod tests{
         assert_eq!(report["quark_recalculation"]["original"]["privacy"]["score"],0);
         assert!(!needs_quark_repair(&report));
         let saved=report.clone();assert!(!recalculate_quark(&mut report,tmp.path()).unwrap());assert_eq!(report,saved);
+    }
+    #[test]fn owners_parser_accepts_aosp_and_rejects_missing_or_malformed_output(){
+        for value in ["no owners","0 owners:","0 owners"]{assert_eq!(parse_dpm_owners(value),Some(vec![]));}
+        assert_eq!(parse_dpm_owners("1 owner:\nUser  0: admin=com.test/.Admin,DeviceOwner"),Some(vec!["com.test".into()]));
+        for value in ["","Permission denied","no owners\nError","1 owner:\nno owners","2 owners:\nUser 0: admin=com.test/.Admin,DeviceOwner"]{assert!(parse_dpm_owners(value).is_none());}
+        let empty="Current Device Policy Manager state:\n Enabled Device Admins (User 0, provisioningState: 0):\n mPasswordOwner=-1";
+        assert_eq!(parse_dump_owners(empty,"0"),Some(vec![]));
+        let owned="Current Device Policy Manager state:\n Device Owner:\n  admin=ComponentInfo{com.test/.Admin}\n  package=com.test\n\n Enabled Device Admins (User 0, provisioningState: 3):\n mPasswordOwner=-1";
+        assert_eq!(parse_dump_owners(owned,"0"),Some(vec!["com.test".into()]));
+        assert!(parse_dump_owners(empty,"10").is_none());
+        assert!(parse_dump_owners("Current Device Policy Manager state:","0").is_none());
     }
     #[test]fn removal_package_validation(){
         assert!(valid_removal_package("com.test.app"));
