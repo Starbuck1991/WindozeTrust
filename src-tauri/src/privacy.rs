@@ -17,8 +17,12 @@ const ENGINES:[&str;2]=["Quark","Exodus"];
 pub struct EngineResult { pub elapsed_ms:Option<u64>, #[serde(skip_serializing_if="Option::is_none")] pub coverage_fraction:Option<f64>, pub engine:&'static str, pub status:&'static str, pub detail:String, pub evidence:Vec<String> }
 #[derive(Serialize)]
 pub struct ApkResult { pub remote_path:String,pub sha256:Option<String>,pub bytes:Option<u64>,pub error:Option<String>,pub engines:Vec<EngineResult> }
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+pub struct AppMetadata {
+    pub name:Option<String>,pub locale:Option<String>,pub icon_png_base64:Option<String>,pub source:Option<String>,
+}
 #[derive(Serialize)]
-pub struct PackageResult { pub package:String,pub scope:&'static str,pub installer:Option<String>,pub origin_hint:&'static str,pub apks:Vec<ApkResult>,pub error:Option<String> }
+pub struct PackageResult { pub package:String,pub scope:&'static str,pub installer:Option<String>,pub origin_hint:&'static str,pub metadata:Option<AppMetadata>,pub apks:Vec<ApkResult>,pub error:Option<String> }
 #[derive(Serialize,Clone)]
 pub struct NetworkResult { pub status:&'static str,pub detail:String,pub connections:usize,pub invalid_rows:usize,pub network_rules:usize,pub skipped_network_rules:usize,pub destinations:Vec<Destination> }
 #[derive(Serialize,Clone)]
@@ -359,22 +363,66 @@ pub fn automatic_network(path:&str,serial:&str,user:Option<&str>,system:&[String
     result.detail=format!("Captura local automática PCAPdroid: {} s, {} paquetes de red, {} flujos observados, {} paquetes no interpretados, {} flujos sin atribución única. {} reglas Exodus, {} incompatibles. Coincidencias de expresiones Exodus se conservan como candidatos informativos; una expresión amplia puede abarcar servicios legítimos del mismo proveedor. Bytes IP observados, no volumen de datos personales. DNS son consultas, no prueba de conexión al dominio; SNI solo visible en ClientHello completo. Sin descifrado ni inspección de QUIC; muestra temporal no exhaustiva. {}{}{}",capture.seconds,capture.packets,result.connections,capture.skipped,unattributed,rules.len(),skipped,if capture.installed{"PCAPdroid instalado durante la auditoría; permanece en el teléfono. "}else{""},if capture.capped{"Límite de captura alcanzado. "}else{""},capture.cleanup_warning.unwrap_or_default());
     result
 }
+fn metadata_key(name:&str,hashes:&[String])->String{
+    let mut sorted=hashes.to_vec();sorted.sort();
+    format!("{:x}",Sha256::digest(format!("{name}\0{}",sorted.join("\0")).as_bytes()))
+}
+fn metadata_path(root:&Path,key:&str)->PathBuf{root.join("app-metadata-v1").join(format!("{key}.json"))}
+fn read_metadata(root:&Path,key:&str)->Option<AppMetadata>{
+    let p=metadata_path(root,key);
+    if fs::metadata(&p).ok()?.len()>140*1024{return None;}
+    serde_json::from_slice(&fs::read(p).ok()?).ok()
+}
+fn write_metadata(root:&Path,key:&str,m:&AppMetadata){
+    let p=metadata_path(root,key);let Some(dir)=p.parent()else{return;};
+    if fs::create_dir_all(dir).is_err(){return;}
+    use std::io::Write;
+    if let Ok(mut f)=tempfile::NamedTempFile::new_in(dir){
+        if serde_json::to_vec(m).ok().is_some_and(|b|f.write_all(&b).is_ok()){let _=f.persist(&p);}
+    }
+}
+fn collect_metadata(root:&Path,work:&Path,worker:&mut Option<crate::scan_worker::Worker>,name:&str,apks:&[ApkResult],jobs:&[Job],cursor:usize,cancel:&AtomicBool)->Option<AppMetadata>{
+    let key=apks.iter().map(|a|a.sha256.clone()).collect::<Option<Vec<_>>>().map(|hashes|metadata_key(name,&hashes));
+    if let Some(m)=key.as_ref().and_then(|k|read_metadata(root,k)){return Some(m);}
+    let files:Vec<_>=jobs.iter().filter(|j|j.file.is_file()).map(|j|&j.file).collect();
+    if files.is_empty()||cancel.load(Ordering::Relaxed){return None;}
+    let script=work.join("app_metadata_worker.py");
+    if worker.is_none(){
+        let exe=Tools::new(&root.to_string_lossy()).python();
+        if !exe.is_file()||!script.is_file(){return None;}
+        *worker=crate::scan_worker::Worker::new(&exe,&script,"Metadata",work,work).ok();
+    }
+    let input=work.join(format!("metadata-{cursor}.in.json"));let output=work.join(format!("metadata-{cursor}.out.json"));
+    let request=serde_json::json!({"package":name,"files":files});
+    let result=(||->Option<AppMetadata>{
+        fs::write(&input,serde_json::to_vec(&request).ok()?).ok()?;
+        if worker.as_mut()?.scan(&input,&output,Duration::from_secs(8),cancel).is_err(){*worker=None;return None;}
+        if fs::metadata(&output).ok()?.len()>140*1024{return None;}
+        let m:AppMetadata=serde_json::from_slice(&fs::read(&output).ok()?).ok()?;
+        if files.len()==apks.len()&&m.source.is_some(){if let Some(key)=key.as_ref(){write_metadata(root,key,&m);}}
+        Some(m)
+    })();
+    let _=fs::remove_file(input);let _=fs::remove_file(output);
+    result
+}
 struct Prepared{first:usize,next:usize,packages:Vec<PackageResult>,jobs:Vec<Job>,transfers_reused:usize,elapsed_ms:u64}
 fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTreeSet<String>,third:&BTreeSet<String>,installer:&BTreeMap<String,String>,root:&Path,work:&Path,enabled:&BTreeSet<&str>,revs:&BTreeMap<&str,Option<String>>,cancel:&AtomicBool,gate:&Gate<'_>,session:&mut crate::audit_session::Session,mut cursor:usize,progress:&(dyn Fn(String)+Sync))->Prepared{
     let started=Instant::now();let rev=|name:&str|revs.get(name).and_then(|v|v.as_deref());
         let total=names.len();let first=cursor;
         let mut packages=Vec::new();let mut transfers_reused=0;
-        let mut jobs=Vec::new();let mut batch_bytes=0u64;
+        let mut jobs=Vec::new();let mut batch_bytes=0u64;let mut metadata_worker=None;
         // Bound local staging by APK count, disk use, and package size.
         while cursor<total&&jobs.len()<policy::MAX_BATCH_APKS&&cursor-first<policy::MAX_BATCH_APKS&&batch_bytes<1024*1024*1024&&!cancel.load(Ordering::Relaxed){
             if cursor>first&&scope(&names[cursor],&system,&third)!=scope(&names[first],&system,&third){break;}
             let name=&names[cursor];
             progress(format!("Adquisición · preparando {} ({}/{})",name,cursor+1,total));
-            let mut item=PackageResult{package:name.clone(),scope:scope(name,&system,&third),installer:installer.get(name).cloned(),origin_hint:"unknown",apks:vec![],error:None};
+            let mut item=PackageResult{package:name.clone(),scope:scope(name,&system,&third),installer:installer.get(name).cloned(),origin_hint:"unknown",metadata:None,apks:vec![],error:None};
             match shell(adb_path,serial,&["pm","path","--user",user,name]).and_then(|s|parse_paths(&s)){
                 Ok(paths)=>{
                     item.origin_hint=origin_hint(&paths,item.scope);
                     let mut remaining=MAX_PACKAGE;
+                    let first_job=jobs.len();
+                    let metadata_cached=paths.iter().map(|p|session.apk(p).map(|(_,sha)|sha.clone())).collect::<Option<Vec<_>>>().is_some_and(|hashes|read_metadata(root,&metadata_key(name,&hashes)).is_some());
                     for (i,remote) in paths.into_iter().enumerate(){
                         let file=work.join(format!("wt-{cursor}-{i}.apk"));
                         let mut record=ApkResult{remote_path:remote,sha256:None,bytes:None,error:None,engines:vec![]};
@@ -384,7 +432,7 @@ fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTr
                             // acquired and hashed locally in this phone session, the current
                             // device-reported SHA-256 matches, and every enabled engine
                             // already has a reusable result under its current revision.
-                            let reused=session.apk(&record.remote_path).and_then(|(size,sha)|{
+                            let reused=session.apk(&record.remote_path).filter(|_|metadata_cached).and_then(|(size,sha)|{
                                 if *size==0||*size>remaining||*size>MAX_APK{return None;}
                                 let cached=ENGINES.iter().copied().filter(|name|enabled.contains(name)).map(|name|read_cache(root,name,rev(name),sha)).collect::<Option<Vec<_>>>()?;
                                 if revalidate_remote(adb_path,serial,&record.remote_path,sha,cancel){Some((*size,sha.clone(),cached))}else{None}
@@ -403,6 +451,7 @@ fn prepare_batch(adb_path:&str,serial:&str,user:&str,names:&[String],system:&BTr
                         
                     item.apks.push(record);
                     }
+                    item.metadata=collect_metadata(root,work,&mut metadata_worker,name,&item.apks,&jobs[first_job..],cursor,cancel);
                 },
                 Err(e)=>{item.error=Some(e)}
             }
@@ -420,6 +469,7 @@ pub fn scan(adb_path:&str,serial:&str,user:&str,system:&[String],third:&[String]
     if enabled.is_empty(){return ScanReport{engine_times_ms,cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}
     let installer=shell(adb_path,serial,&["pm","list","packages","-i","--user",user]).map(|s|installer_map(&s)).unwrap_or_default();
     let work=match tempfile::Builder::new().prefix("windozetrust-batch-").tempdir(){Ok(t)=>t,Err(e)=>{gate.block("apk","Carpeta temporal no disponible",e.to_string());return ScanReport{engine_times_ms,cancelled:gate.user_cancelled(),cache_hits,transfers_reused,packages,engines,network,elapsed_seconds:started.elapsed().as_secs(),unprocessed:total};}};
+    let _=fs::write(work.path().join("app_metadata_worker.py"),include_str!("app_metadata_worker.py"));
     let script=work.path().join("analyzer_worker.py");let helper=work.path().join("exodus_local.py");
     let quark_script=work.path().join("quark_worker.py");
     let quark_ready=fs::write(&quark_script,include_str!("quark_worker.py"))
