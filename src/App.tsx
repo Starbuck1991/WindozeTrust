@@ -32,7 +32,7 @@ type TechnicalProfile = {schema:number;collected_at:string;elapsed_ms:number;inv
 type Report = { android_user?:string|null;technical_profile?:TechnicalProfile;app_recommendations?:AppRecommendation[];application_exposure:AppExposure[];historical?:boolean;stored_at?:string;stored_firmware?:boolean;blocker:Blocker|null;partial_mode:boolean; analysis:Analysis; checks: Check[]; security: DomainAssessment; privacy: DomainAssessment; methodology: string; observations: Observation[]; system_packages: string[] | null; third_party_packages: string[] | null; inventory_errors: string[] };
 type RecordSummary={id:number;kind:"profile"|"verification"|"security"|"battery";recorded_at:string;current_firmware:boolean;complete:boolean;battery_sample_count?:number|null};
 type SavedDevice={key:string;manufacturer:string;model:string;last_seen:string;records:RecordSummary[]};
-type DeviceHistory={device_key:string|null;token:string|null;profile:TechnicalProfile|null;verification:HardwareVerification|null;report:Report|null;report_at:string|null;report_current_firmware:boolean;records:RecordSummary[];warning:string|null};
+type DeviceHistory={system_app_uninstall_allowed?:boolean|null;device_key:string|null;token:string|null;profile:TechnicalProfile|null;verification:HardwareVerification|null;report:Report|null;report_at:string|null;report_current_firmware:boolean;records:RecordSummary[];warning:string|null};
 const recordNames={profile:"Hardware · fase 1",verification:"Hardware · fase 2",security:"Seguridad y privacidad",battery:"Prueba de batería"};
 function reusableProfile(p:TechnicalProfile|null|undefined):boolean{return !!p&&p.schema>=3&&!!p.storage_benchmark&&!p.cancelled&&p.observed_fields>0;}
 const groups = [
@@ -90,7 +90,7 @@ function namedEvidence(rows:string[],metadata:Map<string,AppMetadata>){
 }
 type RemovalFeedback={message:string;success:boolean};
 type RemovalAction="uninstall"|"disable"|"uninstall_user";
-function AppRecommendations({items,metadata,canRemove,deviceName,onRemove,feedback}:{items:AppRecommendation[];metadata:Map<string,AppMetadata>;canRemove:boolean;deviceName:string;onRemove:(a:AppRecommendation,action:RemovalAction)=>Promise<void>;feedback:Record<string,RemovalFeedback>}){
+function AppRecommendations({items,metadata,canRemove,canUninstallSystem,deviceName,onRemove,feedback}:{items:AppRecommendation[];metadata:Map<string,AppMetadata>;canRemove:boolean;canUninstallSystem:boolean;deviceName:string;onRemove:(a:AppRecommendation,action:RemovalAction)=>Promise<void>;feedback:Record<string,RemovalFeedback>}){
   const [confirm,setConfirm]=useState<{package:string;action:RemovalAction}|null>(null);
   const actionable=items.filter(a=>a.action!=="review");
   const review=items.filter(a=>a.action==="review");
@@ -103,11 +103,11 @@ function AppRecommendations({items,metadata,canRemove,deviceName,onRemove,feedba
       <details className="check-result app-recommendation-details"><summary><AppIdentity name={a.package} metadata={info}/><span className={"check-status "+(result?.success?"pass":"warning")}>{result?.success?result.message:a.action==="uninstall"?"Desinstalación opcional":a.action==="disable"?"Aplicación de sistema opcional":"Revisar"}</span></summary><p>{a.control_reason}</p><p className="muted">Señales estáticas de riesgo: {a.relevance}/100, antes de ponderar el control.</p><pre>{a.reasons.join("\n")}</pre></details>
       {a.action!=="review"&&!result?.success&&<div className="app-removal-options">
         {a.action==="uninstall"?<button className="app-remove-button" disabled={!canRemove} onClick={()=>setConfirm({package:a.package,action:"uninstall"})}>Desinstalar</button>:<>
-          <button className="app-remove-button" disabled={!canRemove} title="Retirar de este usuario; el APK de fábrica permanece en el sistema" onClick={()=>setConfirm({package:a.package,action:"uninstall_user"})}>Desinstalar para usuario</button>
+          {canUninstallSystem&&<button className="app-remove-button" disabled={!canRemove} title="Retirar de este usuario; el APK de fábrica permanece en el sistema" onClick={()=>setConfirm({package:a.package,action:"uninstall_user"})}>Desinstalar para usuario</button>}
           <button className="app-remove-button" disabled={!canRemove} onClick={()=>setConfirm({package:a.package,action:"disable"})}>Inhabilitar</button></>}
       </div>}
       </div>
-      {confirmation&&canRemove&&<div className="battery-warning" role="alert"><p><strong>¿{label} {info?.name||a.package} en {deviceName}?</strong></p><p>{confirmation==="uninstall_user"?"Se retirará la aplicación y sus datos del usuario Android activo. El APK de fábrica permanecerá en el sistema.":confirmation==="uninstall"?"Se eliminarán la aplicación y sus datos del usuario Android activo.":"Se inhabilitará para el usuario Android activo; podrás volver a habilitarla en Ajustes."}</p><div className="app-confirm-actions"><button onClick={()=>{setConfirm(null);void onRemove(a,confirmation);}}>Confirmar {label.toLowerCase()}</button><button onClick={()=>setConfirm(null)}>Cancelar</button></div></div>}
+      {confirmation&&canRemove&&(confirmation!=="uninstall_user"||canUninstallSystem)&&<div className="battery-warning" role="alert"><p><strong>¿{label} {info?.name||a.package} en {deviceName}?</strong></p><p>{confirmation==="uninstall_user"?"Se retirará la aplicación y sus datos del usuario Android activo. El APK de fábrica permanecerá en el sistema.":confirmation==="uninstall"?"Se eliminarán la aplicación y sus datos del usuario Android activo.":"Se inhabilitará para el usuario Android activo; podrás volver a habilitarla en Ajustes."}</p><div className="app-confirm-actions"><button onClick={()=>{setConfirm(null);void onRemove(a,confirmation);}}>Confirmar {label.toLowerCase()}</button><button onClick={()=>setConfirm(null)}>Cancelar</button></div></div>}
       {result&&!result.success&&<p role="alert">{result.message}</p>}
     </article>;
   };
@@ -332,9 +332,11 @@ export default function App() {
       finally{metadataRunning.current=false;setProgress("");setBusy(false);}
     })();
   },[selectedAuthorized,selected,adbPath,history?.token,history?.report_at,historyLoading,busy,updating,shutdown]);
+  const [systemUninstallDenied,setSystemUninstallDenied]=useState<Record<string,boolean>>({});
+  const canUninstallSystem=!!history?.token&&history.system_app_uninstall_allowed===true&&!systemUninstallDenied[history.token];
   const canRemove=!!history?.token&&history.report_current_firmware&&selectedAuthorized&&!busy&&!updating&&!historyLoading&&!report?.historical&&!report?.blocker&&!report?.analysis.cancelled&&!!report;
   async function removeApp(a:AppRecommendation,action:RemovalAction){
-    if(!canRemove||a.action==="review"||!history?.token)return;
+    if(!canRemove||a.action==="review"||!history?.token||(action==="uninstall_user"&&!canUninstallSystem))return;
     const target={adbPath:adbPath.trim(),serial:selected,token:history.token,package:a.package,action};
     setBusy(true);
     try{
@@ -342,7 +344,9 @@ export default function App() {
       const result=await invoke<string>("remove_recommended_app",target);
       setRemovalFeedback(old=>({...old,[a.package]:{message:result,success:true}}));
       log(a.package+": "+result+". El informe histórico conserva las evidencias originales.");
-    }catch(e){const message=String(e);setRemovalFeedback(old=>({...old,[a.package]:{message,success:false}}));log(a.package+": "+message);}
+    }catch(e){const message=String(e);
+      if(action==="uninstall_user"&&message.includes("no permite retirar aplicaciones del sistema"))setSystemUninstallDenied(old=>({...old,[target.token]:true}));
+      setRemovalFeedback(old=>({...old,[a.package]:{message,success:false}}));log(a.package+": "+message);}
     finally{setBusy(false);}
   }
   useEffect(()=>{
@@ -483,7 +487,7 @@ export default function App() {
         {hardwareOpen?<>{hardwarePhase==="verification"&&profile?<HardwareWizard key={profile.collected_at} adbPath={adbPath.trim()} serial={selected} profile={profile} previous={verification?.profile_collected_at===profile.collected_at?verification:null} onCheckpoint={result=>{setVerification(result);void saveVerification(result,history?.token).catch(()=>{});}} onClose={result=>void finishHardware(result)}/>:<section className="panel battery-wizard hardware-wizard guided-hardware"><div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2><button disabled={auditing} onClick={()=>{setHardwareOpen(false);setBusy(false);}}>Volver al inicio</button></div><div className="guided-phase"><strong>Fase 1 · Inventario y rendimiento automatizados</strong><span>Fase 2 · Verificación interactiva</span></div><article className="guided-card"><h3>{auditing?"Recopilación del hardware":"Fase 1 pendiente de completar"}</h3>{auditing?<><p>El programa consulta los componentes y mide el almacenamiento interno. No tienes que hacer nada en el móvil; mantenlo conectado y autorizado.</p><div className="update-progress" role="status"><p>{progress||"Preparando consulta…"}</p><progress/><p className="muted">Tiempo transcurrido: {Math.floor(auditSeconds/60)}:{String(auditSeconds%60).padStart(2,"0")}</p></div><button disabled={cancelling||progress==="Consultando historial del terminal"} onClick={()=>void cancelAudit()}>{cancelling?"Cancelando…":"Cancelar recopilación"}</button></>:<><p role="alert">{profileExportMessage||"La fase 1 no se ha completado."}</p><button className="primary" onClick={()=>void startHardware(true)}><RefreshCw size={17}/> Repetir fase 1</button></>}</article></section>}{storageError&&<p role="alert" className="battery-warning">{storageError}</p>}</>:batteryOpen?<><BatteryWizard adbPath={adbPath.trim()} serial={selected} onReportSaved={()=>void refreshSavedHistory(history?.device_key)} onClose={()=>{setBatteryOpen(false);setBusy(false);void reloadHistory();}}/>{storageError&&<p role="alert" className="battery-warning">{storageError}</p>}</>:<>
         {storageError&&<p role="alert" className="battery-warning">{storageError}</p>}{report?.stored_at&&<p className="muted" role="status">Última auditoría guardada: {new Date(report.stored_at).toLocaleString()}{report.stored_firmware?"":" · firmware anterior o no comprobado"}. No es una comprobación actual.</p>}{busy&&progress&&<div className="update-progress" role="status"><p>{progress}</p><progress max={pkgProgress?Number(pkgProgress[2]):1} value={pkgProgress?Number(pkgProgress[1]):undefined}/><p className="muted">{cancelling?"Cancelación solicitada; se detendrán los motores y se conservarán los resultados disponibles. ":""}Tiempo transcurrido: {Math.floor(auditSeconds/60)}:{String(auditSeconds%60).padStart(2,"0")}{pkgProgress?` · ${Number(pkgProgress[1])}/${pkgProgress[2]} paquetes recorridos`:""}</p></div>}<div className="assessment-grid"><RiskOverview assessment={report?.privacy} title="RIESGO DE PRIVACIDAD"/><RiskOverview assessment={report?.security} title="RIESGO DE SEGURIDAD"/></div>
         
-        {report?.app_recommendations&&<AppRecommendations key={history?.token??selected} items={report.app_recommendations} metadata={appMetadata} canRemove={canRemove} deviceName={devices.find(d=>d.serial===selected)?.model||selected} onRemove={removeApp} feedback={removalFeedback}/>}
+        {report?.app_recommendations&&<AppRecommendations key={history?.token??selected} items={report.app_recommendations} metadata={appMetadata} canRemove={canRemove} canUninstallSystem={canUninstallSystem} deviceName={devices.find(d=>d.serial===selected)?.model||selected} onRemove={removeApp} feedback={removalFeedback}/>}
         {profile&&<TechnicalSheet profile={profile} onExport={()=>void exportTechnicalProfile()} exporting={exporting} message={profileExportMessage} standalone={!!standaloneProfile} onRefresh={()=>void startHardware(true)} verification={verification?.profile_collected_at===profile.collected_at?verification:null} canVerify={!busy&&!updating&&!historyLoading&&selectedAuthorized}/>}
         {!profile&&profileExportMessage&&<p role="alert">{profileExportMessage}</p>}
         <section className="panel audit-catalog" aria-label="Comprobaciones de seguridad y privacidad">{groups.map(g=><section className="audit-group" key={g.id} aria-label={g.title}><h3>{g.title}</h3>{g.modules.map(m=><div className="module" key={m.id}><m.icon size={21}/><div><strong>{m.name}</strong> <TestHelp id={m.id} label={m.name} fallback={m.description}/></div><span className="status">{moduleStatus(m.id,m.ready,report,busy)}</span></div>)}</section>)}</section>
