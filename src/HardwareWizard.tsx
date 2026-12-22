@@ -93,7 +93,7 @@ export function summarizeCameraEvidence(entries:Entry[],profile?:Profile):Camera
  }
  for(const [index,models] of byIndex){
    if(!models.size)continue;
-   runtime.add("Índice HAL del fabricante "+index+": "+[...models].join(" / ")+(models.size>1?" · identificación cambiante, no se asigna a una cámara":" · registrado durante la fase 2"));
+   runtime.add("Índice HAL del fabricante "+index+": "+[...models].join(" / ")+(models.size>1?" · identificación cambiante, no se asigna a una cámara":" · registrado durante las pruebas de cámara"));
    for(const model of models){
      const n=specs.get(model);
      nominal.add(n?model+" · "+n.manufacturer+" · "+n.mp+" Mpx nominales"+(n.width&&n.height?" · "+n.width+" × "+n.height:"")+"\nFuente: "+n.source:model+" · sin ficha en catálogo");
@@ -151,7 +151,7 @@ export function enrichTechnicalProfile<P extends SheetProfile>(profile:P,verific
       if(!lines.length)continue;
       const i=fields.findIndex(f=>f.id===id),old=fields[i];
       const value=[...(old?.value?[old.value]:[]),...lines.filter(l=>!old?.value?.includes(l))].join("\n");
-      const next:SheetField={id,label:old?.label??label,source:"Fase 2 · Camera2 + registros del controlador + catálogo"+(old?.value?" · también evidencia de fase 1":""),value,status:"derived",note:"Identificación y correlación con grados de confianza; las dimensiones del archivo no demuestran calidad de imagen."};
+      const next:SheetField={id,label:old?.label??label,source:"Cámara · Camera2 + registros del controlador + catálogo"+(old?.value?" · también evidencia del inventario automatizado":""),value,status:"derived",note:"Identificación y correlación con grados de confianza; las dimensiones del archivo no demuestran calidad de imagen."};
       if(i>=0)fields[i]=next;else fields.push(next);
    }
    return {...section,fields};
@@ -189,7 +189,7 @@ export function hardwareCollectionTimings(staticMs:number,verification:HardwareV
  return {static_collection_ms:staticMs,active_storage_ms:storageMs??null,active_camera_ms:t&&(!t.prior_unmeasured||t.attempts>0)?t.active_elapsed_ms:null,active_camera_attempts:t?.attempts??null,active_camera_timing_partial:t?.prior_unmeasured??(verification!==null),active_camera_timing_status:!verification?"pending":!t?"not_measured":t.prior_unmeasured?"partial":"measured"};
 }
 export function VerificationResults({value}:{value:HardwareVerification}){
- return <div className="hardware-results"><h3>Fase 2 · Verificación interactiva</h3><div className="observation"><span>Tiempo de pruebas activas de cámara<small>Incluye captura, vídeo, análisis y operaciones de cada intento; excluye los intervalos en pausa y las comprobaciones manuales.</small></span><strong>{cameraTimingLabel(value)}</strong></div><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
+ return <div className="hardware-results"><h3>Cámara</h3><div className="observation"><span title="Incluye captura, vídeo, análisis y operaciones de cada intento; excluye los intervalos en pausa y las comprobaciones manuales.">Tiempo de recopilación</span><strong>{cameraTimingLabel(value)}</strong></div><p className="muted">{value.entries.filter(e=>e.status==="observed").length} pasos con evidencias directas · {value.entries.filter(e=>e.status==="partial").length} parciales · {value.entries.filter(e=>e.status==="skipped").length} omitidos · {value.entries.filter(e=>e.status==="pending").length} sin comprobar · {value.complete?"Asistente finalizado":"Asistente interrumpido"}</p>
  {value.camera_summary&&Object.entries(value.camera_summary).map(([key,lines])=>lines.length>0&&<details className="check-result" key={key}><summary><strong>{({runtime:"Sensores identificados",nominal:"Resolución nominal",correlation:"Modos de lectura observados",alignment:"Correspondencia Camera2",interpolation:"Interpolación y procesamiento"} as Record<string,string>)[key]}</strong></summary>{lines.map((l,i)=><p key={i}>{l}</p>)}</details>)}
  {value.entries.map((e,i)=><details className="check-result" key={i}><summary><strong>{names[e.kind]} · {e.camera} · {e.mode}</strong><span className="check-status">{e.status==="observed"?"Evidencia directa":e.status==="partial"?"Parcial":e.status==="pending"?"Sin comprobar":"Omitido"}</span></summary>
  {e.skip_reason&&<p>{e.skip_reason}</p>}{e.user_eis&&<p>EIS: {e.user_eis} (indicación del usuario).</p>}{e.evidence?.active_camera_ids.length? <p>Identificadores de clientes activos: {e.evidence.active_camera_ids.join(", ")}</p>:null}
@@ -224,7 +224,7 @@ export function HardwareWizard(props:WizardProps){
  }
  useEffect(()=>{const timer=window.setTimeout(()=>{if(!started.current){started.current=true;void prepare();}},0);return()=>window.clearTimeout(timer);},[]);
  if(inventory!==null)return <GuidedWizard {...props} inventory={inventory} inventoryError={error} initiallyInstalled={!error}/>;
- return <section className="panel battery-wizard hardware-wizard guided-hardware"><div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2></div><div className="guided-phase"><span><CheckCircle2 size={16}/> Fase 1 · Inventario recopilado</span><strong>Fase 2 · Preparar auxiliar Camera2</strong></div><article className="guided-card"><h3>{loading?"Identificando cámaras accesibles":"No se pudo preparar Camera2"}</h3><p>Se instala temporalmente el auxiliar para consultar los objetivos reales que Android permite abrir. Mantén el teléfono desbloqueado. No se toman fotos ni vídeos durante la enumeración.</p>{loading?<progress/>:<><p role="alert">{error}</p><button className="primary" onClick={()=>void prepare()}>Reintentar</button><button onClick={()=>setInventory([])}>Saltar comprobaciones de cámara</button></>}</article></section>;
+ return <section className="panel battery-wizard hardware-wizard guided-hardware"><div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2></div><div className="guided-phase"><span><CheckCircle2 size={16}/> Almacenamiento</span><strong>Cámara · Preparar auxiliar Camera2</strong></div><article className="guided-card"><h3>{loading?"Identificando cámaras accesibles":"No se pudo preparar Camera2"}</h3><p>Se instala temporalmente el auxiliar para consultar los objetivos reales que Android permite abrir. Mantén el teléfono desbloqueado. No se toman fotos ni vídeos durante la enumeración.</p>{loading?<progress/>:<><p role="alert">{error}</p><button className="primary" onClick={()=>void prepare()}>Reintentar</button><button onClick={()=>setInventory([])}>Saltar comprobaciones de cámara</button></>}</article></section>;
 }
 function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inventory,inventoryError,initiallyInstalled}:WizardProps&{inventory:CameraInfo[];inventoryError:string;initiallyInstalled:boolean}){
  const initialPrevious=useRef(previous).current;
@@ -321,7 +321,7 @@ function GuidedWizard({adbPath,serial,profile,onClose,previous,onCheckpoint,inve
  const kindTitle=task?({sensor:"Identificar sensor activo",photo:"Comprobar resolución fotográfica máxima",video:"Comprobar modo habitual de vídeo",eis:"Comprobar vídeo y estabilización electrónica"} as const)[task.kind]:"";
  return <section className="panel battery-wizard hardware-wizard guided-hardware">
    <div className="section-title"><h2><Smartphone size={19}/> Auditoría de hardware</h2><button disabled={busy} onClick={()=>void close(false)}>Guardar y salir</button></div>
-   <div className="guided-phase"><span><CheckCircle2 size={16}/> Fase 1 · Inventario recopilado</span><strong>Fase 2 · Verificación interactiva</strong></div>
+   <div className="guided-phase"><span><CheckCircle2 size={16}/> Almacenamiento</span><strong>Cámara</strong></div>
    {profile.storage_benchmark&&<StorageBenchmarkResults value={profile.storage_benchmark}/>}
    <div className="guided-progress"><span>{review?"Resumen final":task?"Cámaras · ejecución automática":"Verificación de pantalla"}</span><span>{resolved}/{total} completadas u omitidas</span></div><progress max={total} value={resolved}/><p className="muted">Plan reducido: {tasks.filter(t=>t.kind==="sensor").length} objetivos, {tasks.filter(t=>t.kind==="photo").length} fotografías, {tasks.filter(t=>t.kind==="video"||t.kind==="eis").length} grabaciones y 2 comprobaciones de pantalla. Se conserva el inventario completo sin probar todos sus modos.</p>
    {error&&<p className="battery-warning" role="alert">{error}</p>}
