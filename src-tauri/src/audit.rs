@@ -20,6 +20,7 @@ pub struct Report {
     methodology: &'static str,
     blocker: Option<Blocker>,
     partial_mode: bool,
+    android_user: Option<String>,
     observations: Vec<Observation>,
     technical_profile: serde_json::Value,
     system_packages: Option<Vec<String>>,
@@ -435,7 +436,7 @@ fn aggregate_check(checks:&[Check],id:&'static str,module:&'static str,title:&'s
 }
 #[derive(Serialize,Deserialize,Default)]
 struct AppExposure{
-    package:String,scope:String,granted:Vec<String>,privileged:Option<bool>,app_id:Option<u32>,
+    package:String,#[serde(default,skip_serializing_if="Option::is_none")] app_name:Option<String>,scope:String,granted:Vec<String>,privileged:Option<bool>,app_id:Option<u32>,
     fixed_runtime:Vec<String>,behavior:Vec<String>,trackers:Vec<String>,code_complete:bool,trackers_complete:bool,
     code_coverage:f64,trackers_coverage:f64,permissions_observed:bool,
     special_access:Vec<String>,
@@ -490,8 +491,56 @@ fn classify_control(app:&AppExposure,d:&PermissionData)->(AppControl,String){
     }
 }
 #[derive(Serialize)]
-struct AppRecommendation{package:String,action:&'static str,reasons:Vec<String>,relevance:u8,control_reason:String}
+struct AppRecommendation{package:String,#[serde(skip_serializing_if="Option::is_none")] app_name:Option<String>,action:&'static str,reasons:Vec<String>,relevance:u8,control_reason:String}
 
+fn valid_removal_package(name:&str)->bool{
+    name.len()<=255&&name.contains('.')&&name.split('.').all(|part|{
+        let mut bytes=part.bytes();
+        bytes.next().is_some_and(|b|b.is_ascii_alphabetic())&&bytes.all(|b|b.is_ascii_alphanumeric()||b==b'_')
+    })
+}
+pub fn validate_app_removal(path:&str,serial:&str,name:&str,action:&str,expected_user:Option<&str>)->Result<String,String>{
+    if !valid_removal_package(name)||!matches!(action,"uninstall"|"disable"){return Err("Aplicación o acción no válida.".into());}
+    let user=shell(path,serial,&["am","get-current-user"])?;
+    if user.parse::<u32>().is_err()||expected_user.is_some_and(|u|u!=user.as_str()){return Err("El usuario Android ha cambiado o no está identificado.".into());}
+    let sys=packages(path,serial,&user,"-s")?;
+    let third=packages(path,serial,&user,"-3")?;
+    let scope=if sys.iter().any(|p|p==name){"system"}else if third.iter().any(|p|p==name){"third_party"}else{return Err("La aplicación ya no está instalada para este usuario.".into());};
+    if (action=="uninstall"&&scope!="third_party")||(action=="disable"&&scope!="system"){return Err("La acción ya no corresponde al tipo de aplicación detectado.".into());}
+    let known=BTreeSet::from([name.to_owned()]);
+    let (_,data)=permission_checks(path,serial,&user,&known);
+    let d=data.ok_or("No se pudo verificar el control actual de la aplicación.")?;
+    let mut app=AppExposure{package:name.into(),scope:scope.into(),..AppExposure::default()};
+    app.privileged=d.privilege_observed.contains(name).then(||d.privileged.contains(name));
+    app.app_id=d.app_ids.get(name).copied();
+    app.fixed_runtime=d.fixed_runtime.get(name).into_iter().flatten().cloned().collect();
+    app.launcher_visible=d.control_context.launchers.as_ref().map(|v|v.contains(name));
+    app.enabled_state=d.user_states.get(name).and_then(|v|v.enabled);
+    if app.enabled_state.is_some_and(|v|matches!(v,2|3|4)){return Err("La aplicación ya está inhabilitada.".into());}
+    let refers=|s:&str|s.split(|x:char|!x.is_ascii_alphanumeric()&&x!='.'&&x!='_').any(|p|p==name);
+    for key in ["enabled_accessibility_services","enabled_notification_listeners","enabled_input_methods","default_input_method","always_on_vpn_app"]{
+        let value=shell(path,serial,&["settings","--user",&user,"get","secure",key])?;
+        if value.is_empty()||value.contains('\n')||value.contains("Exception")||value.contains("Error")||value.contains("Permission denial"){return Err("No se pudo verificar un acceso especial actual.".into());}
+        if refers(&value){return Err("La aplicación tiene un acceso especial activo. No se modifica.".into());}
+    }
+    let owners=shell(path,serial,&["dpm","list-owners"])?;
+    if !(owners=="0 owners:"||owners=="0 owners"||owners.lines().next().is_some_and(|l|l.contains("owner")&&l.split_whitespace().next().and_then(|n|n.parse::<usize>().ok()).is_some_and(|n|n>0&&owners.lines().skip(1).filter(|v|!v.trim().is_empty()).count()>=n))){return Err("No se pudieron verificar los propietarios de administración.".into());}
+    if refers(&owners){return Err("La aplicación tiene funciones de administración. No se modifica.".into());}
+    let (control,reason)=classify_control(&app,&d);
+    if (action=="uninstall"&&control!=AppControl::Uninstallable)||(action=="disable"&&control!=AppControl::Disableable){return Err(format!("La aplicación ya no reúne las condiciones de retirada: {reason}"));}
+    Ok(user)
+}
+pub fn execute_app_removal(path:&str,serial:&str,user:&str,name:&str,action:&str)->Result<String,String>{
+    if !valid_removal_package(name)||user.parse::<u32>().is_err()||!matches!(action,"uninstall"|"disable"){return Err("Acción no válida.".into());}
+    if shell(path,serial,&["am","get-current-user"])?!=user{return Err("El usuario Android ha cambiado.".into());}
+    let op=if action=="uninstall"{"uninstall"}else{"disable-user"};
+    let (code,out,err)=adb::capture(if path.is_empty(){"adb"}else{path},&["-s",serial,"shell","pm",op,"--user",user,name],std::time::Duration::from_secs(60))?;
+    if code!=0||out.contains("Failure")||out.contains("Error")||!err.trim().is_empty(){return Err(format!("Android no confirmó la operación: {} {}",out.trim(),err.trim()));}
+    let confirmed=if action=="uninstall"{out.trim()=="Success"&&!packages(path,serial,user,"-3")?.iter().any(|p|p==name)}
+        else{packages(path,serial,user,"-d")?.iter().any(|p|p==name)};
+    if !confirmed{return Err("No se pudo verificar el resultado en Android. Comprueba el estado antes de reintentar.".into());}
+    Ok((if action=="uninstall"{"Desinstalada"}else{"Inhabilitada"}).into())
+}
 fn app_coverage(p:&privacy::PackageResult,engine:&str)->f64{
     if p.error.is_some(){return 0.0;}
     if p.apks.is_empty(){return 0.0;}
@@ -509,6 +558,7 @@ fn app_exposures(known:&BTreeSet<String>,system:&[String],data:Option<&Permissio
             app.fixed_runtime=d.fixed_runtime.get(name).into_iter().flatten().cloned().collect();
         }
         if let Some(p)=p{
+            app.app_name=p.metadata.as_ref().and_then(|m|m.name.clone());
             app.code_coverage=app_coverage(p,"Quark");
             app.trackers_coverage=app_coverage(p,"Exodus");
             app.code_complete=app.code_coverage>=1.0;
@@ -730,7 +780,7 @@ fn app_recommendations(apps:&[AppExposure],catalog:&BTreeMap<String,ReviewedRule
         let action=if !a.special_access.is_empty()||a.launcher_visible!=Some(true){"review"}else{
             match a.control{AppControl::Uninstallable=>"uninstall",AppControl::Disableable=>"disable",_=>"review"}
         };
-        recommendations.push(AppRecommendation{package:a.package.clone(),action,reasons:reasons.into_iter().collect(),relevance:(severity*100.0).round() as u8,control_reason:a.control_reason.clone()});
+        recommendations.push(AppRecommendation{package:a.package.clone(),app_name:a.app_name.clone(),action,reasons:reasons.into_iter().collect(),relevance:(severity*100.0).round() as u8,control_reason:a.control_reason.clone()});
     }
     let order=|action:&str|match action{"uninstall"=>0,"disable"=>1,_=>2};
     recommendations.sort_by(|a,b|order(a.action).cmp(&order(b.action)).then(b.relevance.cmp(&a.relevance)).then(a.package.cmp(&b.package)));
@@ -1059,7 +1109,7 @@ pub fn run(path:&str,serial:&str,analyzers:&str,_capture_network:bool,progress:&
             assessment.detail=format!("Auditoría interrumpida. Solo se conserva una puntuación si hay indicios prioritarios observados. {}",assessment.detail);
         }
     }
-    Ok(Report{methodology:"observed-risk-static-v2",blocker,partial_mode,observations,technical_profile,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure,app_recommendations})
+    Ok(Report{methodology:"observed-risk-static-v2",blocker,partial_mode,android_user:user.clone(),observations,technical_profile,system_packages,third_party_packages,inventory_errors,checks,security,privacy,analysis,application_exposure,app_recommendations})
 }
 
 // Re-evaluate only derived fields; never recollect evidence or change the
@@ -1228,6 +1278,10 @@ mod tests{
         assert_eq!(report["quark_recalculation"]["original"]["privacy"]["score"],0);
         assert!(!needs_quark_repair(&report));
         let saved=report.clone();assert!(!recalculate_quark(&mut report,tmp.path()).unwrap());assert_eq!(report,saved);
+    }
+    #[test]fn removal_package_validation(){
+        assert!(valid_removal_package("com.test.app"));
+        for invalid in ["android","com.test;reboot","com..test","--user","com.test app","com.test\n"]{assert!(!valid_removal_package(invalid));}
     }
     #[test]fn credential_is_user_scoped(){
         let data="User State:\n User 0\n CredentialType: NONE\n User 10\n CredentialType: PIN\nKeys in namespace:\n";
