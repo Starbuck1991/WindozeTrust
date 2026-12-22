@@ -89,19 +89,25 @@ function namedEvidence(rows:string[],metadata:Map<string,AppMetadata>){
   })).join("\n");
 }
 type RemovalFeedback={message:string;success:boolean};
-function AppRecommendations({items,metadata,canRemove,deviceName,onRemove,feedback}:{items:AppRecommendation[];metadata:Map<string,AppMetadata>;canRemove:boolean;deviceName:string;onRemove:(a:AppRecommendation)=>Promise<void>;feedback:Record<string,RemovalFeedback>}){
-  const [confirm,setConfirm]=useState<string|null>(null);
+type RemovalAction="uninstall"|"disable"|"uninstall_user";
+function AppRecommendations({items,metadata,canRemove,deviceName,onRemove,feedback}:{items:AppRecommendation[];metadata:Map<string,AppMetadata>;canRemove:boolean;deviceName:string;onRemove:(a:AppRecommendation,action:RemovalAction)=>Promise<void>;feedback:Record<string,RemovalFeedback>}){
+  const [confirm,setConfirm]=useState<{package:string;action:RemovalAction}|null>(null);
   const actionable=items.filter(a=>a.action!=="review");
   const review=items.filter(a=>a.action==="review");
   const renderItem=(a:AppRecommendation)=>{
     const info=metadata.get(a.package)??(a.app_name?{name:a.app_name}:undefined);
     const result=feedback[a.package];
-    const label=a.action==="uninstall"?"Desinstalar":"Inhabilitar";
+    const confirmation=confirm?.package===a.package?confirm.action:null;
+    const label=confirmation==="uninstall_user"?"Desinstalar para el usuario":confirmation==="uninstall"?"Desinstalar":"Inhabilitar";
     return <article className="app-recommendation" key={a.package}><div className="app-recommendation-row">
-      <details className="check-result app-recommendation-details"><summary><AppIdentity name={a.package} metadata={info}/><span className={"check-status "+(result?.success?"pass":"warning")}>{result?.success?result.message:a.action==="uninstall"?"Desinstalación opcional":a.action==="disable"?"Inhabilitación opcional":"Revisar"}</span></summary><p>{a.control_reason}</p><p className="muted">Señales estáticas de riesgo: {a.relevance}/100, antes de ponderar el control.</p><pre>{a.reasons.join("\n")}</pre></details>
-      {a.action!=="review"&&!result?.success&&<button className="app-remove-button" disabled={!canRemove} title={!canRemove?"Conecta el dispositivo de la auditoría y finaliza las operaciones en curso":label+" esta aplicación"} onClick={()=>setConfirm(a.package)}>{label}</button>}
+      <details className="check-result app-recommendation-details"><summary><AppIdentity name={a.package} metadata={info}/><span className={"check-status "+(result?.success?"pass":"warning")}>{result?.success?result.message:a.action==="uninstall"?"Desinstalación opcional":a.action==="disable"?"Aplicación de sistema opcional":"Revisar"}</span></summary><p>{a.control_reason}</p><p className="muted">Señales estáticas de riesgo: {a.relevance}/100, antes de ponderar el control.</p><pre>{a.reasons.join("\n")}</pre></details>
+      {a.action!=="review"&&!result?.success&&<div className="app-removal-options">
+        {a.action==="uninstall"?<button className="app-remove-button" disabled={!canRemove} onClick={()=>setConfirm({package:a.package,action:"uninstall"})}>Desinstalar</button>:<>
+          <button className="app-remove-button" disabled={!canRemove} title="Retirar de este usuario; el APK de fábrica permanece en el sistema" onClick={()=>setConfirm({package:a.package,action:"uninstall_user"})}>Desinstalar para usuario</button>
+          <button className="app-remove-button" disabled={!canRemove} onClick={()=>setConfirm({package:a.package,action:"disable"})}>Inhabilitar</button></>}
+      </div>}
       </div>
-      {confirm===a.package&&canRemove&&<div className="battery-warning" role="alert"><p><strong>¿{label} {info?.name||a.package} en {deviceName}?</strong></p><p>{a.action==="uninstall"?"Se eliminarán la aplicación y sus datos del usuario Android activo.":"Se inhabilitará para el usuario Android activo; podrás volver a habilitarla en Ajustes."}</p><div className="app-confirm-actions"><button onClick={()=>{setConfirm(null);void onRemove(a);}}>Confirmar {label.toLowerCase()}</button><button onClick={()=>setConfirm(null)}>Cancelar</button></div></div>}
+      {confirmation&&canRemove&&<div className="battery-warning" role="alert"><p><strong>¿{label} {info?.name||a.package} en {deviceName}?</strong></p><p>{confirmation==="uninstall_user"?"Se retirará la aplicación y sus datos del usuario Android activo. El APK de fábrica permanecerá en el sistema.":confirmation==="uninstall"?"Se eliminarán la aplicación y sus datos del usuario Android activo.":"Se inhabilitará para el usuario Android activo; podrás volver a habilitarla en Ajustes."}</p><div className="app-confirm-actions"><button onClick={()=>{setConfirm(null);void onRemove(a,confirmation);}}>Confirmar {label.toLowerCase()}</button><button onClick={()=>setConfirm(null)}>Cancelar</button></div></div>}
       {result&&!result.success&&<p role="alert">{result.message}</p>}
     </article>;
   };
@@ -327,12 +333,12 @@ export default function App() {
     })();
   },[selectedAuthorized,selected,adbPath,history?.token,history?.report_at,historyLoading,busy,updating,shutdown]);
   const canRemove=!!history?.token&&history.report_current_firmware&&selectedAuthorized&&!busy&&!updating&&!historyLoading&&!report?.historical&&!report?.blocker&&!report?.analysis.cancelled&&!!report;
-  async function removeApp(a:AppRecommendation){
+  async function removeApp(a:AppRecommendation,action:RemovalAction){
     if(!canRemove||a.action==="review"||!history?.token)return;
-    const target={adbPath:adbPath.trim(),serial:selected,token:history.token,package:a.package,action:a.action};
+    const target={adbPath:adbPath.trim(),serial:selected,token:history.token,package:a.package,action};
     setBusy(true);
     try{
-      log((a.action==="uninstall"?"Desinstalando ":"Inhabilitando ")+a.package);
+      log((action==="disable"?"Inhabilitando ":action==="uninstall_user"?"Retirando del usuario ":"Desinstalando ")+a.package);
       const result=await invoke<string>("remove_recommended_app",target);
       setRemovalFeedback(old=>({...old,[a.package]:{message:result,success:true}}));
       log(a.package+": "+result+". El informe histórico conserva las evidencias originales.");
