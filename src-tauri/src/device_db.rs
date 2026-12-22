@@ -99,6 +99,92 @@ pub fn save_security(root:&Path,id:&Identity,v:&Value)->Result<(),String>{
     tx.execute("INSERT INTO records(device_id,firmware,kind,recorded_at,profile_at,payload) VALUES(?1,?2,'security',?3,?4,?5)",params![id.key,id.firmware,now(),p["collected_at"].as_str(),json(v)?]).map_err(err)?;
     tx.commit().map_err(err)
 }
+fn historical_user_matches(v:&Value,user:&str)->bool{
+    // Reports without an explicit user precede multi-user metadata support.
+    v["android_user"].as_str().map_or(user=="0",|u|u==user)
+}
+fn package_proof(p:&Value)->Option<Vec<String>>{
+    if !p["error"].is_null(){return None;}
+    let apks=p["apks"].as_array()?;
+    if apks.is_empty()||apks.len()>128{return None;}
+    let mut hashes=apks.iter().map(|a|{
+        if !a["error"].is_null(){return None;}
+        a["sha256"].as_str().filter(|s|crate::app_metadata::valid_hash(s)).map(str::to_ascii_lowercase)
+    }).collect::<Option<Vec<_>>>()?;
+    hashes.sort();Some(hashes)
+}
+fn needs_metadata(p:&Value)->bool{
+    p["metadata"]["recovery"]["verified"].as_bool()!=Some(true)&&
+        (p["metadata"]["name"].as_str().is_none_or(str::is_empty)||p["metadata"]["icon_png_base64"].as_str().is_none_or(str::is_empty))
+}
+fn metadata_reports(conn:&Connection,id:&Identity)->Result<Vec<i64>,String>{
+    let mut st=conn.prepare("SELECT id FROM records WHERE kind='security' AND device_id=?1 ORDER BY id").map_err(err)?;
+    let rows=st.query_map([&id.key],|r|r.get(0)).map_err(err)?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(err)
+}
+pub fn metadata_candidates(root:&Path,id:&Identity,user:&str)->Result<std::collections::BTreeSet<String>,String>{
+    let conn=open(root)?;let mut candidates=std::collections::BTreeSet::new();
+    for row in metadata_reports(&conn,id)?{
+        let payload:String=conn.query_row("SELECT payload FROM records WHERE id=?1",[row],|r|r.get(0)).map_err(err)?;
+        let Ok(report)=decode(payload)else{continue;};
+        if !historical_user_matches(&report,user){continue;}
+        if let Some(packages)=report["analysis"]["packages"].as_array(){
+            for p in packages{
+                if !needs_metadata(p)||package_proof(p).is_none(){continue;}
+                if let Some(name)=p["package"].as_str().filter(|n|crate::app_metadata::valid_package(n)){candidates.insert(name.to_owned());}
+            }
+        }
+    }
+    Ok(candidates)
+}
+fn merge_app_metadata(report:&mut Value,rows:&std::collections::BTreeMap<String,crate::app_metadata::Recovered>,user:&str)->usize{
+    if !historical_user_matches(report,user){return 0;}
+    let Some(packages)=report["analysis"]["packages"].as_array_mut()else{return 0;};
+    let mut count=0;let mut names=std::collections::BTreeMap::new();
+    for p in packages{
+        if !needs_metadata(p){continue;}
+        let Some(row)=p["package"].as_str().and_then(|name|rows.get(name))else{continue;};
+        if package_proof(p).as_ref()!=Some(&row.hashes){continue;}
+        if !p["metadata"].is_object(){p["metadata"]=serde_json::json!({});}
+        let m=p["metadata"].as_object_mut().unwrap();
+        let mut fields=Vec::new();
+        if m.get("name").and_then(Value::as_str).is_none_or(str::is_empty){
+            if let Some(name)=row.name.as_ref(){m.insert("name".into(),Value::String(name.clone()));m.insert("locale".into(),Value::String("es-ES solicitado; reserva Android".into()));fields.push("name");}
+        }
+        if m.get("icon_png_base64").and_then(Value::as_str).is_none_or(str::is_empty){
+            if let Some(icon)=row.icon_png_base64.as_ref(){m.insert("icon_png_base64".into(),Value::String(icon.clone()));fields.push("icon_png_base64");}
+        }
+        if !m.contains_key("source")||m["source"].is_null(){m.insert("source".into(),Value::String("android_package_manager_verified_apk".into()));}
+        m.insert("recovery".into(),serde_json::json!({"verified":true,"at":now(),"fields":fields,"source":"android_package_manager_verified_apk","user":user}));
+        if let Some(name)=m.get("name").and_then(Value::as_str){names.insert(row.package.clone(),name.to_owned());}
+        count+=1;
+    }
+    for key in ["application_exposure","app_recommendations"]{
+        if let Some(apps)=report[key].as_array_mut(){for app in apps{
+            if app["app_name"].as_str().is_none_or(str::is_empty){
+                if let Some(name)=app["package"].as_str().and_then(|p|names.get(p)){app["app_name"]=Value::String(name.clone());}
+            }
+        }}
+    }
+    count
+}
+pub fn apply_recovered_metadata(root:&Path,id:&Identity,user:&str,rows:&std::collections::BTreeMap<String,crate::app_metadata::Recovered>)->Result<(usize,usize),String>{
+    let mut conn=open(root)?;let ids=metadata_reports(&conn,id)?;
+    let mut reports=0;let mut packages=0;
+    for row in ids{
+        let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(err)?;
+        let payload:Option<String>=tx.query_row("SELECT payload FROM records WHERE id=?1 AND device_id=?2 AND kind='security'",params![row,id.key],|r|r.get(0)).optional().map_err(err)?;
+        let Some(payload)=payload else{continue;};
+        let Ok(mut report)=decode(payload)else{continue;};
+        let n=merge_app_metadata(&mut report,rows,user);
+        if n>0{
+            tx.execute("UPDATE records SET payload=?1 WHERE id=?2 AND device_id=?3",params![json(&report)?,row,id.key]).map_err(err)?;
+            reports+=1;packages+=n;
+        }
+        tx.commit().map_err(err)?;
+    }
+    Ok((reports,packages))
+}
 /// Startup migration: preserve identifiers, dates and raw evidence. The sync
 /// trigger increments the revision only when a report actually changes.
 #[derive(Clone,Default,Serialize)]
@@ -258,6 +344,29 @@ mod tests{
     use super::*;
     fn id(s:&str,fw:&str)->Identity{identity_from(s,s,s,"OUKITEL","P6 Plus","P6","").map(|mut i|{i.firmware=fw.into();i}).unwrap()}
     fn profile(at:&str,cancelled:bool)->Value{serde_json::json!({"schema":crate::technical_profile::PROFILE_SCHEMA,"collected_at":at,"cancelled":cancelled,"observed_fields":5,"sections":[]})}
+    #[test]fn metadata_enrichment_requires_exact_apks_and_preserves_audit(){
+        let tmp=tempfile::tempdir().unwrap();let device=id("ABC12345","fw1");
+        let hash="a".repeat(64);
+        let report=serde_json::json!({"analysis":{"packages":[{"package":"com.test","apks":[{"sha256":hash}]}]},
+            "security":{"score":18},"privacy":{"score":38},"application_exposure":[{"package":"com.test"}],"app_recommendations":[{"package":"com.test"}]});
+        save_security(tmp.path(),&device,&report).unwrap();
+        let conn=open(tmp.path()).unwrap();
+        let original:(i64,String,i64,String)=conn.query_row("SELECT id,sync_id,sync_revision,recorded_at FROM records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        let mut rows=std::collections::BTreeMap::from([("com.test".to_owned(),crate::app_metadata::Recovered{package:"com.test".into(),hashes:vec!["b".repeat(64)],name:Some("Test".into()),icon_png_base64:None})]);
+        assert_eq!(apply_recovered_metadata(tmp.path(),&device,"0",&rows).unwrap(),(0,0));
+        rows.get_mut("com.test").unwrap().hashes=vec!["a".repeat(64)];
+        assert_eq!(apply_recovered_metadata(tmp.path(),&device,"10",&rows).unwrap(),(0,0));
+        assert_eq!(metadata_candidates(tmp.path(),&device,"0").unwrap().len(),1);
+        assert_eq!(apply_recovered_metadata(tmp.path(),&device,"0",&rows).unwrap(),(1,1));
+        assert_eq!(apply_recovered_metadata(tmp.path(),&device,"0",&rows).unwrap(),(0,0));
+        let current:(i64,String,i64,String)=conn.query_row("SELECT id,sync_id,sync_revision,recorded_at FROM records",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+        assert_eq!(current,(original.0,original.1,original.2+1,original.3));
+        let migrated=read_record(tmp.path(),&device,original.0).unwrap();
+        assert_eq!(migrated["result"]["security"],report["security"]);
+        assert_eq!(migrated["result"]["privacy"],report["privacy"]);
+        assert_eq!(migrated["result"]["app_recommendations"][0]["app_name"],"Test");
+        assert!(metadata_candidates(tmp.path(),&device,"0").unwrap().is_empty());
+    }
     #[test]fn telemetry_persists_without_original_file(){
         let tmp=tempfile::tempdir().unwrap();
         let a=id("ABC12345","fw1");let other=id("ABC12346","fw1");
